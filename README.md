@@ -1,0 +1,187 @@
+# Delve
+
+A roguelike 2D mining platformer in the spirit of Terraria, written in plain C on
+raylib, with every tunable stored in a live [Marshal](vendor/marshal) schema and
+edited in-game through the Seduce-style radial UI (`marshal_raylib_ui.h`).
+
+Each run is a new procedural world. Dig down through dirt, stone and caves,
+collect ore, fight slimes and bats in the dark, and find the purple portal near
+the bottom to descend to a harder floor. Death ends the run.
+
+## Build and run
+
+Needs gcc, make and raylib (`/usr/include/raylib.h`, `-lraylib`).
+
+```sh
+make        # build/delve (host) + build/libgame.so (game module)
+make run    # build and start
+make hot    # rebuild only the game module; the running game reloads it live
+```
+
+`F6` inside the window runs `make hot` for you. A change to `GameState`'s layout
+is detected on reload and starts a fresh run instead of reading stale memory.
+
+## Web and phones (iPhone, Android)
+
+The same game runs in browsers through Emscripten (`src/web_main.c` links `game.c`
+in directly, since browsers can't hot-reload). It needs two tools in `vendor/`, which
+are not in the repository because together they take about 1.7 GB. `make web-deps`
+fetches them once, at pinned versions:
+
+- `vendor/emsdk`: Emscripten 7.0.5.
+- `vendor/raylib`: raylib 6.2's source, which the Makefile builds for the web.
+
+The Makefile puts that `emcc` on its own PATH.
+
+```sh
+make web-deps  # once: clone and install the pinned Emscripten and raylib
+make web     # build/web/index.html + .js + .wasm
+make serve   # also serves it on port 8080
+```
+
+On a phone on the same Wi-Fi, open `http://<this computer's IP>:8080`. On an
+iPhone, Share > Add to Home Screen runs it full screen like an app. Landscape plays
+best. The first touch switches to on-screen controls: arrows to move, a big jump
+button, touch the world to mine or attack, a MINE/PLACE toggle, and a tappable
+hotbar. The live tuning UI (mouse and keyboard only) is hidden on touch screens,
+and settings aren't kept between visits in the browser.
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| A / D, arrows | move (walks up one-tile steps) |
+| Space / W | jump (hold for higher) |
+| LMB | mine the tile under the cursor, or hit the enemy under it |
+| Shift + LMB | place the selected hotbar block |
+| 1 to 4 | hotbar: torch, dirt, stone, plank |
+| Mouse wheel | zoom (written to `camera_zoom`) |
+| F5 | regenerate the current floor (after changing world settings) |
+| R | new run after death |
+| H | toggle the help panel |
+
+### Live tuning (Marshal UI)
+
+| Input | Action |
+| --- | --- |
+| Ctrl + Right-Click | radial pod for what is under the cursor: **PLAYER**, **ENEMY**, **WORLD** (ground) or **VIEW** (sky) |
+| Right-Click | command pie: save, load, reset, schema, toggle UI |
+| Tab | every tunable at once |
+| Alt + drag the lantern ring | set `light_radius` directly |
+| Alt + drag up from the player | set the jump apex; `jump_speed = sqrt(2 * gravity * apex)` |
+
+The config autosaves every 5 seconds (atomically: `.tmp` then rename) to
+`build/delve_config.marshal`, and older saves gain new members on load.
+
+## Saved run: close and reopen
+
+The run lives in Marshal, and on desktop the Marshal data is the save file
+itself. `build/delve_save.marshal` is mapped into memory (`mmap`, read-write,
+shared), and `GameState` holds pointers into it (`run`, `player`, `enemies`,
+`pickups`, `tiles`, `explored`, `surface_y`). Every write the game makes lands in
+the file's pages in the kernel, which writes them to disk on its own. Nothing is
+copied, there is no save step, and closing or even `kill -9`-ing the game loses
+nothing. On start the file is mapped again and the run continues.
+
+- **Cost:**
+  - Nothing per frame.
+  - Once a second the game calls `msync(MS_ASYNC)`, a hint to start writing back
+    (measured at 0 to 5 µs). On exit it calls `msync(MS_SYNC)` and waits.
+  - Measured on btrfs (which makes writes wait while a page is written back): 40 s
+    at a steady 120 fps with a forced `sync` every 5 s; worst frame 8.8 ms.
+  - Laying out a new run takes about 15 ms plus world generation, and happens only
+    for a new run.
+- **Trade-offs:**
+  - There is no atomic swap. A power cut while pages are being written back can
+    leave a mix of older and newer pages.
+  - A crash mid-frame keeps that frame half applied.
+  - The load-time checks catch invalid counts and kinds, but not every
+    combination of them.
+- **Self-describing:** the file names its structs (`Run`, `Player`, `Enemy`,
+  `Pickup`), their members and their types, so any Marshal reader can open it.
+  `marshal_handle_read_file` plus `marshal_member_access_number(... "gold" ...)`
+  returns the game's gold, live, while the game runs.
+- **Same layout as the C structs:** the `SAVE_*_FIELDS` tables in `game.c` mirror
+  the C structs. Their fields are ordered and padded so C adds no hidden padding,
+  which makes Marshal's packed layout identical to C's.
+  - `save_bind` checks every member's type and offset, and every array's size,
+    against the file. It does this on load and after every hot reload.
+  - If new code changes a struct, the run starts over rather than reading garbage.
+  - If a table and its struct disagree, the game aborts at start with a message.
+- **Alignment:** Marshal puts allocation data at any byte. Small `padding_*`
+  allocations, sized when a new run is laid out, put every array on an 8-byte
+  boundary.
+- **Not in the save:** particles, light, textures, camera and input; they are
+  rebuilt within a frame.
+- **Starting over:** a save with a different `SAVE_VERSION`, world size or layout,
+  or a corrupt file, starts a new run. Its file is replaced (written to `.tmp`,
+  renamed, then mapped). Delete the file to start over yourself.
+- **Browsers:** they cannot map files. The same Marshal data lives in
+  `save_buffer`, and every `save_interval` seconds (a tunable, default 1 s) it is
+  written to an IndexedDB-backed file. It is also pushed when the page is hidden.
+  Reloading the page, or reopening it on a phone, continues the run. Where
+  IndexedDB is blocked (private mode, sandboxed frames), the run lasts only while
+  the page is open.
+
+## Layout
+
+```
+src/host.c          window, frame loop, dlopen hot reload, owns all memory
+src/game_hot_api.h  AppState: the only thing host and module share
+src/game.c          the whole game, top to bottom: helpers, config, data,
+                    world generation, simulation, lighting, rendering, UI glue
+vendor/marshal/     Marshal + marshal_raylib_ui.h, copied from ~/Workspace/unravel (088431c)
+```
+
+All game state is one `GameState` struct placed in a zeroed 64 MiB block the host
+allocates once (`GAME_MEMORY_SIZE`, checked at compile time), so it survives reloads
+and holds no pointers into the module. Every tunable is one row of `CONFIG_FIELDS`
+in `game.c`: its default, range and comment live there and nowhere else.
+Fixed-size arrays with swap-remove hold enemies, pickups and particles.
+Lighting is recomputed every frame for the visible tiles (sunlight per column,
+emitting tiles, the lantern, then four falloff sweeps), so editing tiles needs
+no cache invalidation. It is colored (warm torches, violet crystals and portal)
+and is uploaded as a small texture that is multiplied over the world with
+bilinear filtering, so light fades smoothly instead of tile by tile. Glows,
+embers and fireflies are drawn additively afterwards, so they shine in the dark.
+
+All art is procedural. `art_bake` paints a tile atlas (each solid tile has 2 variants
+x 16 edge masks: outlines, highlights, rounded corners and grass that spills over
+edges), plus glow, cloud and vignette textures. It runs again after every hot
+reload, so edits to the art code show up live. Decorations (grass, flowers,
+glowing mushrooms, pebbles, stalactites) come from a hash of each tile, so they
+take no storage. The minimap shows only what the lantern or daylight has revealed.
+
+## Vendored Marshal: local changes
+
+- `marshal_internal.h`: `MARSHAL_STRUCT_MEMBER_SIZE` read bits 8-9 of a member's
+  size from the size byte instead of the header byte where `marshal_member_pack`
+  writes them. Any member record of 64+ bytes (a long comment is enough) was
+  mis-sized: later members silently vanished and a lookup then looped forever.
+- `marshal_generated_access_api.c` (and its generator, `marshal_code_gen_access.c`):
+  the enum `*_set_create*` functions emitted `create.has_range;`, a no-op, so
+  `has_range` (and in the short variants `has_default`) was uninitialized. At
+  `-O1` that garbage sent `marshal_member_pack_new` into the range converter and
+  it segfaulted. They now set both to `FALSE`, and Marshal builds at `-O1`.
+- `marshal_pack_struct.c`: `marshal_member_pack` looked up `marshal_type_shift[type]`
+  for every member, but enum types are custom ids past the end of that 64-entry
+  table. The out-of-bounds value then sized the `memcpy` of the enum's default.
+  Custom types now use a shift of 0 (one byte per element, as `array_size` assumed).
+- `marshal_pack_allocation.c`, `marshal_internal.h` (and the generator in
+  `marshal_micro.c`): allocation sizes were packed and unpacked with `size_t << 32`
+  and `>> 32`, which is undefined when `size_t` is 32 bits, as in WebAssembly. They
+  now shift a 64-bit value. Together with the fix above, this made the web build
+  crash on startup; both were found with clang's UBSan on a `-m32` build.
+
+Not changed, but worked around: `marshal_pointer_root_set_create` creates the
+member with the allocation's element type (`uint8`, `real32`...) rather than a
+pointer type when the allocation holds numbers, so later pointer access fails with
+`MARSHAL_ARC_ERROR_TYPE_CAN_NOT_BE_CONVERTED`. `save_pointer_set` in `game.c`
+calls `marshal_member_access_pointer` with `MARSHAL_TYPE_POINTER_NUMBER` instead.
+Also, the `struct_size` that `marshal_struct_member_lookup_by_name` returns is
+not the struct's size, so `save_bind` checks allocation sizes instead.
+
+## Testing hook
+
+`DELVE_AUTOSHOT=shot.png ./build/delve` makes the host save one screenshot after
+180 frames and print the frame time, which makes it easy to check rendering from a script.

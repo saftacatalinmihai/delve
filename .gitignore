@@ -1,0 +1,5 @@
+build/
+*.marshal
+*.marshal.tmp
+vendor/emsdk/
+vendor/raylib/

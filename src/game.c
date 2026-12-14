@@ -1,0 +1,3952 @@
+/*
+ * game.c - Delve: a hot-reloadable roguelike 2D mining platformer.
+ *
+ * One module, read top to bottom:
+ *   1. base helpers (math, color, rng, noise)
+ *   2. live config (Marshal schema: the single source of truth for tuning)
+ *   3. game data (tiles, player, enemies, pickups, particles)
+ *   4. world generation
+ *   5. simulation (collision, player, tools, enemies, pickups)
+ *   6. lighting (colored, smooth)
+ *   7. art (procedural atlas) and rendering + HUD
+ *   8. Marshal UI glue (context groups, hit test, direct manipulation, autosave)
+ *   9. hot-reload entry points
+ *
+ * All game state lives in one GameState placed in host-owned memory, so it
+ * survives hot reloads. Nothing in it points into this module.
+ *
+ * Units: positions and speeds are in tiles and tiles per second. Rendering
+ * multiplies by TILE_PIXELS inside a raylib Camera2D.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define MARSHAL_RAYLIB_UI_IMPLEMENTATION
+#include "game_hot_api.h"
+#include "raymath.h"
+#include "rlgl.h"
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#else
+#include <fcntl.h>      /* the saved run is a mapped file (section 9) */
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+/* ============================================================================
+ * 1. Base helpers
+ * ============================================================================ */
+
+#define WORLD_WIDTH   800
+#define WORLD_HEIGHT  400
+#define TILE_PIXELS   16.0f
+
+#define ENEMY_MAX     96u
+#define PICKUP_MAX    256u
+#define PARTICLE_MAX  768u
+#define PICKUP_SIZE   0.4f      /* tiles */
+#define LIGHT_MAX_W   288
+#define LIGHT_MAX_H   200
+#define LIGHT_MARGIN  14
+
+#define ARRAY_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define GAME_MAGIC    0x44454C03u   /* "DEL" + version: bump the last byte when a field changes meaning but not size */
+#define CONFIG_FILE   "delve_config.marshal"
+#define SAVE_FILE     "delve_save.marshal"
+#define SAVE_VERSION  1u            /* bump when a saved member changes meaning; older saves are then ignored */
+
+static int32 clamp_int32(int32 value, int32 low, int32 high)
+{
+    if (value < low) return low;
+    if (value > high) return high;
+    return value;
+}
+
+static float approachf(float value, float target, float step)
+{
+    if (value < target) return (value + step > target) ? target : value + step;
+    if (value > target) return (value - step < target) ? target : value - step;
+    return value;
+}
+
+static float signf(float value)
+{
+    return (value < 0.0f) ? -1.0f : 1.0f;
+}
+
+static Vector2 vector2_make(float x, float y)
+{
+    Vector2 result;
+    result.x = x;
+    result.y = y;
+    return result;
+}
+
+static Rectangle rectangle_make(float x, float y, float width, float height)
+{
+    Rectangle result;
+    result.x = x;
+    result.y = y;
+    result.width = width;
+    result.height = height;
+    return result;
+}
+
+static Color color_make(int32 r, int32 g, int32 b, int32 a)
+{
+    Color result;
+    result.r = (unsigned char)clamp_int32(r, 0, 255);
+    result.g = (unsigned char)clamp_int32(g, 0, 255);
+    result.b = (unsigned char)clamp_int32(b, 0, 255);
+    result.a = (unsigned char)clamp_int32(a, 0, 255);
+    return result;
+}
+
+/* Multiplies RGB by brightness, keeps alpha. */
+static Color color_scale(Color color, float brightness)
+{
+    return color_make((int32)((float)color.r * brightness), (int32)((float)color.g * brightness),
+                      (int32)((float)color.b * brightness), color.a);
+}
+
+static Color color_from_rgb(const float rgb[3])
+{
+    return color_make((int32)(mrui_clampf(rgb[0], 0.0f, 1.0f) * 255.0f), (int32)(mrui_clampf(rgb[1], 0.0f, 1.0f) * 255.0f),
+                      (int32)(mrui_clampf(rgb[2], 0.0f, 1.0f) * 255.0f), 255);
+}
+
+static uint32 hash_uint32(uint32 x)
+{
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static uint32 hash_tile(int32 x, int32 y, uint32 seed)
+{
+    return hash_uint32((uint32)x * 374761393u + (uint32)y * 668265263u + seed * 2246822519u);
+}
+
+/* xorshift32; state must be non-zero */
+static uint32 rng_next(uint32 *state)
+{
+    uint32 x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static float rng_float(uint32 *state)
+{
+    return (float)(rng_next(state) & 0xFFFFFFu) / 16777216.0f;
+}
+
+static float rng_range(uint32 *state, float low, float high)
+{
+    return low + (high - low) * rng_float(state);
+}
+
+/* Uniform integer in [0, count). count must be > 0. */
+static uint32 rng_below(uint32 *state, uint32 count)
+{
+    return rng_next(state) % count;
+}
+
+static float noise_lattice(int32 x, int32 y, uint32 seed)
+{
+    return (float)(hash_tile(x, y, seed) & 0xFFFFFFu) / 16777215.0f;
+}
+
+/* Smooth value noise in [0, 1]. */
+static float noise_value_2d(float x, float y, uint32 seed)
+{
+    float floor_x, floor_y, fraction_x, fraction_y, a, b, c, d, top, bottom;
+    int32 cell_x, cell_y;
+    floor_x = floorf(x);
+    floor_y = floorf(y);
+    cell_x = (int32)floor_x;
+    cell_y = (int32)floor_y;
+    fraction_x = x - floor_x;
+    fraction_y = y - floor_y;
+    fraction_x = fraction_x * fraction_x * (3.0f - 2.0f * fraction_x);
+    fraction_y = fraction_y * fraction_y * (3.0f - 2.0f * fraction_y);
+    a = noise_lattice(cell_x, cell_y, seed);
+    b = noise_lattice(cell_x + 1, cell_y, seed);
+    c = noise_lattice(cell_x, cell_y + 1, seed);
+    d = noise_lattice(cell_x + 1, cell_y + 1, seed);
+    top = a + (b - a) * fraction_x;
+    bottom = c + (d - c) * fraction_x;
+    return top + (bottom - top) * fraction_y;
+}
+
+/* Fractal sum of value noise, normalized back to [0, 1]. */
+static float noise_fbm_2d(float x, float y, uint32 seed, uint32 octaves)
+{
+    float sum = 0.0f, amplitude = 0.5f, total = 0.0f, frequency = 1.0f;
+    uint32 i;
+    for (i = 0; i < octaves; i++)
+    {
+        sum += amplitude * noise_value_2d(x * frequency, y * frequency, seed + i * 1013u);
+        total += amplitude;
+        amplitude *= 0.5f;
+        frequency *= 2.0f;
+    }
+    return sum / total;
+}
+
+/* ============================================================================
+ * 2. Live config (Marshal)
+ *
+ * Every tunable lives in the Marshal handle. Each frame config_read unpacks
+ * it into a transient GameConfig; nothing keeps a second copy across frames.
+ * CONFIG_FIELDS is the one place a tunable's default, range and comment are
+ * written; config_ensure_members adds missing ones, so older saves upgrade.
+ * (Marshal local fixes this relies on: see README "Vendored Marshal".)
+ * ============================================================================ */
+
+typedef enum {
+    DIFFICULTY_EASY,
+    DIFFICULTY_NORMAL,
+    DIFFICULTY_HARD,
+    DIFFICULTY_COUNT
+} Difficulty;
+
+typedef struct {
+    /* player */
+    float move_speed;
+    float jump_speed;
+    float gravity;
+    int32 max_health;
+    float reach;
+    float mine_speed;
+    float player_color[3];
+    /* world */
+    int32 world_seed;
+    float cave_density;
+    float ore_density;
+    float surface_roughness;
+    float tree_density;
+    /* enemies */
+    uint8 difficulty;
+    float enemy_spawn_rate;
+    float enemy_speed;
+    int32 enemy_cap;
+    /* view */
+    float light_radius;
+    int32 lighting;
+    float sky_color[3];
+    float camera_zoom;
+    int32 show_debug;
+    float save_interval;
+} GameConfig;
+
+typedef enum {
+    CONFIG_REAL32,
+    CONFIG_INT32,
+    CONFIG_BOOLEAN,
+    CONFIG_RGB
+} ConfigKind;
+
+typedef struct {
+    const char *name;
+    uint8       kind;
+    size_t      offset;          /* into GameConfig */
+    float       value[3];        /* default; scalars use value[0] */
+    float       minimum, maximum;
+    const char *comment;
+} ConfigField;
+
+#define CONFIG_AT(field) offsetof(GameConfig, field)
+
+/* Read-only table: every tunable except the difficulty enum, in UI order. */
+static const ConfigField CONFIG_FIELDS[] = {
+    { "move_speed",        CONFIG_REAL32,  CONFIG_AT(move_speed),        { 9.0f },               2.0f,  24.0f, "Player run speed (tiles/s)" },
+    { "jump_speed",        CONFIG_REAL32,  CONFIG_AT(jump_speed),        { 19.0f },              6.0f,  40.0f, "Jump speed (tiles/s); Alt+drag player" },
+    { "gravity",           CONFIG_REAL32,  CONFIG_AT(gravity),           { 55.0f },             10.0f, 140.0f, "Gravity (tiles/s^2)" },
+    { "max_health",        CONFIG_INT32,   CONFIG_AT(max_health),        { 10.0f },              3.0f,  30.0f, "Hearts at the start of a run" },
+    { "reach",             CONFIG_REAL32,  CONFIG_AT(reach),             { 5.5f },               2.0f,  14.0f, "Mine / place / melee reach (tiles)" },
+    { "mine_speed",        CONFIG_REAL32,  CONFIG_AT(mine_speed),        { 2.6f },               0.5f,  12.0f, "Pickaxe power per second" },
+    { "player_color",      CONFIG_RGB,     CONFIG_AT(player_color),      { 0.96f, 0.74f, 0.36f }, 0.0f,   1.0f, "Player tunic color" },
+    { "world_seed",        CONFIG_INT32,   CONFIG_AT(world_seed),        { 0.0f },               0.0f, 99999.0f, "0 = random each run; F5 regenerates" },
+    { "cave_density",      CONFIG_REAL32,  CONFIG_AT(cave_density),      { 0.5f },               0.0f,   1.0f, "How hollow the underground is (F5)" },
+    { "ore_density",       CONFIG_REAL32,  CONFIG_AT(ore_density),       { 0.5f },               0.0f,   1.0f, "Ore veins per area (F5)" },
+    { "surface_roughness", CONFIG_REAL32,  CONFIG_AT(surface_roughness), { 0.5f },               0.0f,   1.0f, "Hill height (F5)" },
+    { "tree_density",      CONFIG_REAL32,  CONFIG_AT(tree_density),      { 0.45f },              0.0f,   1.0f, "Trees on the surface (F5)" },
+    { "enemy_spawn_rate",  CONFIG_REAL32,  CONFIG_AT(enemy_spawn_rate),  { 0.45f },              0.0f,   3.0f, "Spawn attempts per second" },
+    { "enemy_speed",       CONFIG_REAL32,  CONFIG_AT(enemy_speed),       { 5.0f },               1.0f,  16.0f, "Enemy movement speed (tiles/s)" },
+    { "enemy_cap",         CONFIG_INT32,   CONFIG_AT(enemy_cap),         { 14.0f },              0.0f,  80.0f, "Most enemies alive at once" },
+    { "light_radius",      CONFIG_REAL32,  CONFIG_AT(light_radius),      { 9.0f },               2.0f,  30.0f, "Lantern radius (tiles); Alt+drag ring" },
+    { "lighting",          CONFIG_BOOLEAN, CONFIG_AT(lighting),          { 1.0f },               0.0f,   1.0f, "Tile lighting (off = all lit)" },
+    { "sky_color",         CONFIG_RGB,     CONFIG_AT(sky_color),         { 0.42f, 0.66f, 0.93f }, 0.0f,   1.0f, "Sky color" },
+    { "camera_zoom",       CONFIG_REAL32,  CONFIG_AT(camera_zoom),       { 2.0f },               1.0f,   5.0f, "Camera zoom (mouse wheel)" },
+    { "show_debug",        CONFIG_BOOLEAN, CONFIG_AT(show_debug),        { 0.0f },               0.0f,   1.0f, "Boxes, jump arc, light region" },
+    { "save_interval",     CONFIG_REAL32,  CONFIG_AT(save_interval),     { 1.0f },               0.1f,  30.0f, "Seconds between saves of the run in browsers; desktop saves continuously" },
+};
+#define CONFIG_FIELD_COUNT (sizeof(CONFIG_FIELDS) / sizeof(CONFIG_FIELDS[0]))
+
+static const ConfigField *config_field_find(const char *name)
+{
+    uint32 i;
+    for (i = 0; i < CONFIG_FIELD_COUNT; i++)
+    {
+        if (strcmp(CONFIG_FIELDS[i].name, name) == 0) return &CONFIG_FIELDS[i];
+    }
+    return NULL;
+}
+
+/* Writes a real32 tunable clamped to its default range, so direct-manipulation
+   handles stay inside the same bounds as the schema. */
+static float config_real32_set_clamped(MarshalHandleHeader *h, const char *name, float value)
+{
+    const ConfigField *field = config_field_find(name);
+    value = mrui_clampf(value, field->minimum, field->maximum);
+    marshal_real32_root_set(h, (char *)name, value);
+    return value;
+}
+
+static void config_ensure_members(MarshalHandleHeader *h)
+{
+    MarshalAccessReturnCode error;
+    uint32 i;
+
+    for (i = 0; i < CONFIG_FIELD_COUNT; i++)
+    {
+        const ConfigField *field = &CONFIG_FIELDS[i];
+        char *name = (char *)field->name, *comment = (char *)field->comment;
+        switch (field->kind)
+        {
+            case CONFIG_REAL32:
+            {
+                float value = field->value[0], range[2];
+                marshal_real32_root_get(h, name, value, &error);
+                if (error != MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER) break;
+                range[0] = field->minimum;
+                range[1] = field->maximum;
+                marshal_real32_root_set_create_detailed(h, name, value, MARSHAL_MEMBER_UNIT_NONE, comment, range, &value);
+            } break;
+
+            case CONFIG_INT32:
+            {
+                int32 value = (int32)field->value[0], range[2];
+                marshal_int32_root_get(h, name, value, &error);
+                if (error != MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER) break;
+                range[0] = (int32)field->minimum;
+                range[1] = (int32)field->maximum;
+                marshal_int32_root_set_create_detailed(h, name, value, MARSHAL_MEMBER_UNIT_NONE, comment, range, &value);
+            } break;
+
+            case CONFIG_BOOLEAN:
+            {
+                boolean value = (boolean)(field->value[0] != 0.0f);
+                marshal_boolean_root_get(h, name, value, &error);
+                if (error != MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER) break;
+                marshal_boolean_root_set_create_detailed(h, name, value, MARSHAL_MEMBER_UNIT_NONE, comment, &value);
+            } break;
+
+            case CONFIG_RGB:
+            {
+                float probe[3], rgb[3], range[2];
+                if (marshal_real32_root_vector_get(h, name, probe, 3) != MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER) break;
+                rgb[0] = field->value[0];
+                rgb[1] = field->value[1];
+                rgb[2] = field->value[2];
+                range[0] = field->minimum;
+                range[1] = field->maximum;
+                marshal_real32_root_vector_set_create_detailed(h, name, rgb, 3, MARSHAL_MEMBER_UNIT_NONE, comment, range, rgb);
+            } break;
+        }
+    }
+
+    marshal_enum_slot_root_get(h, "difficulty", &error);
+    if (error == MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER)
+    {
+        /* explicit values: ordered enums (values == NULL) break marshal_print */
+        char *names[3];
+        uint8 values[3];
+        MarshalTypeID type;
+        names[0] = "Easy";
+        names[1] = "Normal";
+        names[2] = "Hard";
+        values[0] = DIFFICULTY_EASY;
+        values[1] = DIFFICULTY_NORMAL;
+        values[2] = DIFFICULTY_HARD;
+        type = marshal_enum_allocate(h, "Difficulty", 3, names, values, MARSHAL_TYPE_UINT8);
+        marshal_enum_slot_root_set_create_detailed(h, "difficulty", DIFFICULTY_NORMAL, type, MARSHAL_MEMBER_UNIT_NONE,
+                                                   "Enemy damage, health, spawns", DIFFICULTY_NORMAL);
+    }
+}
+
+static MarshalHandleHeader *config_create_default(void)
+{
+    MarshalHandleHeader *h = marshal_handle_create_root(8192, "DelveConfig", MARSHAL_STRUCT_UNIT_NONE,
+                                                        "Delve roguelike platformer tuning");
+    config_ensure_members(h);
+    return h;
+}
+
+static GameConfig config_read(MarshalHandleHeader *h)
+{
+    GameConfig config;
+    MarshalAccessReturnCode error;
+    uint32 i;
+
+    for (i = 0; i < CONFIG_FIELD_COUNT; i++)
+    {
+        const ConfigField *field = &CONFIG_FIELDS[i];
+        char *name = (char *)field->name;
+        void *slot = (char *)&config + field->offset;
+        switch (field->kind)
+        {
+            case CONFIG_REAL32:  *(float *)slot = marshal_real32_root_get(h, name, field->value[0], &error); break;
+            case CONFIG_INT32:   *(int32 *)slot = marshal_int32_root_get(h, name, (int32)field->value[0], &error); break;
+            case CONFIG_BOOLEAN: *(int32 *)slot = !!marshal_boolean_root_get(h, name, (boolean)(field->value[0] != 0.0f), &error); break;
+            case CONFIG_RGB:
+            {
+                float *rgb = (float *)slot;
+                rgb[0] = field->value[0];
+                rgb[1] = field->value[1];
+                rgb[2] = field->value[2];
+                marshal_real32_root_vector_get(h, name, rgb, 3);
+            } break;
+        }
+    }
+    config.difficulty = marshal_enum_slot_root_get(h, "difficulty", &error);
+    if (error != MARSHAL_ARC_SUCCESS || config.difficulty >= DIFFICULTY_COUNT) config.difficulty = DIFFICULTY_NORMAL;
+
+    /* Safety only: the UI lets ranges be edited live, so guard what the
+       simulation divides by, sizes arrays with, or would break at zero. */
+    if (config.max_health < 1) config.max_health = 1;
+    if (config.gravity < 1.0f) config.gravity = 1.0f;
+    if (config.mine_speed < 0.05f) config.mine_speed = 0.05f;
+    if (config.light_radius < 1.0f) config.light_radius = 1.0f;
+    if (config.camera_zoom < 0.25f) config.camera_zoom = 0.25f;
+    if (config.enemy_cap < 0) config.enemy_cap = 0;
+    if (config.enemy_cap > (int32)ENEMY_MAX) config.enemy_cap = (int32)ENEMY_MAX;
+    return config;
+}
+
+/* Per-difficulty multipliers: one row per Difficulty. */
+static const float DIFFICULTY_SPAWN_SCALE[DIFFICULTY_COUNT]  = { 0.6f, 1.0f, 1.5f };
+static const float DIFFICULTY_HEALTH_SCALE[DIFFICULTY_COUNT] = { 0.75f, 1.0f, 1.4f };
+static const int32 DIFFICULTY_DAMAGE[DIFFICULTY_COUNT]       = { 1, 1, 2 };
+
+/* ============================================================================
+ * 3. Game data
+ * ============================================================================ */
+
+typedef enum {
+    TK_AIR,
+    TK_DIRT,
+    TK_GRASS,
+    TK_STONE,
+    TK_TRUNK,
+    TK_LEAVES,
+    TK_PLANK,
+    TK_COPPER,
+    TK_IRON,
+    TK_GOLD,
+    TK_CRYSTAL,
+    TK_TORCH,
+    TK_BEDROCK,
+    TK_PORTAL,
+    TK_COUNT
+} TileKind;
+
+/* Items are tile kinds plus a few that only exist as pickups. */
+#define ITEM_HEART  TK_COUNT
+#define ITEM_COUNT  (TK_COUNT + 1)
+
+typedef struct {
+    const char *name;
+    Color       color;
+    uint8       solid;
+    float       hardness;   /* seconds of mining at power 1; 0 = cannot be mined */
+    float       emission;   /* light it gives off, 0..1 */
+    Color       glow;       /* color of that light */
+    uint8       drop;       /* item it becomes when mined (TK_AIR = nothing) */
+    uint32      value;      /* gold when picked up */
+} TileInfo;
+
+/* Read-only table, one row per TileKind, in enum order. */
+static const TileInfo TILE_INFO[TK_COUNT] = {
+    { "Air",     {   0,   0,   0,   0 }, 0, 0.00f, 0.00f, {   0,   0,   0,   0 }, TK_AIR,     0 },
+    { "Dirt",    { 136,  96,  66, 255 }, 1, 0.45f, 0.00f, {   0,   0,   0,   0 }, TK_DIRT,    0 },
+    { "Grass",   {  92, 164,  70, 255 }, 1, 0.50f, 0.00f, {   0,   0,   0,   0 }, TK_DIRT,    0 },
+    { "Stone",   { 118, 118, 130, 255 }, 1, 1.30f, 0.00f, {   0,   0,   0,   0 }, TK_STONE,   0 },
+    { "Trunk",   { 122,  84,  52, 255 }, 0, 0.70f, 0.00f, {   0,   0,   0,   0 }, TK_PLANK,   0 },
+    { "Leaves",  {  58, 132,  62, 235 }, 0, 0.15f, 0.00f, {   0,   0,   0,   0 }, TK_AIR,     0 },
+    { "Plank",   { 176, 128,  76, 255 }, 1, 0.60f, 0.00f, {   0,   0,   0,   0 }, TK_PLANK,   0 },
+    { "Copper",  { 212, 124,  70, 255 }, 1, 1.70f, 0.00f, {   0,   0,   0,   0 }, TK_COPPER,  2 },
+    { "Iron",    { 206, 196, 186, 255 }, 1, 2.30f, 0.00f, {   0,   0,   0,   0 }, TK_IRON,    5 },
+    { "Gold",    { 246, 206,  64, 255 }, 1, 2.90f, 0.00f, {   0,   0,   0,   0 }, TK_GOLD,   12 },
+    { "Crystal", { 226,  92, 226, 255 }, 1, 2.00f, 0.60f, { 214, 110, 255, 255 }, TK_CRYSTAL,25 },
+    { "Torch",   { 255, 196,  92, 255 }, 0, 0.05f, 1.00f, { 255, 178, 100, 255 }, TK_TORCH,   0 },
+    { "Bedrock", {  38,  34,  44, 255 }, 1, 0.00f, 0.00f, {   0,   0,   0,   0 }, TK_AIR,     0 },
+    { "Portal",  { 168,  92, 255, 255 }, 0, 0.00f, 0.95f, { 170, 100, 255, 255 }, TK_AIR,     0 },
+};
+
+#define HOTBAR_COUNT 4u
+static const uint8 HOTBAR_ITEMS[HOTBAR_COUNT] = { TK_TORCH, TK_DIRT, TK_STONE, TK_PLANK };
+
+/* Atlas layout: one row per tile kind plus two cave-wall rows and a decoration
+   row; 32 columns = 2 variants x 16 edge masks. Cells are 18 px: a 16 px tile
+   with its border pixels repeated, so filtering never pulls in a neighbor. */
+enum {
+    ART_ROW_WALL_DIRT = TK_COUNT,
+    ART_ROW_WALL_STONE,
+    ART_ROW_DECOR,
+    ART_ROW_COUNT
+};
+#define ATLAS_CELL     18
+#define ATLAS_COLUMNS  32
+#define ATLAS_WIDTH    (ATLAS_COLUMNS * ATLAS_CELL)
+#define ATLAS_HEIGHT   (ART_ROW_COUNT * ATLAS_CELL)
+
+/* edge mask bits: which sides of a solid tile face open air */
+#define EDGE_TOP     1u
+#define EDGE_RIGHT   2u
+#define EDGE_BOTTOM  4u
+#define EDGE_LEFT    8u
+
+/* decoration cells in ART_ROW_DECOR */
+enum {
+    DECOR_TUFT = 0,          /* 4 grass tufts */
+    DECOR_FLOWER = 4,        /* red, yellow, blue */
+    DECOR_MUSHROOM = 7,      /* cyan, pink: both glow */
+    DECOR_PEBBLE = 9,
+    DECOR_STALACTITE = 11,
+    DECOR_COUNT = 13
+};
+
+/* particle flags */
+#define PF_GLOW     1u       /* drawn additively, shines in the dark */
+#define PF_PUFF     2u       /* soft round dust */
+#define PF_WANDER   4u       /* drifts and blinks (fireflies) */
+#define PF_FLOAT    8u       /* no gravity */
+
+#define SCARF_POINTS 5u
+
+typedef enum {
+    EK_SLIME,
+    EK_BAT,
+    EK_COUNT
+} EnemyKind;
+
+typedef struct {
+    float width, height;     /* tiles */
+    int32 base_health;
+    Color color;
+} EnemyInfo;
+
+/* Read-only table, one row per EnemyKind, in enum order. */
+static const EnemyInfo ENEMY_INFO[EK_COUNT] = {
+    { 1.0f, 0.75f, 6, {  80, 200, 110, 220 } },    /* EK_SLIME */
+    { 0.8f, 0.60f, 4, { 130,  90, 160, 255 } },    /* EK_BAT */
+};
+
+/* Enemy, Pickup and Player live inside the save's Marshal handle (section 9),
+   which packs struct members back to back. Their fields are ordered and padded
+   so the C layout has no hidden padding, and save_bind checks every offset. */
+typedef struct {
+    float x, y;              /* top-left, tiles */
+    float vx, vy;
+    float width, height;
+    int32 health;
+    float hop_timer;
+    float hurt_timer;
+    float phase;
+    uint8 kind;
+    uint8 on_ground;
+    uint8 reserved[2];
+} Enemy;
+
+typedef struct {
+    float x, y;
+    float vx, vy;
+    float age;
+    uint8 item;
+    uint8 reserved[3];
+} Pickup;
+
+typedef struct {
+    float x, y;
+    float vx, vy;
+    float life, life_max;
+    float size;
+    float phase;
+    uint32 flags;            /* PF_* */
+    Color color;
+} Particle;
+
+typedef struct {
+    float x, y;              /* top-left, tiles */
+    float vx, vy;
+    float width, height;
+    int32 health;
+    float invulnerable_timer;
+    float attack_cooldown;
+    float swing_timer;
+    float swing_angle;
+    float coyote_timer;
+    float jump_buffer_timer;
+    float squash;            /* >0 squashed (landing), <0 stretched (jumping) */
+    float walk_phase;
+    uint8 on_ground;
+    uint8 facing_left;
+    uint8 reserved[2];
+} Player;
+
+typedef enum {
+    GM_PLAYING,
+    GM_DEAD
+} GameMode;
+
+typedef enum {
+    DM_NONE,
+    DM_LIGHT_RADIUS,
+    DM_JUMP_APEX
+} DragMode;
+
+/* Everything about the run that is not an array: lives in the save handle. */
+typedef struct {
+    uint32 rng_state;
+    uint32 run_seed;
+    uint32 floor;
+    uint32 gold;
+    uint32 kills;
+    uint32 best_score;
+    uint32 hotbar_index;
+    uint32 enemy_count;
+    uint32 pickup_count;
+    uint32 inventory[ITEM_COUNT];
+    int32  portal_x, portal_y;       /* top-left tile of the 2x3 portal */
+    int32  mine_x, mine_y;
+    float  run_time;
+    float  spawn_timer;
+    float  portal_flash;
+    float  mine_progress;
+    uint8  mode;
+    uint8  show_help;
+    uint8  touch_place;              /* touch "place" toggle: touches in the world place blocks instead of mining */
+    uint8  reserved;
+} RunState;
+
+#define SAVE_BUFFER_BYTES  (768u * 1024u)
+
+typedef struct {
+    uint32   magic;
+    uint32   layout_size;        /* sizeof(GameState) when initialized: a layout change forces a fresh game */
+    const MarshalHandleHeader *ensured_config;   /* config handle and reload that config_ensure_members last ran for */
+    int32    ensured_reload;
+
+    /* The run: pointers into save_bytes, a serialized Marshal handle the game
+       works on in place. On desktop that memory is the save file itself. */
+    RunState *run;
+    Player   *player;
+    Enemy    *enemies;                         /* [ENEMY_MAX], run->enemy_count used */
+    Pickup   *pickups;                         /* [PICKUP_MAX], run->pickup_count used */
+    int32    *surface_y;                       /* [WORLD_WIDTH] generated surface row: tiles below it have a cave backwall */
+    uint8   (*tiles)[WORLD_WIDTH];             /* [WORLD_HEIGHT] */
+    uint8   (*explored)[WORLD_WIDTH];          /* [WORLD_HEIGHT] seen by the player this floor: the minimap's fog of war */
+    uint8   *save_bytes;                       /* the save: SAVE_FILE mapped into memory (desktop), or save_buffer (browsers) */
+    uint64   save_size;
+    MarshalHandleHeader save_view;             /* static Marshal handle over save_bytes, for reading the schema */
+    uint64   save_buffer[SAVE_BUFFER_BYTES / 8u];   /* lays out new saves; the save itself in browsers. uint64: 8-aligned */
+
+    uint8    drag_mode;
+    float    save_timer;         /* config autosave */
+    float    game_save_timer;
+    float    save_milliseconds;  /* cost of the last save, shown with show_debug */
+    uint8    touch_mode;         /* a touch screen was used: show on-screen controls */
+    uint32   touch_held;         /* TB_* buttons held last frame */
+    uint8    touch_held_world;   /* a touch on the world was held last frame */
+
+    Camera2D camera;
+
+    uint32   particle_count;
+    Particle particles[PARTICLE_MAX];
+
+
+    int32    light_x0, light_y0;               /* light map covers [x0, x0+w) x [y0, y0+h) */
+    int32    light_width, light_height;
+    float    light[LIGHT_MAX_H][LIGHT_MAX_W][3];      /* RGB */
+    float    light_decay[LIGHT_MAX_H][LIGHT_MAX_W];   /* falloff per tile this frame: faster through solids */
+
+    /* effects */
+    float    shake;                                    /* screen shake strength, decays */
+    float    hurt_flash;
+    float    ambient_timer;
+    Vector2  scarf[SCARF_POINTS];                      /* tiles; [0] is tied to the neck */
+
+    /* GPU art: baked by art_bake, again after every hot reload so art edits show live */
+    uint8     art_ready;
+    int32     art_reload;
+    float     minimap_timer;
+    Texture2D atlas, glow_texture, cloud_texture, vignette_texture, light_texture, minimap_texture;
+    Color     art_pixels[ATLAS_WIDTH * ATLAS_HEIGHT];  /* CPU scratch for baking */
+    Color     light_pixels[LIGHT_MAX_W * LIGHT_MAX_H];
+    Color     minimap_pixels[WORLD_WIDTH * WORLD_HEIGHT];
+} GameState;
+
+/* Compile-time check: GameState must fit in the block the host allocates. */
+typedef char game_state_fits_in_game_memory[(sizeof(GameState) <= GAME_MEMORY_SIZE) ? 1 : -1];
+
+/* ============================================================================
+ * 4. World generation
+ * ============================================================================ */
+
+static uint8 world_tile_get(const GameState *game, int32 x, int32 y)
+{
+    if (x < 0 || y < 0 || x >= WORLD_WIDTH || y >= WORLD_HEIGHT) return TK_BEDROCK;
+    return game->tiles[y][x];
+}
+
+static void world_tile_set(GameState *game, int32 x, int32 y, uint8 kind)
+{
+    if (x < 0 || y < 0 || x >= WORLD_WIDTH || y >= WORLD_HEIGHT) return;
+    game->tiles[y][x] = kind;
+}
+
+/* Above the world (y < 0) is open sky; the sides and bottom are walls. */
+static int world_tile_is_solid(const GameState *game, int32 x, int32 y)
+{
+    if (y < 0 && x >= 0 && x < WORLD_WIDTH) return 0;
+    return TILE_INFO[world_tile_get(game, x, y)].solid;
+}
+
+static void world_circle_carve(GameState *game, float center_x, float center_y, float radius)
+{
+    int32 x, y, x0, x1, y0, y1;
+    float dx, dy;
+    x0 = (int32)floorf(center_x - radius);
+    x1 = (int32)ceilf(center_x + radius);
+    y0 = (int32)floorf(center_y - radius);
+    y1 = (int32)ceilf(center_y + radius);
+    for (y = y0; y <= y1; y++)
+    {
+        for (x = x0; x <= x1; x++)
+        {
+            dx = (float)x + 0.5f - center_x;
+            dy = (float)y + 0.5f - center_y;
+            if (dx * dx + dy * dy > radius * radius) continue;
+            if (world_tile_get(game, x, y) == TK_BEDROCK) continue;
+            world_tile_set(game, x, y, TK_AIR);
+        }
+    }
+}
+
+static void world_generate(GameState *game, const GameConfig *config)
+{
+    uint32 seed, rng, i, count, steps, step;
+    int32 x, y, surface, dirt_depth, height, length;
+    float depth_t, blob, ridge, n, hills, walk_x, walk_y, angle, radius, roll;
+    uint8 ore;
+
+    seed = hash_uint32(game->run->run_seed * 7919u + game->run->floor * 104729u + 1u);
+    rng = seed | 1u;
+
+    /* 1. Surface height per column: broad hills plus small bumps. */
+    for (x = 0; x < WORLD_WIDTH; x++)
+    {
+        n = noise_fbm_2d((float)x * 0.012f, 0.5f, seed, 4u) - 0.5f;
+        hills = noise_fbm_2d((float)x * 0.06f, 7.5f, seed + 1u, 2u) - 0.5f;
+        surface = 80 + (int32)(n * (24.0f + config->surface_roughness * 130.0f) + hills * config->surface_roughness * 14.0f);
+        game->surface_y[x] = clamp_int32(surface, 30, 150);
+    }
+
+    /* 2. Layers: air, grass, dirt, stone. */
+    for (x = 0; x < WORLD_WIDTH; x++)
+    {
+        surface = game->surface_y[x];
+        dirt_depth = 4 + (int32)(noise_value_2d((float)x * 0.11f, 3.0f, seed + 2u) * 7.0f);
+        for (y = 0; y < WORLD_HEIGHT; y++)
+        {
+            if (y < surface) game->tiles[y][x] = TK_AIR;
+            else if (y == surface) game->tiles[y][x] = TK_GRASS;
+            else if (y < surface + dirt_depth) game->tiles[y][x] = TK_DIRT;
+            else game->tiles[y][x] = TK_STONE;
+        }
+    }
+
+    /* 3. Caves: open blobs plus thin ridge tunnels, both a bit more open with depth. */
+    for (y = 0; y < WORLD_HEIGHT; y++)
+    {
+        for (x = 0; x < WORLD_WIDTH; x++)
+        {
+            surface = game->surface_y[x];
+            if (y <= surface + 5) continue;
+            depth_t = (float)(y - surface) / (float)(WORLD_HEIGHT - surface);
+            blob = noise_fbm_2d((float)x * 0.045f, (float)y * 0.06f, seed + 3u, 4u);
+            if (blob > 0.66f - config->cave_density * 0.14f - depth_t * 0.05f)
+            {
+                game->tiles[y][x] = TK_AIR;
+                continue;
+            }
+            ridge = fabsf(noise_fbm_2d((float)x * 0.022f, (float)y * 0.034f, seed + 4u, 3u) - 0.5f);
+            if (ridge < 0.008f + config->cave_density * 0.022f) game->tiles[y][x] = TK_AIR;
+        }
+    }
+
+    /* 4. Worm tunnels; the first few start on the surface so there are ways in. */
+    count = 10u + (uint32)(config->cave_density * 30.0f);
+    for (i = 0; i < count; i++)
+    {
+        walk_x = rng_range(&rng, 10.0f, (float)WORLD_WIDTH - 10.0f);
+        if (i < 4u) walk_y = (float)game->surface_y[(int32)walk_x] - 1.0f;
+        else walk_y = rng_range(&rng, (float)game->surface_y[(int32)walk_x] + 10.0f, (float)WORLD_HEIGHT - 10.0f);
+        angle = (i < 4u) ? rng_range(&rng, 0.6f, 2.5f) : rng_range(&rng, 0.0f, 2.0f * PI);
+        steps = 80u + rng_below(&rng, 200u);
+        for (step = 0; step < steps; step++)
+        {
+            radius = 1.1f + 1.4f * noise_value_2d((float)step * 0.05f, (float)i, seed + 5u);
+            world_circle_carve(game, walk_x, walk_y, radius);
+            walk_x += cosf(angle);
+            walk_y += sinf(angle) * 0.75f;
+            angle += rng_range(&rng, -0.35f, 0.35f);
+            if (i < 4u && step < 30u) angle = mrui_clampf(angle, 0.5f, 2.6f);    /* keep entrances heading down */
+        }
+    }
+
+    /* 5. Ore veins: richer ores deeper down. */
+    count = (uint32)((float)(WORLD_WIDTH * WORLD_HEIGHT) / 240.0f * config->ore_density);
+    for (i = 0; i < count; i++)
+    {
+        x = (int32)rng_below(&rng, WORLD_WIDTH);
+        y = (int32)rng_below(&rng, WORLD_HEIGHT);
+        if (game->tiles[y][x] != TK_STONE) continue;
+        depth_t = (float)(y - game->surface_y[x]) / (float)(WORLD_HEIGHT - game->surface_y[x]);
+        roll = rng_float(&rng);
+        if (depth_t > 0.55f && roll < 0.08f) ore = TK_CRYSTAL;
+        else if (depth_t > 0.45f && roll < 0.35f) ore = TK_GOLD;
+        else if (depth_t > 0.2f && roll < 0.6f) ore = TK_IRON;
+        else ore = TK_COPPER;
+        length = (ore == TK_CRYSTAL) ? 2 + (int32)rng_below(&rng, 3u) : 3 + (int32)rng_below(&rng, 7u);
+        for (; length > 0; length--)
+        {
+            if (world_tile_get(game, x, y) == TK_STONE) game->tiles[y][x] = ore;
+            x += (int32)rng_below(&rng, 3u) - 1;
+            y += (int32)rng_below(&rng, 3u) - 1;
+        }
+    }
+
+    /* 6. Trees on flat grass. */
+    for (x = 4; x < WORLD_WIDTH - 4; x++)
+    {
+        surface = game->surface_y[x];
+        if (rng_float(&rng) > config->tree_density * 0.14f) continue;
+        if (game->tiles[surface][x] != TK_GRASS) continue;
+        if (game->surface_y[x - 1] != surface || game->surface_y[x + 1] != surface) continue;
+        height = 4 + (int32)rng_below(&rng, 6u);
+        for (y = surface - 1; y >= surface - height; y--) world_tile_set(game, x, y, TK_TRUNK);
+        for (y = surface - height - 2; y <= surface - height + 1; y++)
+        {
+            int32 leaf_x;
+            for (leaf_x = x - 2; leaf_x <= x + 2; leaf_x++)
+            {
+                if (abs(leaf_x - x) == 2 && (y == surface - height - 2 || y == surface - height + 1)) continue;
+                if (world_tile_get(game, leaf_x, y) == TK_AIR) world_tile_set(game, leaf_x, y, TK_LEAVES);
+            }
+        }
+        x += 4;
+    }
+
+    /* 7. Bedrock frame. */
+    for (y = 0; y < WORLD_HEIGHT; y++)
+    {
+        for (x = 0; x < WORLD_WIDTH; x++)
+        {
+            if (y >= WORLD_HEIGHT - 2 || x < 2 || x >= WORLD_WIDTH - 2) game->tiles[y][x] = TK_BEDROCK;
+        }
+    }
+
+    /* 8. Exit portal in a chamber near the bottom. */
+    game->run->portal_x = 40 + (int32)rng_below(&rng, WORLD_WIDTH - 80);
+    game->run->portal_y = WORLD_HEIGHT - 14 - (int32)rng_below(&rng, 18u);
+    for (y = game->run->portal_y - 3; y <= game->run->portal_y + 2; y++)
+    {
+        for (x = game->run->portal_x - 3; x <= game->run->portal_x + 4; x++) world_tile_set(game, x, y, TK_AIR);
+    }
+    for (x = game->run->portal_x - 3; x <= game->run->portal_x + 4; x++) world_tile_set(game, x, game->run->portal_y + 3, TK_STONE);
+    for (y = game->run->portal_y; y < game->run->portal_y + 3; y++)
+    {
+        world_tile_set(game, game->run->portal_x, y, TK_PORTAL);
+        world_tile_set(game, game->run->portal_x + 1, y, TK_PORTAL);
+    }
+
+    /* 9. Clear the spawn point of trees. */
+    for (x = WORLD_WIDTH / 2 - 3; x <= WORLD_WIDTH / 2 + 3; x++)
+    {
+        for (y = 0; y < game->surface_y[x]; y++) world_tile_set(game, x, y, TK_AIR);
+    }
+}
+
+/* ============================================================================
+ * 5. Simulation
+ * ============================================================================ */
+
+#define MOVE_HIT_X        1u
+#define MOVE_HIT_FLOOR    2u
+#define MOVE_HIT_CEILING  4u
+
+static int world_box_overlaps_solid(const GameState *game, float x, float y, float width, float height)
+{
+    int32 tile_x, tile_y, x0, x1, y0, y1;
+    x0 = (int32)floorf(x);
+    x1 = (int32)floorf(x + width - 0.0001f);
+    y0 = (int32)floorf(y);
+    y1 = (int32)floorf(y + height - 0.0001f);
+    for (tile_y = y0; tile_y <= y1; tile_y++)
+    {
+        for (tile_x = x0; tile_x <= x1; tile_x++)
+        {
+            if (world_tile_is_solid(game, tile_x, tile_y)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int point_in_box(float px, float py, float x, float y, float width, float height)
+{
+    return px >= x && px <= x + width && py >= y && py <= y + height;
+}
+
+static int box_overlaps_box(float ax, float ay, float aw, float ah, float bx, float by, float bw, float bh)
+{
+    return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+}
+
+/* Moves a box through the tile grid, one axis at a time, in steps smaller than
+   half a tile so nothing tunnels. On contact it snaps flush to the tile edge. */
+static uint32 world_box_move(const GameState *game, float *x, float *y, float width, float height, float dx, float dy)
+{
+    uint32 hits = 0, steps, i;
+    float step_x, step_y, largest;
+    largest = fmaxf(fabsf(dx), fabsf(dy));
+    steps = (uint32)ceilf(largest / 0.4f);
+    if (steps < 1u) steps = 1u;
+    step_x = dx / (float)steps;
+    step_y = dy / (float)steps;
+    for (i = 0; i < steps; i++)
+    {
+        if (step_x != 0.0f)
+        {
+            *x += step_x;
+            if (world_box_overlaps_solid(game, *x, *y, width, height))
+            {
+                if (step_x > 0.0f) *x = floorf(*x + width) - width - 0.001f;
+                else *x = floorf(*x) + 1.0f;
+                hits |= MOVE_HIT_X;
+                step_x = 0.0f;
+            }
+        }
+        if (step_y != 0.0f)
+        {
+            *y += step_y;
+            if (world_box_overlaps_solid(game, *x, *y, width, height))
+            {
+                if (step_y > 0.0f)
+                {
+                    *y = floorf(*y + height) - height - 0.001f;
+                    hits |= MOVE_HIT_FLOOR;
+                }
+                else
+                {
+                    *y = floorf(*y) + 1.0f;
+                    hits |= MOVE_HIT_CEILING;
+                }
+                step_y = 0.0f;
+            }
+        }
+    }
+    return hits;
+}
+
+static void particle_emit(GameState *game, float x, float y, float vx, float vy, float life, float size, Color color, uint32 flags)
+{
+    Particle *particle;
+    if (game->particle_count >= PARTICLE_MAX) return;
+    particle = &game->particles[game->particle_count++];
+    particle->x = x;
+    particle->y = y;
+    particle->vx = vx;
+    particle->vy = vy;
+    particle->life_max = life;
+    particle->life = life;
+    particle->size = size;
+    particle->phase = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);
+    particle->flags = flags;
+    particle->color = color;
+}
+
+static void particle_burst(GameState *game, float x, float y, Color color, uint32 count, float speed)
+{
+    uint32 i;
+    float angle, velocity;
+    for (i = 0; i < count; i++)
+    {
+        angle = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);
+        velocity = rng_range(&game->run->rng_state, 0.3f, 1.0f) * speed;
+        particle_emit(game, x, y, cosf(angle) * velocity, sinf(angle) * velocity - speed * 0.4f,
+                      rng_range(&game->run->rng_state, 0.35f, 0.8f), rng_range(&game->run->rng_state, 0.08f, 0.2f), color, 0u);
+    }
+}
+
+/* soft dust at the feet: landing, running, jumping */
+static void dust_puff(GameState *game, float x, float y, uint32 count, float spread)
+{
+    uint32 i;
+    for (i = 0; i < count; i++)
+    {
+        float direction = (i & 1u) ? 1.0f : -1.0f;
+        particle_emit(game, x + rng_range(&game->run->rng_state, -0.2f, 0.2f), y - 0.1f,
+                      direction * rng_range(&game->run->rng_state, 0.5f, 1.0f) * spread, rng_range(&game->run->rng_state, -1.2f, -0.3f),
+                      rng_range(&game->run->rng_state, 0.3f, 0.55f), rng_range(&game->run->rng_state, 0.12f, 0.22f),
+                      color_make(210, 196, 176, 255), PF_PUFF | PF_FLOAT);
+    }
+}
+
+static void pickup_spawn(GameState *game, uint8 item, float x, float y)
+{
+    Pickup *pickup;
+    uint32 index = game->run->pickup_count;
+    if (index >= PICKUP_MAX) index = rng_below(&game->run->rng_state, PICKUP_MAX);    /* full: overwrite one */
+    else game->run->pickup_count++;
+    pickup = &game->pickups[index];
+    pickup->item = item;
+    pickup->x = x - PICKUP_SIZE * 0.5f;
+    pickup->y = y - PICKUP_SIZE * 0.5f;
+    pickup->vx = rng_range(&game->run->rng_state, -3.0f, 3.0f);
+    pickup->vy = rng_range(&game->run->rng_state, -7.0f, -3.0f);
+    pickup->age = 0.0f;
+}
+
+static Vector2 player_center(const Player *player)
+{
+    return vector2_make(player->x + player->width * 0.5f, player->y + player->height * 0.5f);
+}
+
+static void player_heal(Player *player, int32 amount, int32 max_health)
+{
+    player->health = clamp_int32(player->health + amount, 0, max_health);
+}
+
+static void player_reset_at_spawn(GameState *game)
+{
+    Player *player = game->player;
+    int32 spawn_x = WORLD_WIDTH / 2;
+    uint32 i;
+    player->width = 0.8f;
+    player->height = 1.8f;
+    player->x = (float)spawn_x + 0.1f;
+    player->y = (float)game->surface_y[spawn_x] - player->height - 0.01f;
+    player->vx = 0.0f;
+    player->vy = 0.0f;
+    player->invulnerable_timer = 1.5f;
+    player->attack_cooldown = 0.0f;
+    player->swing_timer = 0.0f;
+    player->swing_angle = 0.0f;
+    player->coyote_timer = 0.0f;
+    player->jump_buffer_timer = 0.0f;
+    player->squash = 0.0f;
+    player->walk_phase = 0.0f;
+    player->on_ground = 0;
+    player->facing_left = 0;
+    for (i = 0; i < SCARF_POINTS; i++) game->scarf[i] = vector2_make(player->x + player->width * 0.5f, player->y + 0.55f + (float)i * 0.25f);
+}
+
+static uint32 game_score(const GameState *game)
+{
+    return game->run->gold + (game->run->floor - 1u) * 100u + game->run->kills * 5u;
+}
+
+/* Builds the current floor and puts the player at its entrance. */
+static void floor_enter(GameState *game, const GameConfig *config)
+{
+    int32 x, y;
+    world_generate(game, config);
+    for (y = 0; y < WORLD_HEIGHT; y++)
+        for (x = 0; x < WORLD_WIDTH; x++) game->explored[y][x] = 0;
+    game->minimap_timer = 0.0f;
+    player_reset_at_spawn(game);
+    game->run->enemy_count = 0;
+    game->run->pickup_count = 0;
+    game->particle_count = 0;
+    game->run->mine_x = -1;
+    game->run->mine_y = -1;
+    game->run->mine_progress = 0.0f;
+    game->run->spawn_timer = 4.0f;
+    game->drag_mode = DM_NONE;
+    game->camera.target = Vector2Scale(player_center(game->player), TILE_PIXELS);
+}
+
+static void run_start(GameState *game, const GameConfig *config)
+{
+    uint32 i;
+    if (config->world_seed > 0) game->run->run_seed = (uint32)config->world_seed;
+    else game->run->run_seed = rng_next(&game->run->rng_state) % 100000u;
+    game->run->mode = GM_PLAYING;
+    game->run->floor = 1u;
+    game->run->gold = 0u;
+    game->run->kills = 0u;
+    game->run->run_time = 0.0f;
+    game->run->portal_flash = 1.0f;
+    for (i = 0; i < ITEM_COUNT; i++) game->run->inventory[i] = 0u;
+    game->run->inventory[TK_TORCH] = 15u;
+    game->run->inventory[TK_PLANK] = 10u;
+    game->run->hotbar_index = 0u;
+    game->run->touch_place = 0;
+    game->player->health = config->max_health;
+    floor_enter(game, config);
+}
+
+static void game_state_init(GameState *game, const GameConfig *config)
+{
+    game->magic = GAME_MAGIC;
+    game->layout_size = (uint32)sizeof(GameState);
+    game->ensured_config = NULL;
+    game->ensured_reload = -1;
+    game->run = NULL;          /* the run's pointers are set by save_bind */
+    game->player = NULL;
+    game->enemies = NULL;
+    game->pickups = NULL;
+    game->surface_y = NULL;
+    game->tiles = NULL;
+    game->explored = NULL;
+    game->save_bytes = NULL;   /* a mapping from an older GameState layout (if any) stays mapped; it is one file */
+    game->save_size = 0u;
+    game->save_timer = 0.0f;
+    game->drag_mode = DM_NONE;
+    game->camera.offset = vector2_make(0.0f, 0.0f);
+    game->camera.target = vector2_make(0.0f, 0.0f);
+    game->camera.rotation = 0.0f;
+    game->camera.zoom = config->camera_zoom;
+    game->light_x0 = 0;
+    game->light_y0 = 0;
+    game->light_width = 0;
+    game->light_height = 0;
+    game->shake = 0.0f;
+    game->hurt_flash = 0.0f;
+    game->ambient_timer = 0.0f;
+    game->art_ready = 0;    /* textures of an older layout (if any) leak once; the GPU objects are tiny */
+    game->art_reload = -1;
+    game->touch_mode = 0;
+    game->touch_held = 0u;
+    game->touch_held_world = 0;
+    game->minimap_timer = 0.0f;
+    game->game_save_timer = 0.0f;
+    game->save_milliseconds = 0.0f;
+}
+
+static void player_damage(GameState *game, int32 amount, float from_x)
+{
+    Player *player = game->player;
+    if (player->invulnerable_timer > 0.0f || game->run->mode != GM_PLAYING || amount <= 0) return;
+    player->health -= amount;
+    player->invulnerable_timer = 0.9f;
+    Vector2 center = player_center(player);
+    player->vx = signf(center.x - from_x) * 11.0f;
+    player->vy = -9.0f;
+    game->shake = fmaxf(game->shake, 0.6f + 0.2f * (float)amount);
+    game->hurt_flash = 1.0f;
+    particle_burst(game, center.x, center.y, color_make(220, 40, 50, 255), 14u, 8.0f);
+    if (player->health <= 0)
+    {
+        player->health = 0;
+        game->run->mode = GM_DEAD;
+        if (game_score(game) > game->run->best_score) game->run->best_score = game_score(game);
+    }
+}
+
+typedef struct {
+    float move_x;        /* -1, 0 or 1 */
+    int   jump_pressed;
+    int   jump_held;
+} PlayerInput;
+
+static void player_update(GameState *game, const GameConfig *config, PlayerInput input, float dt)
+{
+    Player *player = game->player;
+    float target_vx, acceleration, fall_speed;
+    uint32 hits;
+    int32 fall_damage;
+
+    player->coyote_timer = player->on_ground ? 0.1f : player->coyote_timer - dt;
+    player->jump_buffer_timer = input.jump_pressed ? 0.12f : player->jump_buffer_timer - dt;
+    if (player->jump_buffer_timer > 0.0f && player->coyote_timer > 0.0f)
+    {
+        player->vy = -config->jump_speed;
+        player->squash = -0.22f;
+        dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 4u, 2.0f);
+        player->jump_buffer_timer = 0.0f;
+        player->coyote_timer = 0.0f;
+        player->on_ground = 0;
+    }
+
+    target_vx = input.move_x * config->move_speed;
+    acceleration = (player->on_ground ? 80.0f : 45.0f) * dt;
+    player->vx = approachf(player->vx, target_vx, acceleration);
+    if (input.move_x != 0.0f) player->facing_left = (uint8)(input.move_x < 0.0f);
+
+    player->vy += config->gravity * dt;
+    if (!input.jump_held && player->vy < 0.0f) player->vy += config->gravity * 1.6f * dt;    /* short hop on release */
+    if (player->vy > 48.0f) player->vy = 48.0f;
+
+    fall_speed = player->vy;
+    hits = world_box_move(game, &player->x, &player->y, player->width, player->height, player->vx * dt, player->vy * dt);
+
+    if (hits & MOVE_HIT_X)
+    {
+        /* Step up one-tile ledges while walking, like Terraria. */
+        float direction = signf(player->vx);
+        if (player->on_ground && input.move_x != 0.0f &&
+            !world_box_overlaps_solid(game, player->x + direction * 0.06f, player->y - 1.0f, player->width, player->height))
+        {
+            player->y -= 1.0f;
+            player->x += direction * 0.06f;
+        }
+        else
+        {
+            player->vx = 0.0f;
+        }
+    }
+    if (hits & MOVE_HIT_FLOOR)
+    {
+        if (!player->on_ground && fall_speed > 8.0f)
+        {
+            player->squash = mrui_clampf(fall_speed / 90.0f, 0.1f, 0.35f);
+            dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 2u + (uint32)(fall_speed / 8.0f), 3.0f);
+        }
+        if (fall_speed > 34.0f)
+        {
+            fall_damage = 1 + (int32)((fall_speed - 34.0f) / 4.0f);
+            player_damage(game, fall_damage, player_center(player).x);
+        }
+        player->vy = 0.0f;
+        player->on_ground = 1;
+    }
+    else
+    {
+        player->on_ground = 0;
+    }
+    if (hits & MOVE_HIT_CEILING) player->vy = 0.0f;
+
+    if (player->y < -20.0f) player->y = -20.0f;
+
+    /* animation: stride follows distance walked, squash springs back */
+    if (player->on_ground)
+    {
+        float previous = player->walk_phase;
+        player->walk_phase += fabsf(player->vx) * dt * 2.4f;
+        if (fabsf(player->vx) > 4.0f && floorf(previous / PI) != floorf(player->walk_phase / PI))    /* each footfall */
+            dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 1u, 1.0f);
+    }
+    player->squash *= expf(-12.0f * dt);
+
+    player->invulnerable_timer -= dt;
+    player->attack_cooldown -= dt;
+    player->swing_timer -= dt;
+}
+
+static void enemy_remove(GameState *game, uint32 index)
+{
+    game->run->enemy_count--;
+    game->enemies[index] = game->enemies[game->run->enemy_count];
+}
+
+static void enemy_kill(GameState *game, uint32 index)
+{
+    Enemy *enemy = &game->enemies[index];
+    particle_burst(game, enemy->x + enemy->width * 0.5f, enemy->y + enemy->height * 0.5f, ENEMY_INFO[enemy->kind].color, 20u, 9.0f);
+    game->shake = fmaxf(game->shake, 0.35f);
+    if (rng_float(&game->run->rng_state) < 0.3f) pickup_spawn(game, ITEM_HEART, enemy->x + enemy->width * 0.5f, enemy->y);
+    if (rng_float(&game->run->rng_state) < 0.5f) pickup_spawn(game, TK_TORCH, enemy->x + enemy->width * 0.5f, enemy->y);
+    game->run->gold += 1u + game->run->floor;
+    game->run->kills++;
+    enemy_remove(game, index);
+}
+
+/* Tries a few random spots around (not on) the screen for a new enemy. */
+static void enemy_spawn_try(GameState *game, const GameConfig *config)
+{
+    uint32 attempt;
+    int32 x, y, floor_y;
+    Vector2 center = player_center(game->player);
+    float health_scale;
+    Enemy *enemy;
+    uint8 kind;
+
+    health_scale = DIFFICULTY_HEALTH_SCALE[config->difficulty];
+
+    for (attempt = 0; attempt < 24u; attempt++)
+    {
+        float side = (rng_float(&game->run->rng_state) < 0.5f) ? -1.0f : 1.0f;
+        x = (int32)(center.x + side * rng_range(&game->run->rng_state, 24.0f, 44.0f));
+        y = (int32)(center.y + rng_range(&game->run->rng_state, -16.0f, 16.0f));
+        if (x < 3 || x >= WORLD_WIDTH - 3 || y < 2 || y >= WORLD_HEIGHT - 3) continue;
+        if (world_tile_is_solid(game, x, y) || world_tile_is_solid(game, x, y - 1) || world_tile_is_solid(game, x + 1, y)) continue;
+
+        kind = (y > game->surface_y[x] + 8 && rng_float(&game->run->rng_state) < 0.5f) ? EK_BAT : EK_SLIME;
+        if (kind == EK_SLIME)
+        {
+            /* drop to the ground below */
+            for (floor_y = y; floor_y < y + 12 && !world_tile_is_solid(game, x, floor_y + 1); floor_y++) {}
+            if (!world_tile_is_solid(game, x, floor_y + 1)) continue;
+            y = floor_y;
+        }
+
+        enemy = &game->enemies[game->run->enemy_count++];
+        enemy->kind = kind;
+        enemy->on_ground = 0;
+        enemy->width = ENEMY_INFO[kind].width;
+        enemy->height = ENEMY_INFO[kind].height;
+        enemy->x = (float)x;
+        enemy->y = (float)y + 1.0f - enemy->height - 0.01f;
+        enemy->vx = 0.0f;
+        enemy->vy = 0.0f;
+        enemy->health = (int32)((float)ENEMY_INFO[kind].base_health * health_scale) + (int32)game->run->floor * 2;
+        enemy->hop_timer = rng_range(&game->run->rng_state, 0.3f, 1.2f);
+        enemy->hurt_timer = 0.0f;
+        enemy->phase = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);
+        return;
+    }
+}
+
+static void enemy_array_update(GameState *game, const GameConfig *config, float dt)
+{
+    uint32 i;
+    float dx, dy, distance, speed, target_x, target_y;
+    int32 damage;
+    uint32 hits;
+    Enemy *enemy;
+    Player *player = game->player;
+
+    Vector2 center = player_center(player);
+    speed = config->enemy_speed * (1.0f + 0.06f * (float)(game->run->floor - 1u));
+    damage = DIFFICULTY_DAMAGE[config->difficulty] + (int32)(game->run->floor / 4u);
+
+    /* spawning */
+    game->run->spawn_timer -= dt;
+    if (game->run->spawn_timer <= 0.0f)
+    {
+        float rate = config->enemy_spawn_rate * DIFFICULTY_SPAWN_SCALE[config->difficulty] * (1.0f + 0.25f * (float)(game->run->floor - 1u));
+        game->run->spawn_timer = (rate > 0.001f) ? rng_range(&game->run->rng_state, 0.5f, 1.5f) / rate : 1.0f;
+        if (rate > 0.001f && game->run->enemy_count < (uint32)config->enemy_cap) enemy_spawn_try(game, config);
+    }
+
+    for (i = 0; i < game->run->enemy_count;)
+    {
+        enemy = &game->enemies[i];
+        dx = center.x - (enemy->x + enemy->width * 0.5f);
+        dy = center.y - (enemy->y + enemy->height * 0.5f);
+        distance = sqrtf(dx * dx + dy * dy);
+
+        if (distance > 80.0f)
+        {
+            enemy_remove(game, i);    /* too far away to matter */
+            continue;
+        }
+
+        enemy->hurt_timer -= dt;
+        enemy->phase += dt;
+
+        switch (enemy->kind)
+        {
+            case EK_SLIME:
+            {
+                enemy->vy += config->gravity * 0.8f * dt;
+                if (enemy->vy > 40.0f) enemy->vy = 40.0f;
+                if (enemy->on_ground)
+                {
+                    enemy->vx = approachf(enemy->vx, 0.0f, 30.0f * dt);
+                    enemy->hop_timer -= dt;
+                    if (enemy->hop_timer <= 0.0f)
+                    {
+                        float direction = (distance < 30.0f) ? signf(dx) : ((rng_float(&game->run->rng_state) < 0.5f) ? -1.0f : 1.0f);
+                        enemy->vx = direction * speed * rng_range(&game->run->rng_state, 0.8f, 1.25f);
+                        enemy->vy = -rng_range(&game->run->rng_state, 11.0f, 17.0f);
+                        enemy->hop_timer = rng_range(&game->run->rng_state, 0.7f, 1.5f);
+                        enemy->on_ground = 0;
+                    }
+                }
+                hits = world_box_move(game, &enemy->x, &enemy->y, enemy->width, enemy->height, enemy->vx * dt, enemy->vy * dt);
+                if (hits & MOVE_HIT_X) enemy->vx = -enemy->vx * 0.4f;
+                if (hits & MOVE_HIT_FLOOR)
+                {
+                    enemy->vy = 0.0f;
+                    enemy->on_ground = 1;
+                }
+                else
+                {
+                    enemy->on_ground = 0;
+                }
+                if (hits & MOVE_HIT_CEILING) enemy->vy = 0.0f;
+            } break;
+
+            case EK_BAT:
+            {
+                if (distance < 26.0f)
+                {
+                    target_x = dx / (distance + 0.001f);
+                    target_y = dy / (distance + 0.001f) + sinf(enemy->phase * 5.0f) * 0.8f;
+                }
+                else
+                {
+                    target_x = cosf(enemy->phase * 0.7f);
+                    target_y = sinf(enemy->phase * 1.3f);
+                }
+                enemy->vx = approachf(enemy->vx, target_x * speed * 1.3f, 18.0f * dt);
+                enemy->vy = approachf(enemy->vy, target_y * speed * 1.3f, 18.0f * dt);
+                hits = world_box_move(game, &enemy->x, &enemy->y, enemy->width, enemy->height, enemy->vx * dt, enemy->vy * dt);
+                if (hits & MOVE_HIT_X) enemy->vx = -enemy->vx * 0.6f;
+                if (hits & (MOVE_HIT_FLOOR | MOVE_HIT_CEILING)) enemy->vy = -enemy->vy * 0.6f;
+            } break;
+        }
+
+        if (game->run->mode == GM_PLAYING &&
+            box_overlaps_box(enemy->x, enemy->y, enemy->width, enemy->height, player->x, player->y, player->width, player->height))
+        {
+            player_damage(game, damage, enemy->x + enemy->width * 0.5f);
+        }
+        i++;
+    }
+}
+
+/* Tools aimed at a point (mouse or touch): melee an enemy there, place a block, or mine. */
+static void tool_update(GameState *game, const GameConfig *config, Vector2 mouse_tiles, int use, int place, float dt)
+{
+    Player *player = game->player;
+    Vector2 center = player_center(player);
+    float dx, dy, distance, aim_angle, tile_center_x, tile_center_y;
+    int32 tile_x, tile_y;
+    uint32 i;
+    uint8 kind, item;
+    int mining = 0;
+
+    dx = mouse_tiles.x - center.x;
+    dy = mouse_tiles.y - center.y;
+    distance = sqrtf(dx * dx + dy * dy);
+    aim_angle = atan2f(dy, dx);
+    tile_x = (int32)floorf(mouse_tiles.x);
+    tile_y = (int32)floorf(mouse_tiles.y);
+    tile_center_x = (float)tile_x + 0.5f;
+    tile_center_y = (float)tile_y + 0.5f;
+
+    if (use)
+    {
+        player->facing_left = (uint8)(dx < 0.0f);
+
+        /* 1. melee: an enemy under the cursor takes the click even when it can't be hit yet */
+        for (i = 0; i < game->run->enemy_count; i++)
+        {
+            Enemy *enemy = &game->enemies[i];
+            if (!point_in_box(mouse_tiles.x, mouse_tiles.y, enemy->x, enemy->y, enemy->width, enemy->height)) continue;
+            if (distance > config->reach + 1.0f || player->attack_cooldown > 0.0f) break;
+            enemy->health -= 3 + (int32)(game->run->floor / 2u);
+            enemy->hurt_timer = 0.15f;
+            enemy->vx = signf(enemy->x + enemy->width * 0.5f - center.x) * 12.0f;
+            enemy->vy = -7.0f;
+            player->attack_cooldown = 0.3f;
+            player->swing_timer = 0.2f;
+            player->swing_angle = aim_angle;
+            particle_burst(game, mouse_tiles.x, mouse_tiles.y, color_make(255, 240, 200, 255), 6u, 6.0f);
+            if (enemy->health <= 0) enemy_kill(game, i);
+            return;
+        }
+
+        if (distance <= config->reach)
+        {
+            kind = world_tile_get(game, tile_x, tile_y);
+            if (place)
+            {
+                /* 2. place: needs an empty tile touching something, and must not trap anyone */
+                item = HOTBAR_ITEMS[game->run->hotbar_index];
+                if (kind == TK_AIR && game->run->inventory[item] > 0u &&
+                    (world_tile_get(game, tile_x - 1, tile_y) != TK_AIR || world_tile_get(game, tile_x + 1, tile_y) != TK_AIR ||
+                     world_tile_get(game, tile_x, tile_y - 1) != TK_AIR || world_tile_get(game, tile_x, tile_y + 1) != TK_AIR ||
+                     tile_y > game->surface_y[tile_x]))
+                {
+                    int blocked = 0;
+                    if (TILE_INFO[item].solid)
+                    {
+                        blocked = box_overlaps_box((float)tile_x, (float)tile_y, 1.0f, 1.0f, player->x, player->y, player->width, player->height);
+                        for (i = 0; i < game->run->enemy_count && !blocked; i++)
+                        {
+                            Enemy *enemy = &game->enemies[i];
+                            blocked = box_overlaps_box((float)tile_x, (float)tile_y, 1.0f, 1.0f, enemy->x, enemy->y, enemy->width, enemy->height);
+                        }
+                    }
+                    if (!blocked)
+                    {
+                        world_tile_set(game, tile_x, tile_y, item);
+                        game->run->inventory[item]--;
+                        player->swing_timer = 0.12f;
+                        player->swing_angle = aim_angle;
+                    }
+                }
+            }
+            else if (TILE_INFO[kind].hardness > 0.0f)
+            {
+                /* 3. mine */
+                mining = 1;
+                if (tile_x != game->run->mine_x || tile_y != game->run->mine_y)
+                {
+                    game->run->mine_x = tile_x;
+                    game->run->mine_y = tile_y;
+                    game->run->mine_progress = 0.0f;
+                }
+                game->run->mine_progress += config->mine_speed * dt / TILE_INFO[kind].hardness;
+                if (player->swing_timer <= 0.0f)
+                {
+                    player->swing_timer = 0.25f;
+                    player->swing_angle = aim_angle;
+                    particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 2u, 4.0f);
+                }
+                if (game->run->mine_progress >= 1.0f)
+                {
+                    world_tile_set(game, tile_x, tile_y, TK_AIR);
+                    if (TILE_INFO[kind].drop != TK_AIR) pickup_spawn(game, TILE_INFO[kind].drop, tile_center_x, tile_center_y);
+                    particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 10u, 6.0f);
+                    game->run->mine_progress = 0.0f;
+                    game->run->mine_x = -1;
+                    game->run->mine_y = -1;
+                }
+            }
+        }
+    }
+    if (!mining) game->run->mine_progress = fmaxf(0.0f, game->run->mine_progress - dt * 2.0f);
+}
+
+static void pickup_array_update(GameState *game, const GameConfig *config, float dt)
+{
+    uint32 i, hits;
+    float dx, dy, distance;
+    int collectable, remove;
+    Pickup *pickup;
+    Player *player = game->player;
+    Vector2 center = player_center(player);
+
+    for (i = 0; i < game->run->pickup_count;)
+    {
+        pickup = &game->pickups[i];
+        pickup->age += dt;
+        dx = center.x - (pickup->x + PICKUP_SIZE * 0.5f);
+        dy = center.y - (pickup->y + PICKUP_SIZE * 0.5f);
+        distance = sqrtf(dx * dx + dy * dy);
+        collectable = game->run->mode == GM_PLAYING && pickup->age > 0.35f;
+        remove = pickup->age > 180.0f;
+
+        if (collectable && distance < 0.9f)
+        {
+            uint8 item = pickup->item;
+            if (item == ITEM_HEART)
+            {
+                player_heal(player, 3, config->max_health);
+            }
+            else
+            {
+                game->run->inventory[item]++;
+                game->run->gold += TILE_INFO[item].value;
+                if (item == TK_CRYSTAL) player_heal(player, 1, config->max_health);
+            }
+            remove = 1;
+        }
+        else if (collectable && distance < 4.0f)
+        {
+            /* magnet: fly straight to the player, through walls */
+            pickup->x += dx / distance * 16.0f * dt;
+            pickup->y += dy / distance * 16.0f * dt;
+        }
+        else
+        {
+            pickup->vy = fminf(pickup->vy + config->gravity * 0.7f * dt, 30.0f);
+            hits = world_box_move(game, &pickup->x, &pickup->y, PICKUP_SIZE, PICKUP_SIZE, pickup->vx * dt, pickup->vy * dt);
+            if (hits & MOVE_HIT_X) pickup->vx = 0.0f;
+            if (hits & (MOVE_HIT_FLOOR | MOVE_HIT_CEILING))
+            {
+                pickup->vy = 0.0f;
+                pickup->vx *= 0.6f;
+            }
+        }
+
+        if (remove)
+        {
+            game->run->pickup_count--;
+            game->pickups[i] = game->pickups[game->run->pickup_count];    /* swap-remove; recheck slot i */
+            continue;
+        }
+        i++;
+    }
+}
+
+static void particle_array_update(GameState *game, float dt)
+{
+    uint32 i;
+    Particle *particle;
+    for (i = 0; i < game->particle_count;)
+    {
+        particle = &game->particles[i];
+        particle->life -= dt;
+        if (particle->life <= 0.0f)
+        {
+            game->particle_count--;
+            game->particles[i] = game->particles[game->particle_count];    /* swap-remove; recheck slot i */
+            continue;
+        }
+        if (particle->flags & PF_WANDER)
+        {
+            particle->vx += sinf(particle->phase + particle->life * 2.3f) * 3.0f * dt;
+            particle->vy += cosf(particle->phase * 1.7f + particle->life * 1.9f) * 3.0f * dt;
+        }
+        if (particle->flags & PF_PUFF)
+        {
+            particle->size += dt * 0.35f;
+            particle->vx *= expf(-4.0f * dt);
+            particle->vy *= expf(-4.0f * dt);
+        }
+        if (!(particle->flags & PF_FLOAT)) particle->vy += 30.0f * dt;
+        particle->x += particle->vx * dt;
+        particle->y += particle->vy * dt;
+        i++;
+    }
+}
+
+/* The scarf: a chain tied to the neck. Each link sags and drifts behind, then is pulled back to a fixed length. */
+static void scarf_update(GameState *game, float dt, float time)
+{
+    const Player *player = game->player;
+    float behind = player->facing_left ? 1.0f : -1.0f, link = 0.2f;
+    uint32 i;
+    game->scarf[0] = vector2_make(player->x + player->width * 0.5f + behind * 0.12f, player->y + player->height - 20.0f / TILE_PIXELS);
+    for (i = 1; i < SCARF_POINTS; i++)
+    {
+        Vector2 *point = &game->scarf[i];
+        Vector2 offset;
+        float length;
+        point->x += (behind * 3.0f - player->vx * 0.3f) * dt;
+        point->y += (1.2f + sinf(time * 7.0f - (float)i * 0.9f) * 2.0f) * dt;
+        offset = Vector2Subtract(*point, game->scarf[i - 1]);
+        length = Vector2Length(offset);
+        if (length > 0.0001f) *point = Vector2Add(game->scarf[i - 1], Vector2Scale(offset, link / length));
+    }
+}
+
+/* Life in the scenery: a few random visible tiles per frame may spawn fireflies,
+   cave dust, torch embers, crystal sparkles or portal wisps. */
+static void ambient_update(GameState *game, int32 x0, int32 y0, int32 x1, int32 y1, float dt)
+{
+    uint32 sample;
+    game->ambient_timer += dt;
+    if (game->particle_count + 120u > PARTICLE_MAX || x1 <= x0 || y1 <= y0) return;
+    for (sample = 0; sample < 24u; sample++)
+    {
+        int32 x = x0 + (int32)rng_below(&game->run->rng_state, (uint32)(x1 - x0));
+        int32 y = y0 + (int32)rng_below(&game->run->rng_state, (uint32)(y1 - y0));
+        uint8 kind = game->tiles[y][x];
+        float roll = rng_float(&game->run->rng_state);
+        float fx = (float)x + rng_float(&game->run->rng_state), fy = (float)y + rng_float(&game->run->rng_state);
+        if (kind == TK_TORCH && roll < 0.25f)
+            particle_emit(game, (float)x + 0.5f, (float)y + 0.25f, rng_range(&game->run->rng_state, -0.4f, 0.4f), rng_range(&game->run->rng_state, -2.2f, -1.0f),
+                          rng_range(&game->run->rng_state, 0.6f, 1.2f), 0.06f, color_make(255, 170, 70, 255), PF_GLOW | PF_FLOAT);
+        else if (kind == TK_CRYSTAL && roll < 0.04f)
+            particle_emit(game, fx, fy, 0.0f, -0.3f, 0.8f, 0.07f, color_make(240, 150, 255, 255), PF_GLOW | PF_FLOAT);
+        else if (kind == TK_PORTAL && roll < 0.5f)
+            particle_emit(game, fx, fy + 0.5f, rng_range(&game->run->rng_state, -0.5f, 0.5f), rng_range(&game->run->rng_state, -1.6f, -0.6f),
+                          rng_range(&game->run->rng_state, 0.8f, 1.6f), 0.08f, color_make(200, 130, 255, 255), PF_GLOW | PF_FLOAT | PF_WANDER);
+        else if (kind == TK_AIR && y <= game->surface_y[x] && y > game->surface_y[x] - 6 && roll < 0.012f)
+            particle_emit(game, fx, fy, 0.0f, 0.0f, rng_range(&game->run->rng_state, 3.0f, 6.0f), 0.06f, color_make(220, 255, 120, 255),
+                          PF_GLOW | PF_FLOAT | PF_WANDER);
+        else if (kind == TK_AIR && y > game->surface_y[x] + 2 && roll < 0.01f)
+            particle_emit(game, fx, fy, rng_range(&game->run->rng_state, -0.15f, 0.15f), rng_range(&game->run->rng_state, -0.1f, 0.15f),
+                          rng_range(&game->run->rng_state, 2.0f, 4.0f), 0.05f, color_make(200, 190, 170, 140), PF_FLOAT | PF_WANDER);
+    }
+}
+
+static int player_touches_portal(const GameState *game)
+{
+    const Player *player = game->player;
+    return box_overlaps_box(player->x, player->y, player->width, player->height,
+                            (float)game->run->portal_x, (float)game->run->portal_y, 2.0f, 3.0f);
+}
+
+/* ============================================================================
+ * 6. Lighting
+ *
+ * Recomputed every frame for the visible tiles plus a margin, in RGB: sunlight
+ * falls straight down each column until it meets a solid tile, emitting tiles
+ * add their own colored light, the player's lantern adds a warm pool, then
+ * four sweeps spread it with falloff (faster through solid tiles). The result
+ * is uploaded as a small texture and multiplied over the world with bilinear
+ * filtering, so light is smooth instead of blocky. No caches: editing tiles
+ * needs no invalidation. Lit tiles are also marked explored for the minimap.
+ * ============================================================================ */
+
+static const float LANTERN_COLOR[3] = { 1.0f, 0.86f, 0.66f };
+
+static void light_map_compute(GameState *game, const GameConfig *config, int32 view_x0, int32 view_y0, int32 view_x1, int32 view_y1)
+{
+    int32 x, y, x0, y0, x1, y1, width, height, local_x, local_y, pass, channel;
+    float sky, dx, dy, distance, lantern, sky_light[3], emission;
+    Vector2 center;
+    uint8 kind;
+
+    x0 = clamp_int32(view_x0 - LIGHT_MARGIN, 0, WORLD_WIDTH - 1);
+    y0 = clamp_int32(view_y0 - LIGHT_MARGIN, 0, WORLD_HEIGHT - 1);
+    x1 = clamp_int32(view_x1 + LIGHT_MARGIN, 0, WORLD_WIDTH - 1);
+    y1 = clamp_int32(view_y1 + LIGHT_MARGIN, 0, WORLD_HEIGHT - 1);
+    width = clamp_int32(x1 - x0 + 1, 1, LIGHT_MAX_W);
+    height = clamp_int32(y1 - y0 + 1, 1, LIGHT_MAX_H);
+    game->light_x0 = x0;
+    game->light_y0 = y0;
+    game->light_width = width;
+    game->light_height = height;
+
+    if (!config->lighting)
+    {
+        for (local_y = 0; local_y < height; local_y++)
+        {
+            for (local_x = 0; local_x < width; local_x++)
+            {
+                game->light[local_y][local_x][0] = 1.0f;
+                game->light[local_y][local_x][1] = 1.0f;
+                game->light[local_y][local_x][2] = 1.0f;
+                game->explored[y0 + local_y][x0 + local_x] = 1;
+            }
+        }
+        return;
+    }
+
+    /* daylight: mostly white, tinted a little by the sky */
+    for (channel = 0; channel < 3; channel++) sky_light[channel] = 0.86f + 0.14f * config->sky_color[channel];
+
+    /* 1. sources: sunlight per column, emitting tiles, and per-tile falloff */
+    for (local_x = 0; local_x < width; local_x++)
+    {
+        x = x0 + local_x;
+        sky = 1.0f;
+        for (y = 0; y < y0 && sky > 0.0f; y++)    /* above the map: only track the sunlight; once blocked it stays blocked */
+        {
+            kind = game->tiles[y][x];
+            if (TILE_INFO[kind].solid) sky = 0.0f;
+            else if (kind == TK_LEAVES) sky *= 0.8f;
+        }
+        for (y = y0; y < y0 + height; y++)
+        {
+            kind = game->tiles[y][x];
+            if (TILE_INFO[kind].solid) sky = 0.0f;
+            else if (kind == TK_LEAVES) sky *= 0.8f;
+            emission = TILE_INFO[kind].emission;
+            game->light[y - y0][local_x][0] = fmaxf(sky * sky_light[0], emission * (float)TILE_INFO[kind].glow.r / 255.0f);
+            game->light[y - y0][local_x][1] = fmaxf(sky * sky_light[1], emission * (float)TILE_INFO[kind].glow.g / 255.0f);
+            game->light[y - y0][local_x][2] = fmaxf(sky * sky_light[2], emission * (float)TILE_INFO[kind].glow.b / 255.0f);
+            game->light_decay[y - y0][local_x] = TILE_INFO[kind].solid ? 0.3f : 0.075f;
+        }
+    }
+
+    /* 2. the player's lantern */
+    center = player_center(game->player);
+    for (local_y = 0; local_y < height; local_y++)
+    {
+        dy = (float)(y0 + local_y) + 0.5f - center.y;
+        if (fabsf(dy) > config->light_radius) continue;
+        for (local_x = 0; local_x < width; local_x++)
+        {
+            dx = (float)(x0 + local_x) + 0.5f - center.x;
+            distance = sqrtf(dx * dx + dy * dy);
+            if (distance >= config->light_radius) continue;
+            lantern = 1.0f - distance / config->light_radius;
+            lantern = lantern * (2.0f - lantern);
+            for (channel = 0; channel < 3; channel++)
+            {
+                game->light[local_y][local_x][channel] = fmaxf(game->light[local_y][local_x][channel], lantern * LANTERN_COLOR[channel]);
+            }
+        }
+    }
+
+    /* 3. spread: left, right, down, up; twice so light turns corners */
+    for (pass = 0; pass < 2; pass++)
+    {
+        for (local_y = 0; local_y < height; local_y++)
+        {
+            float (*row)[3] = game->light[local_y];
+            const float *decay = game->light_decay[local_y];
+            for (local_x = 1; local_x < width; local_x++)
+                for (channel = 0; channel < 3; channel++)
+                    row[local_x][channel] = fmaxf(row[local_x][channel], row[local_x - 1][channel] - decay[local_x]);
+            for (local_x = width - 1; local_x-- > 0;)
+                for (channel = 0; channel < 3; channel++)
+                    row[local_x][channel] = fmaxf(row[local_x][channel], row[local_x + 1][channel] - decay[local_x]);
+        }
+        for (local_x = 0; local_x < width; local_x++)
+        {
+            for (local_y = 1; local_y < height; local_y++)
+                for (channel = 0; channel < 3; channel++)
+                    game->light[local_y][local_x][channel] = fmaxf(game->light[local_y][local_x][channel],
+                                                                   game->light[local_y - 1][local_x][channel] - game->light_decay[local_y][local_x]);
+            for (local_y = height - 1; local_y-- > 0;)
+                for (channel = 0; channel < 3; channel++)
+                    game->light[local_y][local_x][channel] = fmaxf(game->light[local_y][local_x][channel],
+                                                                   game->light[local_y + 1][local_x][channel] - game->light_decay[local_y][local_x]);
+        }
+    }
+
+    /* 4. what the player has seen, for the minimap */
+    for (local_y = 0; local_y < height; local_y++)
+    {
+        for (local_x = 0; local_x < width; local_x++)
+        {
+            const float *light = game->light[local_y][local_x];
+            if (light[0] + light[1] + light[2] > 0.3f) game->explored[y0 + local_y][x0 + local_x] = 1;
+        }
+    }
+}
+
+/* ============================================================================
+ * 7. Art and rendering
+ *
+ * All art is procedural. art_bake paints every tile into an atlas once (and
+ * again after each hot reload, so edits here show live): each solid kind has
+ * 2 variants x 16 edge masks, where the mask says which sides face open air
+ * and get an outline, a highlight and rounded corners. Decorations (grass
+ * tufts, flowers, mushrooms, pebbles, stalactites) are chosen per tile by hash,
+ * so they need no storage.
+ *
+ * Frame order: sky, sun, clouds, mountains (screen space) -> cave walls,
+ * tiles, decorations, entities (world) -> light multiplied over the world ->
+ * additive glows -> vignette and HUD.
+ * ============================================================================ */
+
+static Rectangle atlas_cell(uint32 row, uint32 column)
+{
+    return rectangle_make((float)(column * ATLAS_CELL + 1u), (float)(row * ATLAS_CELL + 1u), 16.0f, 16.0f);
+}
+
+/* distance gap between the two nearest of five feature points, wrapped so the tile repeats seamlessly */
+static float art_voronoi_edge(int32 px, int32 py, uint32 seed)
+{
+    float best = 1e9f, second = 1e9f, dx, dy, distance;
+    int32 i, offset_x, offset_y;
+    for (i = 0; i < 5; i++)
+    {
+        float fx = (float)(hash_tile(i, 0, seed) % 16u) + 0.5f, fy = (float)(hash_tile(i, 1, seed) % 16u) + 0.5f;
+        for (offset_y = -16; offset_y <= 16; offset_y += 16)
+        {
+            for (offset_x = -16; offset_x <= 16; offset_x += 16)
+            {
+                dx = (float)px + 0.5f - (fx + (float)offset_x);
+                dy = (float)py + 0.5f - (fy + (float)offset_y);
+                distance = sqrtf(dx * dx + dy * dy);
+                if (distance < best) { second = best; best = distance; }
+                else if (distance < second) second = distance;
+            }
+        }
+    }
+    return second - best;
+}
+
+static Color art_ore_pixel(uint8 kind, uint32 variant, int32 px, int32 py, Color base)
+{
+    uint32 blob, seed = 4001u + (uint32)kind * 31u + variant * 7u;
+    Color ore = TILE_INFO[kind].color;
+    for (blob = 0; blob < 3u; blob++)
+    {
+        float center_x = 3.0f + (float)(hash_tile((int32)blob, 0, seed) % 10u);
+        float center_y = 3.0f + (float)(hash_tile((int32)blob, 1, seed) % 10u);
+        float radius = 1.7f + (float)(hash_tile((int32)blob, 2, seed) % 9u) * 0.1f;
+        float dx = (float)px + 0.5f - center_x, dy = (float)py + 0.5f - center_y;
+        float distance = (kind == TK_CRYSTAL) ? fabsf(dx) * 0.8f + fabsf(dy) * 0.55f : sqrtf(dx * dx + dy * dy);
+        if (distance < radius)
+        {
+            float shine = 1.0f - 0.35f * (dx + dy) / radius;                    /* lit from the top left */
+            if (kind == TK_CRYSTAL) shine = (dx < 0.0f) ? 1.25f : 0.8f;         /* two facets */
+            if (distance < 0.75f && kind != TK_COPPER) shine = 1.5f;            /* glint */
+            return color_scale(ore, mrui_clampf(shine, 0.55f, 1.6f));
+        }
+        if (distance < radius + 0.9f) base = color_scale(base, 0.62f);         /* rim so nuggets read clearly */
+    }
+    return base;
+}
+
+static Color art_base_pixel(uint32 row, uint32 variant, int32 px, int32 py)
+{
+    uint32 seed = row * 977u + variant * 131u + 7u;
+    float n = noise_value_2d((float)px * 0.3f, (float)py * 0.3f, seed);
+    uint32 h = hash_tile(px, py, seed);
+    Color dirt = TILE_INFO[TK_DIRT].color, stone = TILE_INFO[TK_STONE].color, c = BLANK;
+    float edge;
+
+    switch (row)
+    {
+        case TK_DIRT:
+        case TK_GRASS:
+        case ART_ROW_WALL_DIRT:
+        {
+            c = color_scale(dirt, 0.8f + 0.32f * n);
+            if (h % 19u == 0u) c = color_scale(dirt, 1.3f);          /* pebble */
+            else if (h % 23u == 0u) c = color_scale(dirt, 0.6f);     /* root fleck */
+        } break;
+
+        case TK_STONE:
+        case TK_COPPER:
+        case TK_IRON:
+        case TK_GOLD:
+        case TK_CRYSTAL:
+        case ART_ROW_WALL_STONE:
+        {
+            edge = art_voronoi_edge(px, py, 500u + variant);
+            c = color_scale(stone, 0.86f + 0.22f * n);
+            if (edge < 1.0f) c = color_scale(c, 0.66f);
+            else if (edge < 2.0f) c = color_scale(c, 0.88f);
+            else if (h % 17u == 0u) c = color_scale(c, 1.18f);
+            if (row >= TK_COPPER && row <= TK_CRYSTAL) c = art_ore_pixel((uint8)row, variant, px, py, c);
+        } break;
+
+        case TK_BEDROCK:
+        {
+            edge = art_voronoi_edge(px, py, 900u + variant);
+            c = color_scale(TILE_INFO[TK_BEDROCK].color, 0.8f + 0.4f * n);
+            if (edge < 1.2f) c = color_make(18, 14, 24, 255);
+            else if (h % 29u == 0u) c = color_make(90, 60, 120, 255);
+        } break;
+
+        case TK_PLANK:
+        {
+            int32 board = py / 4;
+            float grain = noise_value_2d((float)px * 0.12f, (float)py * 1.1f + (float)board * 5.0f, seed);
+            c = color_scale(TILE_INFO[TK_PLANK].color, (0.9f + 0.1f * (float)((board + (int32)variant) & 1)) * (0.85f + 0.25f * grain));
+            if (py % 4 == 3) c = color_scale(TILE_INFO[TK_PLANK].color, 0.55f);
+            if ((px == 1 || px == 14) && py % 4 == 1) c = color_make(70, 64, 60, 255);    /* nails */
+        } break;
+
+        case TK_TRUNK:
+        {
+            float bark = noise_value_2d((float)px * 0.9f, (float)py * 0.15f, seed);
+            if (px < 3 || px > 12) return BLANK;
+            c = color_scale(TILE_INFO[TK_TRUNK].color, 0.72f + 0.45f * bark);
+            if (px == 3 || px == 12) c = color_scale(TILE_INFO[TK_TRUNK].color, 0.5f);
+            else if (px == 4) c = color_scale(c, 1.15f);
+        } break;
+
+        case TK_LEAVES:
+        {
+            float clump = noise_value_2d((float)px * 0.45f, (float)py * 0.45f, seed);
+            if (clump < 0.22f) return BLANK;
+            c = color_scale(TILE_INFO[TK_LEAVES].color, 0.68f + 0.65f * clump);
+            if (h % 13u == 0u) c = color_make(150, 200, 90, 255);
+            c.a = 255;
+        } break;
+
+        case TK_TORCH:
+        {
+            if (px >= 7 && px <= 8 && py >= 7) c = (px == 7) ? color_make(140, 95, 50, 255) : color_make(105, 70, 38, 255);
+            else if (px >= 6 && px <= 9 && py >= 5 && py <= 7) c = color_make(70, 50, 40, 255);
+        } break;
+
+        default: break;
+    }
+
+    if (row == ART_ROW_WALL_DIRT || row == ART_ROW_WALL_STONE)
+    {
+        c = color_make(c.r * 36 / 100, c.g * 38 / 100, c.b * 46 / 100, 255);    /* darker and a little cooler than the foreground */
+        if (row == ART_ROW_WALL_STONE && (py % 8 == 0 || (px + (py / 8) * 8) % 16 == 0)) c = color_scale(c, 0.75f);    /* old masonry */
+    }
+    return c;
+}
+
+/* outline, highlight and rounded corners on the sides that face open air */
+static Color art_edge_pixel(uint32 row, uint32 mask, int32 px, int32 py, Color c)
+{
+    int top = (mask & EDGE_TOP) != 0u, right = (mask & EDGE_RIGHT) != 0u;
+    int bottom = (mask & EDGE_BOTTOM) != 0u, left = (mask & EDGE_LEFT) != 0u;
+    int32 corner = 1;
+    int32 inv_x = 15 - px, inv_y = 15 - py;
+    int32 distance = 99;
+
+    if (c.a == 0) return c;
+    if (row == TK_LEAVES)
+    {
+        /* a fluffy round outline instead of a square: cut a noisy circle at the open sides */
+        float dx = (float)px - 7.5f, dy = (float)py - 7.5f, inset = 99.0f;
+        if (top) inset = fminf(inset, (float)py - 1.2f * noise_value_2d((float)px * 0.6f, 0.0f, 62u));
+        if (bottom) inset = fminf(inset, (float)inv_y - 1.6f * noise_value_2d((float)px * 0.6f, 1.0f, 62u));
+        if (left) inset = fminf(inset, (float)px - 1.2f * noise_value_2d(2.0f, (float)py * 0.6f, 62u));
+        if (right) inset = fminf(inset, (float)inv_x - 1.2f * noise_value_2d(3.0f, (float)py * 0.6f, 62u));
+        if ((top && left && dx * dx + dy * dy > 64.0f && dx < 0.0f && dy < 0.0f) || (top && right && dx * dx + dy * dy > 64.0f && dx > 0.0f && dy < 0.0f) ||
+            (bottom && left && dx * dx + dy * dy > 64.0f && dx < 0.0f && dy > 0.0f) || (bottom && right && dx * dx + dy * dy > 64.0f && dx > 0.0f && dy > 0.0f))
+            return BLANK;
+        if (inset < 0.0f) return BLANK;
+        if (inset < 1.0f) return color_scale(c, 0.55f);
+        if (top && inset < 2.5f) return color_scale(c, 1.2f);
+        return c;
+    }
+    if ((top && left && px + py <= corner) || (top && right && inv_x + py <= corner) ||
+        (bottom && left && px + inv_y <= corner) || (bottom && right && inv_x + inv_y <= corner)) return BLANK;
+
+    if (top) distance = py;
+    if (left && px < distance) distance = px;
+    if (right && inv_x < distance) distance = inv_x;
+    if (bottom && inv_y < distance) distance = inv_y;
+    if ((top && left && px + py == corner + 1) || (top && right && inv_x + py == corner + 1) ||
+        (bottom && left && px + inv_y == corner + 1) || (bottom && right && inv_x + inv_y == corner + 1)) distance = 0;
+
+    if (row == TK_GRASS)
+    {
+        uint32 h = hash_tile(px, 0, 77u);
+        int32 depth = 3 + (int32)(h % 3u);
+        Color grass = TILE_INFO[TK_GRASS].color;
+        if (top && py <= depth)
+        {
+            if (py == 0 || distance == 0) return color_make(38, 86, 40, 255);
+            if (py == 1) return color_make(140, 208, 96, 255);
+            if (py == depth) return color_make(52, 112, 46, 255);
+            return color_scale(grass, 0.9f + 0.2f * noise_value_2d((float)px * 0.5f, 3.0f, 9u));
+        }
+        if ((left && px <= 1 && py <= 3 + (int32)(hash_tile(0, py, 78u) % 4u)) ||
+            (right && inv_x <= 1 && py <= 3 + (int32)(hash_tile(1, py, 78u) % 4u))) return color_scale(grass, 0.75f);
+    }
+
+    if (distance == 0) return color_scale(c, 0.42f);
+    if (top && py == 1) return color_scale(c, 1.25f);
+    if (left && px == 1) return color_scale(c, 1.1f);
+    if (bottom && inv_y == 1) return color_scale(c, 0.78f);
+    if (right && inv_x == 1) return color_scale(c, 0.85f);
+    return c;
+}
+
+static Color art_decor_pixel(uint32 decor, int32 px, int32 py)
+{
+    uint32 h = hash_tile((int32)decor, px, 313u);
+    float dx, dy;
+    switch (decor)
+    {
+        case DECOR_TUFT + 0: case DECOR_TUFT + 1: case DECOR_TUFT + 2: case DECOR_TUFT + 3:
+        {
+            int32 blade;
+            for (blade = 0; blade < 6; blade++)
+            {
+                int32 blade_x = 2 + blade * 2 + (int32)(hash_tile(blade, 0, decor) % 2u);
+                int32 blade_height = 3 + (int32)(hash_tile(blade, 1, decor) % 6u);
+                if (px == blade_x && py >= 16 - blade_height)
+                    return (py == 16 - blade_height) ? color_make(160, 220, 110, 255) : ((blade & 1) ? color_make(78, 150, 62, 255) : color_make(98, 172, 72, 255));
+            }
+        } break;
+
+        case DECOR_FLOWER + 0: case DECOR_FLOWER + 1: case DECOR_FLOWER + 2:
+        {
+            static const Color PETALS[3] = { { 236, 84, 96, 255 }, { 250, 212, 72, 255 }, { 120, 156, 250, 255 } };
+            dx = (float)px - 7.5f;
+            dy = (float)py - 7.5f;
+            if (fabsf(dx) < 1.1f && fabsf(dy) < 1.1f) return color_make(255, 240, 170, 255);
+            if (fabsf(dx) + fabsf(dy) < 3.2f) return color_scale(PETALS[decor - DECOR_FLOWER], (dx + dy < 0.0f) ? 1.1f : 0.85f);
+            if ((px == 7 || px == 8) && py > 9) return color_make(70, 140, 60, 255);
+            if (py == 12 && (px == 6 || px == 9)) return color_make(90, 160, 70, 255);
+        } break;
+
+        case DECOR_MUSHROOM + 0: case DECOR_MUSHROOM + 1:
+        {
+            Color cap = (decor == DECOR_MUSHROOM) ? color_make(96, 210, 236, 255) : color_make(236, 120, 206, 255);
+            dx = (float)px - 7.5f;
+            dy = (float)py - 11.0f;
+            if (dy < 0.0f && dx * dx + dy * dy * 2.2f < 22.0f)
+            {
+                if ((h & 7u) == 0u) return color_make(255, 255, 255, 255);    /* spots */
+                return color_scale(cap, (dx < 0.0f) ? 1.15f : 0.85f);
+            }
+            if (px >= 7 && px <= 8 && py >= 11) return color_make(232, 222, 200, 255);
+        } break;
+
+        case DECOR_PEBBLE + 0: case DECOR_PEBBLE + 1:
+        {
+            dx = ((float)px - ((decor == DECOR_PEBBLE) ? 5.5f : 10.0f)) / 3.2f;
+            dy = ((float)py - 14.0f) / 2.0f;
+            if (dx * dx + dy * dy < 1.0f) return color_scale(TILE_INFO[TK_STONE].color, (dy < -0.2f) ? 1.2f : 0.8f);
+        } break;
+
+        case DECOR_STALACTITE + 0: case DECOR_STALACTITE + 1:
+        {
+            float half_width = (decor == DECOR_STALACTITE) ? 3.2f : 2.2f;
+            float length = (decor == DECOR_STALACTITE) ? 11.0f : 7.0f;
+            float width_here = half_width * (1.0f - (float)py / length);
+            dx = (float)px - 7.5f;
+            if ((float)py < length && fabsf(dx) < width_here)
+                return color_scale(TILE_INFO[TK_STONE].color, (dx < 0.0f) ? 1.0f : 0.7f);
+        } break;
+    }
+    return BLANK;
+}
+
+static Texture2D art_texture_from_pixels(Color *pixels, int32 width, int32 height, int filter)
+{
+    Image image;
+    Texture2D texture;
+    image.data = pixels;
+    image.width = width;
+    image.height = height;
+    image.mipmaps = 1;
+    image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    texture = LoadTextureFromImage(image);
+    SetTextureFilter(texture, filter);
+    SetTextureWrap(texture, TEXTURE_WRAP_CLAMP);    /* also required for non-power-of-two textures on WebGL 1 */
+    return texture;
+}
+
+static void art_release(GameState *game)
+{
+    if (!game->art_ready) return;
+    UnloadTexture(game->atlas);
+    UnloadTexture(game->glow_texture);
+    UnloadTexture(game->cloud_texture);
+    UnloadTexture(game->vignette_texture);
+    UnloadTexture(game->light_texture);
+    UnloadTexture(game->minimap_texture);
+    game->art_ready = 0;
+}
+
+static void art_bake(GameState *game)
+{
+    int32 x, y, row, column, px, py;
+    Color *pixels = game->art_pixels;
+
+    art_release(game);
+
+    /* tile atlas: every cell 18x18 with its border copied from the edge (extruded) */
+    for (row = 0; row < ART_ROW_COUNT; row++)
+    {
+        for (column = 0; column < ATLAS_COLUMNS; column++)
+        {
+            uint32 variant = (uint32)column / 16u, mask = (uint32)column % 16u;
+            int masked = (row < TK_COUNT && TILE_INFO[row].solid) || row == TK_LEAVES;
+            for (y = 0; y < ATLAS_CELL; y++)
+            {
+                for (x = 0; x < ATLAS_CELL; x++)
+                {
+                    Color c;
+                    px = clamp_int32(x - 1, 0, 15);
+                    py = clamp_int32(y - 1, 0, 15);
+                    if (row == ART_ROW_DECOR) c = art_decor_pixel((uint32)column, px, py);
+                    else
+                    {
+                        c = art_base_pixel((uint32)row, variant, px, py);
+                        if (masked) c = art_edge_pixel((uint32)row, mask, px, py, c);
+                    }
+                    pixels[(row * ATLAS_CELL + y) * ATLAS_WIDTH + column * ATLAS_CELL + x] = c;
+                }
+            }
+        }
+    }
+    game->atlas = art_texture_from_pixels(pixels, ATLAS_WIDTH, ATLAS_HEIGHT, TEXTURE_FILTER_POINT);
+
+    /* soft round glow: alpha falls off with the square of the distance */
+    for (y = 0; y < 64; y++)
+    {
+        for (x = 0; x < 64; x++)
+        {
+            float dx = ((float)x + 0.5f - 32.0f) / 32.0f, dy = ((float)y + 0.5f - 32.0f) / 32.0f;
+            float falloff = mrui_clampf(1.0f - sqrtf(dx * dx + dy * dy), 0.0f, 1.0f);
+            pixels[y * 64 + x] = color_make(255, 255, 255, (int32)(falloff * falloff * 255.0f));
+        }
+    }
+    game->glow_texture = art_texture_from_pixels(pixels, 64, 64, TEXTURE_FILTER_BILINEAR);
+
+    /* cloud: fractal noise inside a soft ellipse, lighter on top */
+    for (y = 0; y < 64; y++)
+    {
+        for (x = 0; x < 128; x++)
+        {
+            float dx = ((float)x - 64.0f) / 64.0f, dy = ((float)y - 40.0f) / 26.0f;
+            float shape = 1.0f - (dx * dx + dy * dy * (dy > 0.0f ? 2.5f : 1.0f));
+            float puff = noise_fbm_2d((float)x * 0.06f, (float)y * 0.09f, 4242u, 4u);
+            float alpha = mrui_clampf((shape + puff - 0.75f) * 3.0f, 0.0f, 1.0f);
+            int32 shade = 255 - (int32)((float)y * 0.9f);
+            pixels[y * 128 + x] = color_make(shade, shade, clamp_int32(shade + 6, 0, 255), (int32)(alpha * 255.0f));
+        }
+    }
+    game->cloud_texture = art_texture_from_pixels(pixels, 128, 64, TEXTURE_FILTER_BILINEAR);
+
+    /* vignette: dark corners, clear middle */
+    for (y = 0; y < 128; y++)
+    {
+        for (x = 0; x < 128; x++)
+        {
+            float dx = ((float)x + 0.5f - 64.0f) / 64.0f, dy = ((float)y + 0.5f - 64.0f) / 64.0f;
+            float amount = mrui_clampf((sqrtf(dx * dx + dy * dy) - 0.55f) / 0.85f, 0.0f, 1.0f);
+            pixels[y * 128 + x] = color_make(0, 0, 0, (int32)(amount * amount * 210.0f));
+        }
+    }
+    game->vignette_texture = art_texture_from_pixels(pixels, 128, 128, TEXTURE_FILTER_BILINEAR);
+
+    for (x = 0; x < LIGHT_MAX_W * LIGHT_MAX_H; x++) game->light_pixels[x] = WHITE;
+    game->light_texture = art_texture_from_pixels(game->light_pixels, LIGHT_MAX_W, LIGHT_MAX_H, TEXTURE_FILTER_BILINEAR);
+
+    for (x = 0; x < WORLD_WIDTH * WORLD_HEIGHT; x++) game->minimap_pixels[x] = BLANK;
+    game->minimap_texture = art_texture_from_pixels(game->minimap_pixels, WORLD_WIDTH, WORLD_HEIGHT, TEXTURE_FILTER_POINT);
+    game->minimap_timer = 0.0f;
+    game->art_ready = 1;
+}
+
+static void glow_draw(const GameState *game, Vector2 center, float radius, Color color)
+{
+    DrawTexturePro(game->glow_texture, rectangle_make(0.0f, 0.0f, 64.0f, 64.0f),
+                   rectangle_make(center.x - radius, center.y - radius, radius * 2.0f, radius * 2.0f), vector2_make(0.0f, 0.0f), 0.0f, color);
+}
+
+/* Which decoration (if any) sits in this air tile; derived from the tile hash, never stored. */
+static int32 decor_at(const GameState *game, int32 x, int32 y)
+{
+    uint32 h = hash_tile(x, y, 99u);
+    uint8 below = world_tile_get(game, x, y + 1), above = world_tile_get(game, x, y - 1);
+    int deep = y > game->surface_y[x] + 3;
+    if (below == TK_GRASS)
+    {
+        if (h % 10u < 6u) return DECOR_TUFT + (int32)((h >> 4) % 4u);
+        if (h % 10u < 7u) return DECOR_FLOWER + (int32)((h >> 4) % 3u);
+        return -1;
+    }
+    if (deep && (below == TK_STONE || below == TK_DIRT))
+    {
+        if (h % 13u == 0u) return DECOR_MUSHROOM + (int32)((h >> 5) % 2u);
+        if (h % 9u == 0u) return DECOR_PEBBLE + (int32)((h >> 5) % 2u);
+    }
+    if (deep && (above == TK_STONE || above == TK_DIRT) && h % 7u == 0u) return DECOR_STALACTITE + (int32)((h >> 6) % 2u);
+    return -1;
+}
+
+static uint32 tile_edge_mask(const GameState *game, int32 x, int32 y, uint8 kind)
+{
+    uint32 mask = 0u;
+    if (kind == TK_LEAVES)
+    {
+        /* leaves join leaves, trunks and the ground */
+        uint8 neighbor;
+        neighbor = world_tile_get(game, x, y - 1); if (neighbor != TK_LEAVES && neighbor != TK_TRUNK && !TILE_INFO[neighbor].solid) mask |= EDGE_TOP;
+        neighbor = world_tile_get(game, x + 1, y); if (neighbor != TK_LEAVES && neighbor != TK_TRUNK && !TILE_INFO[neighbor].solid) mask |= EDGE_RIGHT;
+        neighbor = world_tile_get(game, x, y + 1); if (neighbor != TK_LEAVES && neighbor != TK_TRUNK && !TILE_INFO[neighbor].solid) mask |= EDGE_BOTTOM;
+        neighbor = world_tile_get(game, x - 1, y); if (neighbor != TK_LEAVES && neighbor != TK_TRUNK && !TILE_INFO[neighbor].solid) mask |= EDGE_LEFT;
+        return mask;
+    }
+    if (!world_tile_is_solid(game, x, y - 1)) mask |= EDGE_TOP;
+    if (!world_tile_is_solid(game, x + 1, y)) mask |= EDGE_RIGHT;
+    if (!world_tile_is_solid(game, x, y + 1)) mask |= EDGE_BOTTOM;
+    if (!world_tile_is_solid(game, x - 1, y)) mask |= EDGE_LEFT;
+    return mask;
+}
+
+static void portal_draw(const GameState *game, float time)
+{
+    Vector2 center = vector2_make(((float)game->run->portal_x + 1.0f) * TILE_PIXELS, ((float)game->run->portal_y + 1.5f) * TILE_PIXELS);
+    int32 ring;
+    rlPushMatrix();
+    rlTranslatef(center.x, center.y, 0.0f);
+    rlScalef(0.62f, 1.0f, 1.0f);
+    DrawCircleV(vector2_make(0.0f, 0.0f), 24.0f, color_make(26, 6, 44, 255));
+    for (ring = 0; ring < 7; ring++)
+    {
+        float radius = 23.0f - (float)ring * 3.0f;
+        float spin = time * (50.0f + (float)ring * 28.0f) * ((ring & 1) ? 1.0f : -1.0f);
+        Color color = ColorLerp(color_make(120, 60, 230, 255), color_make(255, 150, 240, 255), (float)ring / 6.0f);
+        DrawRing(vector2_make(0.0f, 0.0f), radius - 1.8f, radius, spin, spin + 230.0f, 24, ColorAlpha(color, 0.85f));
+    }
+    DrawCircleV(vector2_make(0.0f, 0.0f), 4.0f + sinf(time * 5.0f), color_make(255, 230, 255, 255));
+    rlPopMatrix();
+}
+
+static void world_draw(const GameState *game, int32 x0, int32 y0, int32 x1, int32 y1, float time)
+{
+    int32 x, y, decor;
+    uint8 kind;
+    uint32 variant;
+    Vector2 position;
+    Color shadow = color_make(0, 0, 0, 120), clear = color_make(0, 0, 0, 0);
+
+    for (y = y0; y <= y1; y++)
+    {
+        for (x = x0; x <= x1; x++)
+        {
+            kind = game->tiles[y][x];
+            variant = hash_tile(x, y, 0u) & 1u;
+            position = vector2_make((float)x * TILE_PIXELS, (float)y * TILE_PIXELS);
+
+            /* cave wall behind open tiles, with contact shadows under and beside rock */
+            if (!TILE_INFO[kind].solid && y > game->surface_y[x])
+            {
+                uint32 wall_row = (y > game->surface_y[x] + 14) ? ART_ROW_WALL_STONE : ART_ROW_WALL_DIRT;
+                DrawTextureRec(game->atlas, atlas_cell(wall_row, variant * 16u), position, WHITE);
+                if (world_tile_is_solid(game, x, y - 1)) DrawRectangleGradientV((int)position.x, (int)position.y, 16, 7, shadow, clear);
+                if (world_tile_is_solid(game, x - 1, y)) DrawRectangleGradientH((int)position.x, (int)position.y, 5, 16, shadow, clear);
+                if (world_tile_is_solid(game, x + 1, y)) DrawRectangleGradientH((int)position.x + 11, (int)position.y, 5, 16, clear, shadow);
+            }
+
+            switch (kind)
+            {
+                case TK_AIR:
+                {
+                    decor = decor_at(game, x, y);
+                    if (decor >= 0) DrawTextureRec(game->atlas, atlas_cell(ART_ROW_DECOR, (uint32)decor), position, WHITE);
+                } break;
+
+                case TK_PORTAL: break;    /* drawn once as a whole */
+
+                case TK_TORCH:
+                {
+                    float flicker = sinf(time * 13.0f + (float)(hash_tile(x, y, 5u) % 100u));
+                    DrawTextureRec(game->atlas, atlas_cell(TK_TORCH, 0u), position, WHITE);
+                    DrawCircleV(vector2_make(position.x + 8.0f, position.y + 4.5f), 3.4f + flicker * 0.6f, color_make(255, 120, 40, 200));
+                    DrawCircleV(vector2_make(position.x + 8.0f, position.y + 5.0f), 2.3f + flicker * 0.3f, color_make(255, 205, 100, 255));
+                    DrawCircleV(vector2_make(position.x + 8.0f, position.y + 5.5f), 1.1f, color_make(255, 250, 225, 255));
+                } break;
+
+                case TK_TRUNK:
+                {
+                    DrawTextureRec(game->atlas, atlas_cell(TK_TRUNK, variant * 16u), position, WHITE);
+                } break;
+
+                default:
+                {
+                    DrawTextureRec(game->atlas, atlas_cell(kind, variant * 16u + tile_edge_mask(game, x, y, kind)), position, WHITE);
+                } break;
+            }
+        }
+    }
+
+    if (game->run->portal_x + 4 >= x0 && game->run->portal_x - 3 <= x1 && game->run->portal_y + 4 >= y0 && game->run->portal_y - 3 <= y1) portal_draw(game, time);
+
+    /* cracks on the tile being mined: more lines as it weakens */
+    if (game->run->mine_progress > 0.0f && game->run->mine_x >= 0)
+    {
+        float px = (float)game->run->mine_x * TILE_PIXELS, py = (float)game->run->mine_y * TILE_PIXELS;
+        float amount = mrui_clampf(game->run->mine_progress, 0.0f, 1.0f);
+        Color crack = color_make(16, 12, 10, 230);
+        DrawRectangleRec(rectangle_make(px, py, TILE_PIXELS, TILE_PIXELS), color_make(0, 0, 0, (int32)(amount * 90.0f)));
+        DrawLineEx(vector2_make(px + 8.0f, py + 8.0f), vector2_make(px + 3.0f, py + 2.0f), 1.0f, crack);
+        if (amount > 0.25f) DrawLineEx(vector2_make(px + 8.0f, py + 8.0f), vector2_make(px + 14.0f, py + 5.0f), 1.0f, crack);
+        if (amount > 0.5f) DrawLineEx(vector2_make(px + 8.0f, py + 8.0f), vector2_make(px + 6.0f, py + 15.0f), 1.0f, crack);
+        if (amount > 0.75f) DrawLineEx(vector2_make(px + 8.0f, py + 8.0f), vector2_make(px + 15.0f, py + 13.0f), 1.0f, crack);
+    }
+}
+
+static const Color HEART_COLOR = { 232, 52, 72, 255 };
+
+static void heart_draw(float x, float y, float size, Color color)
+{
+    Color outline = color_scale(color, 0.4f);
+    outline.a = color.a;
+    DrawCircleV(vector2_make(x + size * 0.3f, y + size * 0.32f), size * 0.3f, outline);
+    DrawCircleV(vector2_make(x + size * 0.7f, y + size * 0.32f), size * 0.3f, outline);
+    DrawTriangle(vector2_make(x - size * 0.02f, y + size * 0.4f), vector2_make(x + size * 0.5f, y + size * 1.02f),
+                 vector2_make(x + size * 1.02f, y + size * 0.4f), outline);
+    DrawCircleV(vector2_make(x + size * 0.3f, y + size * 0.32f), size * 0.24f, color);
+    DrawCircleV(vector2_make(x + size * 0.7f, y + size * 0.32f), size * 0.24f, color);
+    DrawTriangle(vector2_make(x + size * 0.07f, y + size * 0.42f), vector2_make(x + size * 0.5f, y + size * 0.92f),
+                 vector2_make(x + size * 0.93f, y + size * 0.42f), color);
+    DrawCircleV(vector2_make(x + size * 0.27f, y + size * 0.26f), size * 0.08f, ColorAlpha(WHITE, 0.7f * (float)color.a / 255.0f));
+}
+
+static void item_icon_draw(const GameState *game, uint8 item, float x, float y, float size, float alpha)
+{
+    if (item == ITEM_HEART)
+    {
+        heart_draw(x, y, size, ColorAlpha(HEART_COLOR, alpha));
+        return;
+    }
+    DrawTexturePro(game->atlas, atlas_cell(item, (item == TK_TORCH || item == TK_TRUNK) ? 0u : 15u),
+                   rectangle_make(x, y, size, size), vector2_make(0.0f, 0.0f), 0.0f, ColorAlpha(WHITE, alpha));
+    if (item == TK_TORCH) DrawCircleV(vector2_make(x + size * 0.5f, y + size * 0.3f), size * 0.16f, ColorAlpha(color_make(255, 210, 110, 255), alpha));
+}
+
+static void enemy_array_draw(const GameState *game, float time)
+{
+    uint32 i;
+    const Enemy *enemy;
+    Vector2 target = player_center(game->player);
+
+    for (i = 0; i < game->run->enemy_count; i++)
+    {
+        float px, py, width, height, look_x, look_y, look_length;
+        Color body;
+        enemy = &game->enemies[i];
+        px = enemy->x * TILE_PIXELS;
+        py = enemy->y * TILE_PIXELS;
+        width = enemy->width * TILE_PIXELS;
+        height = enemy->height * TILE_PIXELS;
+        look_x = target.x - (enemy->x + enemy->width * 0.5f);
+        look_y = target.y - (enemy->y + enemy->height * 0.5f);
+        look_length = sqrtf(look_x * look_x + look_y * look_y) + 0.001f;
+        look_x /= look_length;
+        look_y /= look_length;
+
+        switch (enemy->kind)
+        {
+            case EK_SLIME:
+            {
+                float squash = mrui_clampf(enemy->vy * 0.025f, -0.3f, 0.3f) + sinf(time * 4.0f + enemy->phase) * 0.04f;
+                float body_width = width * (1.0f + squash), body_height = height * (1.0f - squash);
+                float body_x = px + (width - body_width) * 0.5f, body_y = py + height - body_height;
+                Rectangle shape = rectangle_make(body_x, body_y, body_width, body_height);
+                Vector2 eye_left = vector2_make(body_x + body_width * 0.32f, body_y + body_height * 0.45f);
+                Vector2 eye_right = vector2_make(body_x + body_width * 0.68f, body_y + body_height * 0.45f);
+                body = (enemy->hurt_timer > 0.0f) ? WHITE : ENEMY_INFO[EK_SLIME].color;
+                if (enemy->on_ground) DrawEllipse((int)(px + width * 0.5f), (int)(py + height + 0.5f), width * 0.55f, 2.0f, color_make(0, 0, 0, 80));
+                DrawRectangleRounded(shape, 0.7f, 8, ColorAlpha(body, 0.82f));
+                DrawRectangleRounded(rectangle_make(body_x + body_width * 0.25f, body_y + body_height * 0.45f, body_width * 0.5f, body_height * 0.4f),
+                                     0.8f, 6, ColorAlpha(color_scale(body, 0.6f), 0.55f));
+                DrawRectangleRoundedLinesEx(shape, 0.7f, 8, 1.0f, color_scale(body, 0.45f));
+                DrawEllipse((int)(body_x + body_width * 0.28f), (int)(body_y + body_height * 0.25f), body_width * 0.12f, body_height * 0.1f, ColorAlpha(WHITE, 0.6f));
+                DrawCircleV(eye_left, 2.3f, WHITE);
+                DrawCircleV(eye_right, 2.3f, WHITE);
+                DrawCircleV(vector2_make(eye_left.x + look_x * 0.9f, eye_left.y + look_y * 0.9f), 1.2f, color_make(16, 30, 20, 255));
+                DrawCircleV(vector2_make(eye_right.x + look_x * 0.9f, eye_right.y + look_y * 0.9f), 1.2f, color_make(16, 30, 20, 255));
+            } break;
+
+            case EK_BAT:
+            {
+                float flap = sinf(time * 18.0f + enemy->phase);
+                Vector2 center = vector2_make(px + width * 0.5f, py + height * 0.5f);
+                Color wing, membrane;
+                body = (enemy->hurt_timer > 0.0f) ? WHITE : ENEMY_INFO[EK_BAT].color;
+                wing = color_scale(body, 0.55f);
+                membrane = color_scale(body, 0.85f);
+                /* wings: counter-clockwise triangles, tip moves with the flap */
+                DrawTriangle(center, vector2_make(center.x - width * 0.9f, center.y - height * 0.2f - flap * height * 0.7f),
+                             vector2_make(center.x - width * 0.35f, center.y + height * 0.45f), membrane);
+                DrawTriangle(center, vector2_make(center.x + width * 0.35f, center.y + height * 0.45f),
+                             vector2_make(center.x + width * 0.9f, center.y - height * 0.2f - flap * height * 0.7f), membrane);
+                DrawLineEx(center, vector2_make(center.x - width * 0.9f, center.y - height * 0.2f - flap * height * 0.7f), 1.0f, wing);
+                DrawLineEx(center, vector2_make(center.x + width * 0.9f, center.y - height * 0.2f - flap * height * 0.7f), 1.0f, wing);
+                DrawTriangle(vector2_make(center.x - 3.0f, center.y - 2.0f), vector2_make(center.x - 1.5f, center.y - 2.0f),
+                             vector2_make(center.x - 3.0f, center.y - 6.0f), wing);
+                DrawTriangle(vector2_make(center.x + 1.5f, center.y - 2.0f), vector2_make(center.x + 3.0f, center.y - 2.0f),
+                             vector2_make(center.x + 3.0f, center.y - 6.0f), wing);
+                DrawCircleV(center, height * 0.5f, wing);
+                DrawCircleV(center, height * 0.4f, body);
+                DrawCircleV(vector2_make(center.x - 1.4f + look_x, center.y - 0.6f), 1.0f, color_make(255, 90, 80, 255));
+                DrawCircleV(vector2_make(center.x + 1.4f + look_x, center.y - 0.6f), 1.0f, color_make(255, 90, 80, 255));
+            } break;
+        }
+    }
+}
+
+/* One sprite part relative to the feet, mirrored by facing and scaled by squash. */
+typedef struct {
+    float feet_x, feet_y;
+    float facing;                /* 1 = right, -1 = left */
+    float scale_x, scale_y;
+} SpriteFrame;
+
+static void sprite_part_draw(const SpriteFrame *frame, float x, float y, float width, float height, Color color, int outline)
+{
+    float left = (frame->facing > 0.0f) ? x : -(x + width);
+    Rectangle rectangle = rectangle_make(frame->feet_x + left * frame->scale_x, frame->feet_y + y * frame->scale_y,
+                                         width * frame->scale_x, height * frame->scale_y);
+    if (outline)
+    {
+        rectangle.x -= 1.0f;
+        rectangle.y -= 1.0f;
+        rectangle.width += 2.0f;
+        rectangle.height += 2.0f;
+    }
+    DrawRectangleRec(rectangle, color);
+}
+
+static void player_draw(const GameState *game, const GameConfig *config, float time)
+{
+    const Player *player = game->player;
+    SpriteFrame frame;
+    Color tunic = color_from_rgb(config->player_color);
+    Color tunic_dark = color_scale(tunic, 0.72f), skin = color_make(244, 200, 164, 255), hair = color_make(92, 56, 36, 255);
+    Color boots = color_make(70, 48, 36, 255), pants = color_make(58, 62, 96, 255), outline = color_make(24, 18, 22, 255);
+    float stride, lift_front, lift_back, arm_angle, swing_progress;
+    uint32 i;
+    int pass;
+
+    if (player->invulnerable_timer > 0.0f && fmodf(time * 20.0f, 2.0f) < 1.0f) return;    /* blink */
+
+    frame.feet_x = (player->x + player->width * 0.5f) * TILE_PIXELS;
+    frame.feet_y = (player->y + player->height) * TILE_PIXELS;
+    frame.facing = player->facing_left ? -1.0f : 1.0f;
+    frame.scale_x = 1.0f + player->squash * 0.6f;
+    frame.scale_y = 1.0f - player->squash;
+
+    /* scarf: a short chain trailing behind, drawn first so it sits behind the body */
+    for (i = 1; i < SCARF_POINTS; i++)
+    {
+        Vector2 a = Vector2Scale(game->scarf[i - 1], TILE_PIXELS), b = Vector2Scale(game->scarf[i], TILE_PIXELS);
+        float thickness = 3.2f - (float)i * 0.45f;
+        DrawLineEx(a, b, thickness + 2.0f, outline);
+        DrawLineEx(a, b, thickness, (i & 1) ? color_make(214, 58, 64, 255) : color_make(236, 84, 80, 255));
+    }
+
+    if (player->on_ground) DrawEllipse((int)frame.feet_x, (int)frame.feet_y, 7.0f, 1.8f, color_make(0, 0, 0, 70));
+    stride = player->on_ground ? sinf(player->walk_phase) * mrui_clampf(fabsf(player->vx) / 5.0f, 0.0f, 1.0f) : 0.0f;
+    lift_front = player->on_ground ? fmaxf(0.0f, -stride) * 2.0f : 1.5f;
+    lift_back = player->on_ground ? fmaxf(0.0f, stride) * 2.0f : 0.5f;
+
+    /* two passes: a dark silhouette one pixel larger, then the fill, for a clean outline */
+    for (pass = 0; pass < 2; pass++)
+    {
+        int is_outline = (pass == 0);
+        sprite_part_draw(&frame, -5.0f - stride * 2.0f, -10.0f - lift_back, 4.0f, 7.0f, is_outline ? outline : color_scale(pants, 0.8f), is_outline);
+        sprite_part_draw(&frame, -5.0f - stride * 2.0f, -3.0f - lift_back, 4.0f, 3.0f, is_outline ? outline : color_scale(boots, 0.8f), is_outline);
+        sprite_part_draw(&frame, 1.0f + stride * 2.0f, -10.0f - lift_front, 4.0f, 7.0f, is_outline ? outline : pants, is_outline);
+        sprite_part_draw(&frame, 1.0f + stride * 2.0f, -3.0f - lift_front, 5.0f, 3.0f, is_outline ? outline : boots, is_outline);
+        sprite_part_draw(&frame, -6.0f, -20.0f, 12.0f, 11.0f, is_outline ? outline : tunic, is_outline);
+        sprite_part_draw(&frame, -5.0f, -28.0f, 10.0f, 8.0f, is_outline ? outline : skin, is_outline);
+        sprite_part_draw(&frame, -6.0f, -29.5f, 12.0f, 3.5f, is_outline ? outline : hair, is_outline);
+        sprite_part_draw(&frame, -6.0f, -27.0f, 3.0f, 4.0f, is_outline ? outline : hair, is_outline);
+    }
+    sprite_part_draw(&frame, -6.0f, -20.0f, 3.0f, 11.0f, tunic_dark, 0);                 /* shade on the back */
+    sprite_part_draw(&frame, -6.0f, -20.0f, 12.0f, 1.5f, color_scale(tunic, 1.2f), 0);   /* collar light */
+    sprite_part_draw(&frame, -6.0f, -11.5f, 12.0f, 2.0f, color_make(96, 64, 40, 255), 0);
+    sprite_part_draw(&frame, 1.0f, -11.5f, 2.0f, 2.0f, color_make(240, 200, 90, 255), 0);
+    sprite_part_draw(&frame, 2.0f, -25.0f, 2.0f, 2.5f, color_make(30, 24, 36, 255), 0);
+    sprite_part_draw(&frame, 3.5f, -22.5f, 1.5f, 1.0f, color_make(236, 150, 140, 255), 0);
+
+    /* front arm and pickaxe: the arm swings while walking, follows the aim while working */
+    arm_angle = 90.0f + stride * 30.0f * frame.facing;
+    if (player->swing_timer > 0.0f)
+    {
+        swing_progress = 1.0f - player->swing_timer / 0.25f;
+        arm_angle = (player->swing_angle - 0.9f + swing_progress * 1.8f) * RAD2DEG;
+    }
+    {
+        Vector2 shoulder = vector2_make(frame.feet_x + 1.0f * frame.facing, frame.feet_y - 18.5f * frame.scale_y);
+        Vector2 hand = vector2_make(shoulder.x + cosf(arm_angle * DEG2RAD) * 8.0f, shoulder.y + sinf(arm_angle * DEG2RAD) * 8.0f);
+        if (player->swing_timer > 0.0f)
+        {
+            float tool_angle = arm_angle * DEG2RAD;
+            Vector2 head = vector2_make(hand.x + cosf(tool_angle) * 6.0f, hand.y + sinf(tool_angle) * 6.0f);
+            Vector2 normal = vector2_make(-sinf(tool_angle), cosf(tool_angle));
+            DrawLineEx(hand, head, 3.0f, outline);
+            DrawLineEx(hand, head, 1.6f, color_make(150, 104, 62, 255));
+            DrawLineEx(vector2_make(head.x - normal.x * 5.0f, head.y - normal.y * 5.0f), vector2_make(head.x + normal.x * 5.0f, head.y + normal.y * 5.0f),
+                       3.4f, outline);
+            DrawLineEx(vector2_make(head.x - normal.x * 4.5f, head.y - normal.y * 4.5f), vector2_make(head.x + normal.x * 4.5f, head.y + normal.y * 4.5f),
+                       2.0f, color_make(206, 212, 226, 255));
+        }
+        DrawLineEx(shoulder, hand, 4.6f, outline);
+        DrawLineEx(shoulder, hand, 3.0f, tunic_dark);
+        DrawCircleV(hand, 1.8f, skin);
+    }
+}
+
+static void jump_arc_draw(const GameState *game, const GameConfig *config, Color color)
+{
+    const Player *player = game->player;
+    float start_x = player_center(player).x, start_y = player->y + player->height;
+    float flight_time = 2.0f * config->jump_speed / config->gravity;
+    float run = (player->facing_left ? -1.0f : 1.0f) * config->move_speed;
+    float apex = config->jump_speed * config->jump_speed / (2.0f * config->gravity);
+    float t, x, y;
+    uint32 i;
+    for (i = 0; i <= 24u; i++)
+    {
+        t = flight_time * (float)i / 24.0f;
+        x = start_x + run * t;
+        y = start_y - config->jump_speed * t + 0.5f * config->gravity * t * t;
+        DrawCircleV(vector2_make(x * TILE_PIXELS, y * TILE_PIXELS), 1.6f, color);
+    }
+    x = start_x + run * flight_time * 0.5f;
+    DrawCircleLinesV(vector2_make(x * TILE_PIXELS, (start_y - apex) * TILE_PIXELS), 4.0f, color);
+    DrawText(TextFormat("apex %.1f tiles", apex), (int)(x * TILE_PIXELS + 6.0f), (int)((start_y - apex) * TILE_PIXELS - 12.0f), 10, color);
+}
+
+static void pickup_array_draw(const GameState *game, float time)
+{
+    uint32 i;
+    for (i = 0; i < game->run->pickup_count; i++)
+    {
+        const Pickup *pickup = &game->pickups[i];
+        float bob = (pickup->vy == 0.0f) ? sinf(time * 4.0f + (float)i) * 1.5f : 0.0f;
+        float size = PICKUP_SIZE * TILE_PIXELS * 1.4f;
+        item_icon_draw(game, pickup->item, (pickup->x + PICKUP_SIZE * 0.5f) * TILE_PIXELS - size * 0.5f,
+                       (pickup->y + PICKUP_SIZE * 0.5f) * TILE_PIXELS - size * 0.5f + bob - 1.0f, size, 1.0f);
+    }
+}
+
+static void particle_array_draw(const GameState *game, int glowing)
+{
+    uint32 i;
+    for (i = 0; i < game->particle_count; i++)
+    {
+        const Particle *particle = &game->particles[i];
+        float fade = particle->life / particle->life_max;
+        Vector2 position = vector2_make(particle->x * TILE_PIXELS, particle->y * TILE_PIXELS);
+        float size = particle->size * TILE_PIXELS;
+        if (((particle->flags & PF_GLOW) != 0u) != (glowing != 0)) continue;
+        if (particle->flags & PF_WANDER) fade *= 0.5f + 0.5f * sinf(particle->phase * 3.0f + particle->life * 4.0f);    /* fireflies blink */
+        if (glowing)
+        {
+            glow_draw(game, position, size * 3.5f, ColorAlpha(particle->color, fade * 0.55f));
+            DrawCircleV(position, size * 0.6f, ColorAlpha(particle->color, fade));
+        }
+        else if (particle->flags & PF_PUFF)
+        {
+            DrawCircleV(position, size, ColorAlpha(particle->color, fade * 0.5f));
+        }
+        else
+        {
+            DrawRectangleRec(rectangle_make(position.x - size * 0.5f, position.y - size * 0.5f, size, size), ColorAlpha(particle->color, fade));
+        }
+    }
+}
+
+/* Everything that shines: drawn additively after the light multiply, so it shows in the dark. */
+static void glow_pass_draw(const GameState *game, const GameConfig *config, int32 x0, int32 y0, int32 x1, int32 y1, float time)
+{
+    int32 x, y, decor;
+    uint32 i;
+    Vector2 center;
+
+    for (y = y0; y <= y1; y++)
+    {
+        for (x = x0; x <= x1; x++)
+        {
+            uint8 kind = game->tiles[y][x];
+            center = vector2_make(((float)x + 0.5f) * TILE_PIXELS, ((float)y + 0.5f) * TILE_PIXELS);
+            if (kind == TK_TORCH)
+            {
+                float flicker = 0.85f + 0.15f * sinf(time * 11.0f + (float)(hash_tile(x, y, 5u) % 100u));
+                glow_draw(game, vector2_make(center.x, center.y - 3.0f), 46.0f * flicker, color_make(255, 150, 60, 70));
+                glow_draw(game, vector2_make(center.x, center.y - 3.0f), 12.0f * flicker, color_make(255, 220, 140, 170));
+            }
+            else if (kind == TK_CRYSTAL)
+            {
+                glow_draw(game, center, 20.0f + 3.0f * sinf(time * 2.0f + (float)x), color_make(220, 90, 255, 60));
+            }
+            else if (kind == TK_AIR)
+            {
+                decor = decor_at(game, x, y);
+                if (decor == DECOR_MUSHROOM) glow_draw(game, vector2_make(center.x, center.y + 1.0f), 15.0f, color_make(80, 200, 255, 70));
+                else if (decor == DECOR_MUSHROOM + 1) glow_draw(game, vector2_make(center.x, center.y + 1.0f), 15.0f, color_make(255, 100, 220, 60));
+            }
+        }
+    }
+
+    center = vector2_make(((float)game->run->portal_x + 1.0f) * TILE_PIXELS, ((float)game->run->portal_y + 1.5f) * TILE_PIXELS);
+    glow_draw(game, center, 80.0f + 6.0f * sinf(time * 2.0f), color_make(150, 70, 255, 110));
+    glow_draw(game, center, 26.0f, color_make(255, 200, 255, 120));
+
+    for (i = 0; i < game->run->pickup_count; i++)
+    {
+        const Pickup *pickup = &game->pickups[i];
+        Color shine = (pickup->item == ITEM_HEART) ? HEART_COLOR : TILE_INFO[pickup->item].color;
+        glow_draw(game, vector2_make((pickup->x + PICKUP_SIZE * 0.5f) * TILE_PIXELS, (pickup->y + PICKUP_SIZE * 0.5f) * TILE_PIXELS),
+                  9.0f + 2.0f * sinf(time * 5.0f + (float)i), ColorAlpha(shine, 0.35f));
+    }
+
+    for (i = 0; i < game->run->enemy_count; i++)
+    {
+        const Enemy *enemy = &game->enemies[i];
+        if (enemy->kind != EK_BAT) continue;
+        glow_draw(game, vector2_make((enemy->x + enemy->width * 0.5f) * TILE_PIXELS, (enemy->y + enemy->height * 0.5f) * TILE_PIXELS - 0.6f),
+                  7.0f, color_make(255, 60, 50, 130));
+    }
+
+    if (game->run->mode == GM_PLAYING)
+    {
+        center = Vector2Scale(player_center(game->player), TILE_PIXELS);
+        glow_draw(game, center, config->light_radius * TILE_PIXELS * 0.5f, color_make(255, 200, 140, 14));
+    }
+    particle_array_draw(game, 1);
+}
+
+/* ---- sky ---- */
+
+static void sky_draw(const GameState *game, const GameConfig *config, Camera2D camera, int screen_width, int screen_height, float time)
+{
+    Color sky = color_from_rgb(config->sky_color);
+    Color top = color_scale(sky, 0.62f), horizon = ColorLerp(color_scale(sky, 1.2f), color_make(255, 226, 190, 255), 0.35f);
+    float zoom = camera.zoom, horizon_world = 80.0f * TILE_PIXELS;
+    float horizon_y = (float)screen_height * 0.5f + (horizon_world - camera.target.y) * zoom * 0.35f;
+    Vector2 sun;
+    int32 layer, cloud;
+    float x;
+
+    DrawRectangleGradientV(0, 0, screen_width, (int)fmaxf(horizon_y, 1.0f), top, horizon);
+    DrawRectangle(0, (int)horizon_y, screen_width, screen_height, horizon);
+
+    /* sun with a warm halo */
+    sun = vector2_make((float)screen_width * 0.6f - camera.target.x * zoom * 0.01f, horizon_y - (float)screen_height * 0.3f);
+    BeginBlendMode(BLEND_ADDITIVE);
+    glow_draw(game, sun, 260.0f, color_make(255, 200, 140, 60));
+    glow_draw(game, sun, 90.0f, color_make(255, 230, 180, 120));
+    EndBlendMode();
+    DrawCircleV(sun, 26.0f, color_make(255, 248, 228, 255));
+
+    /* clouds: far ones small and slow, near ones big and quicker */
+    for (cloud = 0; cloud < 9; cloud++)
+    {
+        float depth = 0.15f + 0.1f * (float)(cloud % 3);
+        float scale = (1.2f + (float)(hash_tile(cloud, 0, 31u) % 100u) / 60.0f) * (0.6f + depth * 2.0f);
+        float span = (float)screen_width + 300.0f * scale;
+        float base = (float)(hash_tile(cloud, 1, 31u) % 4000u);
+        float cloud_x = fmodf(base + time * (6.0f + 10.0f * depth) - camera.target.x * zoom * depth, span);
+        float cloud_y = horizon_y - (float)screen_height * (0.25f + 0.35f * (float)(hash_tile(cloud, 2, 31u) % 100u) / 100.0f);
+        if (cloud_x < 0.0f) cloud_x += span;
+        DrawTexturePro(game->cloud_texture, rectangle_make(0.0f, 0.0f, 128.0f, 64.0f),
+                       rectangle_make(cloud_x - 150.0f * scale, cloud_y, 128.0f * scale * 1.6f, 64.0f * scale * 1.2f),
+                       vector2_make(0.0f, 0.0f), 0.0f, ColorAlpha(ColorLerp(WHITE, sky, 0.25f - depth * 0.5f), 0.65f + depth));
+    }
+
+    /* three mountain ridges, fading into the sky with distance */
+    for (layer = 0; layer < 3; layer++)
+    {
+        float parallax = 0.12f + 0.14f * (float)layer;
+        float base_y = (float)screen_height * 0.5f + (horizon_world - camera.target.y) * zoom * parallax + 30.0f * (float)layer;
+        float amplitude = (110.0f - 25.0f * (float)layer) * (0.6f + zoom * 0.2f);
+        Color ridge = ColorLerp(horizon, color_make(44 + layer * 6, 66 + layer * 10, 84 - layer * 10, 255), 0.35f + 0.22f * (float)layer);
+        Color crest = color_scale(ridge, 1.12f);
+        for (x = 0.0f; x < (float)screen_width; x += 3.0f)
+        {
+            float sample = (x - (float)screen_width * 0.5f) / zoom + camera.target.x * parallax;
+            float height = noise_fbm_2d(sample * (0.004f + 0.002f * (float)layer), (float)layer * 10.0f, 777u + (uint32)layer, 4u);
+            float peak = base_y - height * amplitude * 2.2f + amplitude * 0.4f;
+            DrawRectangleRec(rectangle_make(x, peak, 3.0f, (float)screen_height - peak), ridge);
+            DrawRectangleRec(rectangle_make(x, peak, 3.0f, 2.0f), crest);
+        }
+    }
+}
+
+/* ---- minimap ---- */
+
+static void minimap_update(GameState *game, const GameConfig *config)
+{
+    int32 x, y;
+    Color sky = color_scale(color_from_rgb(config->sky_color), 0.7f), cave = color_make(52, 40, 36, 235), fog = color_make(10, 12, 18, 220);
+    for (y = 0; y < WORLD_HEIGHT; y++)
+    {
+        for (x = 0; x < WORLD_WIDTH; x++)
+        {
+            uint8 kind = game->tiles[y][x];
+            Color c;
+            if (!game->explored[y][x]) c = fog;
+            else if (kind == TK_AIR || kind == TK_LEAVES || kind == TK_TRUNK) c = (y > game->surface_y[x]) ? cave : ((kind == TK_AIR) ? sky : TILE_INFO[kind].color);
+            else if (kind == TK_TORCH) c = color_make(255, 200, 90, 255);
+            else c = color_scale(TILE_INFO[kind].color, 0.85f);
+            c.a = (c.a < 220) ? c.a : 235;
+            game->minimap_pixels[y * WORLD_WIDTH + x] = c;
+        }
+    }
+    UpdateTexture(game->minimap_texture, game->minimap_pixels);
+}
+
+static void text_shadow_draw(const char *text, int x, int y, int size, Color color)
+{
+    DrawText(text, x + 1, y + 2, size, color_make(0, 0, 0, 140));
+    DrawText(text, x, y, size, color);
+}
+
+static void minimap_draw(const GameState *game, int screen_width, float time)
+{
+    float map_width = 240.0f * mrui_clampf((float)screen_width / 1100.0f, 0.55f, 1.0f), map_height = map_width * 0.5f;
+    float scale_x = map_width / (float)WORLD_WIDTH, scale_y = map_height / (float)WORLD_HEIGHT;
+    float left = (float)screen_width - map_width - 16.0f, top = 14.0f;
+    Rectangle frame = rectangle_make(left - 4.0f, top - 4.0f, map_width + 8.0f, map_height + 8.0f);
+    Vector2 player = player_center(game->player);
+    Vector2 portal = vector2_make(left + ((float)game->run->portal_x + 1.0f) * scale_x, top + ((float)game->run->portal_y + 1.5f) * scale_y);
+    float pulse = 0.5f + 0.5f * sinf(time * 4.0f);
+    float dx = (float)game->run->portal_x + 1.0f - player.x, dy = (float)game->run->portal_y + 1.5f - player.y;
+
+    DrawRectangleRounded(frame, 0.08f, 6, color_make(12, 16, 24, 200));
+    DrawTexturePro(game->minimap_texture, rectangle_make(0.0f, 0.0f, (float)WORLD_WIDTH, (float)WORLD_HEIGHT),
+                   rectangle_make(left, top, map_width, map_height), vector2_make(0.0f, 0.0f), 0.0f, WHITE);
+    DrawRectangleRoundedLinesEx(frame, 0.08f, 6, 1.5f, color_make(120, 140, 170, 150));
+    DrawCircleLinesV(portal, 3.0f + pulse * 3.0f, color_make(200, 130, 255, (int32)(255.0f * (1.0f - pulse * 0.5f))));
+    DrawCircleV(portal, 2.0f, color_make(220, 160, 255, 255));
+    DrawCircleV(vector2_make(left + player.x * scale_x, top + player.y * scale_y), 2.5f, WHITE);
+    DrawCircleLinesV(vector2_make(left + player.x * scale_x, top + player.y * scale_y), 4.0f, ColorAlpha(WHITE, pulse));
+    text_shadow_draw(TextFormat("portal %dm", (int32)sqrtf(dx * dx + dy * dy)), (int)left, (int)(top + map_height + 8.0f), 10, color_make(210, 170, 255, 255));
+}
+
+/* ---- touch controls ----
+   One layout function, used both to read touches and to draw the buttons,
+   so what you see is exactly what you can press. Sizes follow the short
+   side of the screen, so phones and tablets in either orientation work. */
+
+#define TB_LEFT    1u
+#define TB_RIGHT   2u
+#define TB_JUMP    4u
+#define TB_PLACE   8u
+#define TB_SLOT0  16u        /* TB_SLOT0 << slot */
+
+typedef struct {
+    float   scale;
+    Vector2 left, right, jump, place;
+    float   radius, jump_radius, place_radius;
+} TouchLayout;
+
+static TouchLayout touch_layout_make(int screen_width, int screen_height)
+{
+    TouchLayout layout;
+    float margin, gap;
+    layout.scale = mrui_clampf(fminf((float)screen_width, (float)screen_height) / 420.0f, 0.75f, 1.6f);
+    margin = 20.0f * layout.scale;
+    gap = 16.0f * layout.scale;
+    layout.radius = 40.0f * layout.scale;
+    layout.jump_radius = layout.radius * 1.2f;
+    layout.place_radius = layout.radius * 0.75f;
+    layout.left = vector2_make(margin + layout.radius, (float)screen_height - margin - layout.radius);
+    layout.right = vector2_make(layout.left.x + layout.radius * 2.0f + gap, layout.left.y);
+    layout.jump = vector2_make((float)screen_width - margin - layout.jump_radius, (float)screen_height - margin - layout.jump_radius);
+    layout.place = vector2_make(layout.jump.x - layout.jump_radius - gap - layout.place_radius, (float)screen_height - margin - layout.place_radius);
+    return layout;
+}
+
+/* The hotbar sits at the bottom center, or above the touch buttons on a touch screen. */
+static Rectangle hotbar_slot_rect(uint32 slot, int screen_width, int screen_height, int touch_mode)
+{
+    float slot_size = 48.0f, gap = 8.0f, x, y;
+    if (touch_mode)
+    {
+        TouchLayout layout = touch_layout_make(screen_width, screen_height);
+        slot_size = 44.0f * layout.scale;
+        gap = 8.0f * layout.scale;
+        y = layout.jump.y - layout.jump_radius - gap * 2.0f - slot_size;
+    }
+    else
+    {
+        y = (float)screen_height - slot_size - 34.0f;
+    }
+    x = (float)screen_width * 0.5f - (slot_size + gap) * (float)HOTBAR_COUNT * 0.5f;
+    return rectangle_make(x + (float)slot * (slot_size + gap), y, slot_size, slot_size);
+}
+
+typedef struct {
+    uint32  held;            /* TB_* */
+    uint32  pressed;         /* TB_* that went down this frame */
+    int     aiming;          /* a touch on the world, not on a button */
+    Vector2 aim;             /* its screen position */
+    int     any_new_touch;
+} TouchInput;
+
+static TouchInput touch_input_read(GameState *game, int screen_width, int screen_height)
+{
+    TouchInput input;
+    TouchLayout layout = touch_layout_make(screen_width, screen_height);
+    int32 i, count = GetTouchPointCount();
+    uint32 slot;
+    input.held = 0u;
+    input.aiming = 0;
+    input.aim = vector2_make(0.0f, 0.0f);
+    for (i = 0; i < count; i++)
+    {
+        Vector2 touch = GetTouchPosition(i);
+        uint32 hit = 0u;
+        /* buttons are a little larger than they look, so thumbs don't slip off */
+        if (Vector2Distance(touch, layout.left) < layout.radius * 1.25f) hit = TB_LEFT;
+        else if (Vector2Distance(touch, layout.right) < layout.radius * 1.25f) hit = TB_RIGHT;
+        else if (Vector2Distance(touch, layout.jump) < layout.jump_radius * 1.2f) hit = TB_JUMP;
+        else if (Vector2Distance(touch, layout.place) < layout.place_radius * 1.25f) hit = TB_PLACE;
+        for (slot = 0; slot < HOTBAR_COUNT && hit == 0u; slot++)
+        {
+            if (CheckCollisionPointRec(touch, hotbar_slot_rect(slot, screen_width, screen_height, 1))) hit = TB_SLOT0 << slot;
+        }
+        input.held |= hit;
+        if (hit == 0u && !input.aiming)
+        {
+            input.aiming = 1;
+            input.aim = touch;
+        }
+    }
+    input.pressed = input.held & ~game->touch_held;
+    input.any_new_touch = (count > 0) && (game->touch_held == 0u) && !game->touch_held_world;
+    game->touch_held = input.held;
+    game->touch_held_world = (uint8)input.aiming;
+    return input;
+}
+
+static void touch_button_draw(Vector2 center, float radius, int held, int lit)
+{
+    DrawCircleV(center, radius, color_make(12, 16, 24, held ? 170 : 110));
+    if (lit) DrawCircleV(center, radius - 2.0f, color_make(255, 196, 92, 70));
+    DrawRing(center, radius - 2.0f, radius, 0.0f, 360.0f, 40, held ? color_make(255, 220, 150, 230) : color_make(200, 210, 230, 120));
+}
+
+static void touch_controls_draw(const GameState *game, int screen_width, int screen_height)
+{
+    TouchLayout layout = touch_layout_make(screen_width, screen_height);
+    float r = layout.radius * 0.38f;
+    Color arrow = color_make(236, 240, 248, 220);
+    touch_button_draw(layout.left, layout.radius, (game->touch_held & TB_LEFT) != 0u, 0);
+    touch_button_draw(layout.right, layout.radius, (game->touch_held & TB_RIGHT) != 0u, 0);
+    touch_button_draw(layout.jump, layout.jump_radius, (game->touch_held & TB_JUMP) != 0u, 0);
+    touch_button_draw(layout.place, layout.place_radius, (game->touch_held & TB_PLACE) != 0u, game->run->touch_place);
+    /* arrows: counter-clockwise triangles */
+    DrawTriangle(vector2_make(layout.left.x - r, layout.left.y), vector2_make(layout.left.x + r * 0.7f, layout.left.y + r),
+                 vector2_make(layout.left.x + r * 0.7f, layout.left.y - r), arrow);
+    DrawTriangle(vector2_make(layout.right.x + r, layout.right.y), vector2_make(layout.right.x - r * 0.7f, layout.right.y - r),
+                 vector2_make(layout.right.x - r * 0.7f, layout.right.y + r), arrow);
+    DrawTriangle(vector2_make(layout.jump.x, layout.jump.y - r * 1.1f), vector2_make(layout.jump.x - r * 1.1f, layout.jump.y + r * 0.7f),
+                 vector2_make(layout.jump.x + r * 1.1f, layout.jump.y + r * 0.7f), arrow);
+    /* place: a block with a plus */
+    item_icon_draw(game, HOTBAR_ITEMS[game->run->hotbar_index], layout.place.x - r * 0.9f, layout.place.y - r * 0.9f, r * 1.8f, game->run->touch_place ? 1.0f : 0.45f);
+    mrui_draw_centered_text(game->run->touch_place ? "PLACE" : "MINE", layout.place.x, layout.place.y + layout.place_radius + 9.0f * layout.scale,
+                            (int)(10.0f * layout.scale), color_make(220, 226, 240, 200));
+}
+
+/* ---- HUD ---- */
+
+static const char *const HELP_LINES[] = {
+    "A/D move   SPACE jump   LMB mine / attack   SHIFT+LMB place   1-4 hotbar",
+    "Find the purple portal deep below to descend. Death ends the run.",
+    "WHEEL zoom   F5 regenerate floor   H hide help",
+    "Ctrl+Right-Click on the player, an enemy, the ground or the sky: live tuning pod",
+    "Right-Click: command pie (save / load / reset)   Tab: every tunable",
+    "Alt+drag the lantern ring: light radius   Alt+drag up from the player: jump apex",
+    "Ores give gold, crystals heal, slimes and bats drop hearts and torches",
+    "Score = gold + 100 per floor + 5 per kill",
+};
+#define HELP_LINE_COUNT ((uint32)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0])))
+
+static const char *const TOUCH_HELP_LINES[] = {
+    "Arrows move, big button jumps",
+    "Touch the world to mine or attack",
+    "MINE/PLACE button switches mode; tap the hotbar to pick a block",
+    "Find the purple portal deep below. Touch to hide this.",
+};
+
+static const char *const FLOOR_NAMES[] = {
+    "The Shallows", "Rootdeep", "The Hollow", "Glimmer Veins", "The Undercroft", "Ember Halls", "The Abyss",
+};
+
+static void hud_draw(const GameState *game, const GameConfig *config, int screen_width, int screen_height, float time)
+{
+    int32 i;
+    uint32 slot;
+    float y;
+    const Player *player = game->player;
+    Color panel = color_make(12, 16, 24, 170), text = color_make(236, 240, 248, 255);
+    int32 depth = (int32)(player->y + player->height) - game->surface_y[clamp_int32((int32)player->x, 0, WORLD_WIDTH - 1)];
+    int low_health = player->health * 10 <= config->max_health * 3;
+    const char *floor_name = FLOOR_NAMES[(game->run->floor - 1u) % (uint32)ARRAY_COUNT(FLOOR_NAMES)];
+    int compact = screen_width < 640;
+
+    /* hearts, pulsing when low; smaller on narrow (portrait phone) screens */
+    for (i = 0; i < config->max_health; i++)
+    {
+        float base = compact ? 14.0f : 20.0f, step = compact ? 17.0f : 24.0f;
+        float size = base * ((i < player->health && low_health) ? 1.0f + 0.12f * fmaxf(0.0f, sinf(time * 8.0f)) : 1.0f);
+        heart_draw(16.0f + (float)(i % 15) * step - (size - base) * 0.5f, 14.0f + (float)(i / 15) * step - (size - base) * 0.5f, size,
+                   (i < player->health) ? HEART_COLOR : color_make(60, 40, 50, 170));
+    }
+
+    /* run info */
+    y = (config->max_health > 15) ? (compact ? 52.0f : 66.0f) : (compact ? 36.0f : 42.0f);
+    DrawCircleV(vector2_make(24.0f, y + 8.0f), 7.0f, color_make(150, 110, 20, 255));
+    DrawCircleV(vector2_make(24.0f, y + 8.0f), 5.5f, color_make(250, 206, 70, 255));
+    DrawCircleV(vector2_make(22.5f, y + 6.5f), 1.8f, color_make(255, 245, 200, 255));
+    text_shadow_draw(TextFormat("%u", game->run->gold), 38, (int)y + 1, 16, color_make(255, 222, 120, 255));
+    if (compact)
+    {
+        text_shadow_draw(TextFormat("FLOOR %u  %s", game->run->floor, floor_name), 16, (int)y + 22, 12, text);
+        text_shadow_draw(TextFormat("%dm   %u kills", depth > 0 ? depth : 0, game->run->kills), 16, (int)y + 38, 12, text);
+        y += 40.0f;
+    }
+    else
+    {
+        text_shadow_draw(TextFormat("FLOOR %u  %s   %dm   %u kills", game->run->floor, floor_name, depth > 0 ? depth : 0, game->run->kills),
+                         110, (int)y + 1, 16, text);
+    }
+
+    /* hotbar */
+    for (slot = 0; slot < HOTBAR_COUNT; slot++)
+    {
+        Rectangle box = hotbar_slot_rect(slot, screen_width, screen_height, game->touch_mode);
+        uint8 item = HOTBAR_ITEMS[slot];
+        int selected = (slot == game->run->hotbar_index);
+        float icon = box.width * 0.58f;
+        if (selected) box.y -= 4.0f;
+        DrawRectangleRounded(box, 0.25f, 6, selected ? color_make(34, 30, 24, 220) : panel);
+        DrawRectangleRounded(rectangle_make(box.x + 2.0f, box.y + 2.0f, box.width - 4.0f, box.height * 0.4f), 0.4f, 6, color_make(255, 255, 255, 14));
+        DrawRectangleRoundedLinesEx(box, 0.25f, 6, selected ? 2.0f : 1.0f, selected ? MRUI_COL_AMBER : color_make(110, 126, 150, 120));
+        item_icon_draw(game, item, box.x + (box.width - icon) * 0.5f, box.y + box.height * 0.17f, icon, game->run->inventory[item] > 0u ? 1.0f : 0.3f);
+        text_shadow_draw(TextFormat("%u", slot + 1u), (int)box.x + 5, (int)box.y + 3, 10, color_make(160, 172, 196, 255));
+        text_shadow_draw(TextFormat("%u", game->run->inventory[item]), (int)(box.x + box.width) - 6 - MeasureText(TextFormat("%u", game->run->inventory[item]), 12),
+                         (int)(box.y + box.height) - 15, 12, text);
+    }
+
+    /* ore tally, each in its own color */
+    {
+        uint8 ore;
+        int tally_x = 16, tally_y = game->touch_mode ? (int)y + 24 : screen_height - 54;
+        for (ore = TK_COPPER; ore <= TK_CRYSTAL; ore++)
+        {
+            const char *label = TextFormat("%s %u", TILE_INFO[ore].name, game->run->inventory[ore]);
+            item_icon_draw(game, ore, (float)tally_x, (float)tally_y, 14.0f, 1.0f);
+            text_shadow_draw(label, tally_x + 18, tally_y + 1, 12, color_scale(TILE_INFO[ore].color, 1.15f));
+            tally_x += MeasureText(label, 12) + 34;
+        }
+    }
+
+    minimap_draw(game, screen_width, time);
+
+    if (game->run->show_help)
+    {
+        uint32 line, line_count = game->touch_mode ? (uint32)ARRAY_COUNT(TOUCH_HELP_LINES) : HELP_LINE_COUNT;
+        const char *const *lines = game->touch_mode ? TOUCH_HELP_LINES : HELP_LINES;
+        float help_top = game->touch_mode ? y + 46.0f : ((config->max_health > 15) ? 96.0f : 72.0f);
+        float help_width = game->touch_mode ? fminf(440.0f, (float)screen_width - 24.0f) : 600.0f;
+        DrawRectangleRounded(rectangle_make(12.0f, help_top, help_width, 18.0f + (float)line_count * 17.0f), 0.08f, 6, panel);
+        for (line = 0; line < line_count; line++)
+            text_shadow_draw(lines[line], 24, (int)help_top + 10 + (int)line * 17, 12, color_make(210, 220, 235, 255));
+    }
+    if (game->touch_mode && game->run->mode == GM_PLAYING) touch_controls_draw(game, screen_width, screen_height);
+
+    if (game->run->portal_flash > 0.0f)
+    {
+        DrawRectangle(0, 0, screen_width, screen_height, color_make(150, 80, 255, (int32)(game->run->portal_flash * game->run->portal_flash * 220.0f)));
+        mrui_draw_centered_text(TextFormat("FLOOR %u", game->run->floor), (float)screen_width * 0.5f, (float)screen_height * 0.36f,
+                                44, ColorAlpha(WHITE, fminf(1.0f, game->run->portal_flash * 2.0f)));
+        mrui_draw_centered_text(floor_name, (float)screen_width * 0.5f, (float)screen_height * 0.36f + 40.0f,
+                                22, ColorAlpha(color_make(230, 200, 255, 255), fminf(1.0f, game->run->portal_flash * 2.0f)));
+    }
+
+    if (game->run->mode == GM_DEAD)
+    {
+        DrawRectangleGradientV(0, 0, screen_width, screen_height, color_make(30, 0, 8, 120), color_make(10, 0, 4, 230));
+        mrui_draw_centered_text("YOU DIED", (float)screen_width * 0.5f + 2.0f, (float)screen_height * 0.36f + 3.0f, 60, color_make(0, 0, 0, 160));
+        mrui_draw_centered_text("YOU DIED", (float)screen_width * 0.5f, (float)screen_height * 0.36f, 60, color_make(236, 64, 76, 255));
+        mrui_draw_centered_text(TextFormat("%s, floor %u   gold %u   kills %u   %.0fs", floor_name, game->run->floor, game->run->gold, game->run->kills, game->run->run_time),
+                                (float)screen_width * 0.5f, (float)screen_height * 0.47f, 20, color_make(230, 230, 240, 255));
+        mrui_draw_centered_text(TextFormat("SCORE %u   BEST %u", game_score(game), game->run->best_score),
+                                (float)screen_width * 0.5f, (float)screen_height * 0.53f, 28, color_make(255, 204, 96, 255));
+        mrui_draw_centered_text(game->touch_mode ? "tap for a new run" : "press R for a new run", (float)screen_width * 0.5f, (float)screen_height * 0.61f, 18,
+                                ColorAlpha(color_make(210, 210, 220, 255), 0.55f + 0.45f * sinf(time * 3.0f)));
+    }
+}
+
+/* ============================================================================
+ * 8. Marshal UI glue
+ * ============================================================================ */
+
+static const char *const GROUP_PLAYER[] = { "move_speed", "jump_speed", "gravity", "max_health", "reach", "mine_speed", "player_color" };
+static const char *const GROUP_WORLD[]  = { "world_seed", "cave_density", "ore_density", "surface_roughness", "tree_density" };
+static const char *const GROUP_ENEMY[]  = { "difficulty", "enemy_spawn_rate", "enemy_speed", "enemy_cap" };
+static const char *const GROUP_VIEW[]   = { "light_radius", "lighting", "sky_color", "camera_zoom", "show_debug" };
+
+enum { GROUP_INDEX_PLAYER, GROUP_INDEX_WORLD, GROUP_INDEX_ENEMY, GROUP_INDEX_VIEW };
+
+static const MarshalUiContextGroup APP_GROUPS[] = {
+    { "PLAYER", GROUP_PLAYER, ARRAY_COUNT(GROUP_PLAYER) },
+    { "WORLD",  GROUP_WORLD,  ARRAY_COUNT(GROUP_WORLD) },
+    { "ENEMY",  GROUP_ENEMY,  ARRAY_COUNT(GROUP_ENEMY) },
+    { "VIEW",   GROUP_VIEW,   ARRAY_COUNT(GROUP_VIEW) },
+};
+
+
+/* Ctrl+Right-Click target, innermost first: player, enemy, ground, sky. */
+static int app_hit_test(Vector2 mouse, void *user)
+{
+    const GameState *game = (const GameState *)user;
+    Vector2 world = GetScreenToWorld2D(mouse, game->camera);
+    float x = world.x / TILE_PIXELS, y = world.y / TILE_PIXELS;
+    int32 tile_x = (int32)floorf(x), tile_y = (int32)floorf(y);
+    uint32 i;
+
+    if (point_in_box(x, y, game->player->x - 0.3f, game->player->y - 0.3f, game->player->width + 0.6f, game->player->height + 0.6f))
+        return GROUP_INDEX_PLAYER;
+    for (i = 0; i < game->run->enemy_count; i++)
+    {
+        const Enemy *enemy = &game->enemies[i];
+        if (point_in_box(x, y, enemy->x, enemy->y, enemy->width, enemy->height)) return GROUP_INDEX_ENEMY;
+    }
+    if (world_tile_get(game, tile_x, tile_y) != TK_AIR) return GROUP_INDEX_WORLD;
+    if (tile_x >= 0 && tile_x < WORLD_WIDTH && tile_y > game->surface_y[tile_x]) return GROUP_INDEX_WORLD;
+    return GROUP_INDEX_VIEW;
+}
+
+/* Writes to <file>.tmp then renames, so a crash never leaves a torn config. */
+static void config_autosave(MarshalHandleHeader *h, MarshalUiState *ui)
+{
+    char config_path[512], temporary_path[520];
+    int ok;
+    snprintf(config_path, sizeof(config_path), "%s%s", GetApplicationDirectory(), ui->config_filename);
+    snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", config_path);
+    ok = marshal_handle_write_to_file(h, temporary_path) ? 1 : 0;
+    if (ok && rename(temporary_path, config_path) != 0) ok = marshal_handle_write_to_file(h, config_path) ? 1 : 0;
+    if (!ok) mrui_set_status(ui, "Config autosave failed");
+}
+
+/* Bret Victor-style handles: drag the thing on screen, the Marshal value follows. */
+/* Writes to the handle and to this frame's config, so the edit shows immediately. */
+static void direct_manipulation_update(GameState *game, MarshalHandleHeader *h, GameConfig *config, Vector2 mouse_tiles, int alt_down)
+{
+    const Player *player = game->player;
+    Vector2 center = player_center(player);
+    float dx = mouse_tiles.x - center.x, dy = mouse_tiles.y - center.y;
+    float distance = sqrtf(dx * dx + dy * dy);
+    float wheel = GetMouseWheelMove();
+
+    if (wheel != 0.0f && !alt_down)
+    {
+        config->camera_zoom = config_real32_set_clamped(h, "camera_zoom", config->camera_zoom * powf(1.12f, wheel));
+    }
+
+    if (alt_down && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+    {
+        if (fabsf(distance - config->light_radius) < 0.9f) game->drag_mode = DM_LIGHT_RADIUS;
+        else if (fabsf(dx) < 1.5f && mouse_tiles.y < player->y + player->height) game->drag_mode = DM_JUMP_APEX;
+    }
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) game->drag_mode = DM_NONE;
+
+    switch (game->drag_mode)
+    {
+        case DM_LIGHT_RADIUS:
+        {
+            config->light_radius = config_real32_set_clamped(h, "light_radius", distance);
+        } break;
+
+        case DM_JUMP_APEX:
+        {
+            /* the apex of a jump is v^2 / 2g, so v = sqrt(2 g apex) */
+            float apex = mrui_clampf(player->y + player->height - mouse_tiles.y, 0.5f, 20.0f);
+            config->jump_speed = config_real32_set_clamped(h, "jump_speed", sqrtf(2.0f * config->gravity * apex));
+        } break;
+
+        default: break;
+    }
+}
+
+static void manipulation_handles_draw(const GameState *game, const GameConfig *config, Vector2 mouse_tiles, int alt_down)
+{
+    Vector2 center_tiles, center;
+    int ring_hot;
+    Color ring;
+
+    if (!alt_down && !config->show_debug && game->drag_mode == DM_NONE) return;
+
+    center_tiles = player_center(game->player);
+    center = Vector2Scale(center_tiles, TILE_PIXELS);
+    ring_hot = (game->drag_mode == DM_LIGHT_RADIUS) || fabsf(Vector2Distance(mouse_tiles, center_tiles) - config->light_radius) < 0.9f;
+    ring = ring_hot ? ColorAlpha(MRUI_COL_AMBER, 0.9f) : ColorAlpha(MRUI_COL_CYAN, 0.47f);
+
+    DrawRing(center, config->light_radius * TILE_PIXELS - 1.0f, config->light_radius * TILE_PIXELS + 1.0f, 0.0f, 360.0f, 64, ring);
+    if (ring_hot)
+    {
+        DrawText(TextFormat("light %.1f", config->light_radius), (int)(center.x + config->light_radius * TILE_PIXELS + 6.0f), (int)center.y, 10, ring);
+    }
+    jump_arc_draw(game, config, (game->drag_mode == DM_JUMP_APEX) ? MRUI_COL_AMBER : ColorAlpha(MRUI_COL_CYAN, 0.8f));
+}
+
+static void debug_draw(const GameState *game)
+{
+    uint32 i;
+    const Enemy *enemy;
+    DrawRectangleLinesEx(rectangle_make(game->player->x * TILE_PIXELS, game->player->y * TILE_PIXELS,
+                                        game->player->width * TILE_PIXELS, game->player->height * TILE_PIXELS), 1.0f, GREEN);
+    for (i = 0; i < game->run->enemy_count; i++)
+    {
+        enemy = &game->enemies[i];
+        DrawRectangleLinesEx(rectangle_make(enemy->x * TILE_PIXELS, enemy->y * TILE_PIXELS, enemy->width * TILE_PIXELS, enemy->height * TILE_PIXELS),
+                             1.0f, RED);
+    }
+    DrawRectangleLinesEx(rectangle_make((float)game->light_x0 * TILE_PIXELS, (float)game->light_y0 * TILE_PIXELS,
+                                        (float)game->light_width * TILE_PIXELS, (float)game->light_height * TILE_PIXELS), 2.0f, YELLOW);
+}
+
+/* ============================================================================
+ * 9. Saved run (Marshal, in place)
+ *
+ * The run is never copied to be saved. It is a serialized Marshal handle, and
+ * the game reads and writes it in place through GameState's pointers (run,
+ * player, enemies, pickups, tiles, explored, surface_y).
+ *
+ * On desktop that memory IS the save file: SAVE_FILE is mapped read-write and
+ * shared, so every write the game makes lands in the file's pages in the
+ * kernel, which writes them to disk on its own. Killing the game loses
+ * nothing; "saving" (game_save_write) is only a hint to the kernel. The cost
+ * is atomicity: a power cut mid-writeback can leave a mix of old and new pages,
+ * and a crash mid-frame keeps that frame half done. Browsers cannot map files,
+ * so there the handle lives in save_buffer and is written out every
+ * save_interval seconds.
+ *
+ * The file describes itself (struct names, member names, types), so any
+ * Marshal tool can read it. For the game to use it in place, the C structs and
+ * Marshal's packed structs must have the same layout: the field tables below
+ * mirror the C structs, and save_bind checks every member's type and offset
+ * against the handle (on load and after every hot reload), so a mismatch
+ * starts a new run instead of reading garbage. Marshal places allocation data
+ * at any byte; small padding allocations, sized by save_layout_create, put
+ * every array on an 8-byte boundary.
+ *
+ * Not in the save: particles, light, art, camera and input; they are rebuilt
+ * or settle within a frame.
+ * ============================================================================ */
+
+typedef struct {
+    const char   *name;
+    MarshalTypeID type;
+    uint32        vector;
+    size_t        offset;
+} SaveField;
+
+#define RUN_AT(field)     offsetof(RunState, field)
+#define PLAYER_AT(field)  offsetof(Player, field)
+#define ENEMY_AT(field)   offsetof(Enemy, field)
+#define PICKUP_AT(field)  offsetof(Pickup, field)
+
+/* Read-only tables, one row per C field, in C order. */
+static const SaveField SAVE_RUN_FIELDS[] = {
+    { "rng_state",     MARSHAL_TYPE_UINT32, 1u,         RUN_AT(rng_state) },
+    { "run_seed",      MARSHAL_TYPE_UINT32, 1u,         RUN_AT(run_seed) },
+    { "floor",         MARSHAL_TYPE_UINT32, 1u,         RUN_AT(floor) },
+    { "gold",          MARSHAL_TYPE_UINT32, 1u,         RUN_AT(gold) },
+    { "kills",         MARSHAL_TYPE_UINT32, 1u,         RUN_AT(kills) },
+    { "best_score",    MARSHAL_TYPE_UINT32, 1u,         RUN_AT(best_score) },
+    { "hotbar_index",  MARSHAL_TYPE_UINT32, 1u,         RUN_AT(hotbar_index) },
+    { "enemy_count",   MARSHAL_TYPE_UINT32, 1u,         RUN_AT(enemy_count) },
+    { "pickup_count",  MARSHAL_TYPE_UINT32, 1u,         RUN_AT(pickup_count) },
+    { "inventory",     MARSHAL_TYPE_UINT32, ITEM_COUNT, RUN_AT(inventory) },
+    { "portal_x",      MARSHAL_TYPE_INT32,  1u,         RUN_AT(portal_x) },
+    { "portal_y",      MARSHAL_TYPE_INT32,  1u,         RUN_AT(portal_y) },
+    { "mine_x",        MARSHAL_TYPE_INT32,  1u,         RUN_AT(mine_x) },
+    { "mine_y",        MARSHAL_TYPE_INT32,  1u,         RUN_AT(mine_y) },
+    { "run_time",      MARSHAL_TYPE_REAL32, 1u,         RUN_AT(run_time) },
+    { "spawn_timer",   MARSHAL_TYPE_REAL32, 1u,         RUN_AT(spawn_timer) },
+    { "portal_flash",  MARSHAL_TYPE_REAL32, 1u,         RUN_AT(portal_flash) },
+    { "mine_progress", MARSHAL_TYPE_REAL32, 1u,         RUN_AT(mine_progress) },
+    { "mode",          MARSHAL_TYPE_UINT8,  1u,         RUN_AT(mode) },
+    { "show_help",     MARSHAL_TYPE_UINT8,  1u,         RUN_AT(show_help) },
+    { "touch_place",   MARSHAL_TYPE_UINT8,  1u,         RUN_AT(touch_place) },
+    { "reserved",      MARSHAL_TYPE_UINT8,  1u,         RUN_AT(reserved) },
+};
+
+static const SaveField SAVE_PLAYER_FIELDS[] = {
+    { "x",                  MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(x) },
+    { "y",                  MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(y) },
+    { "vx",                 MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(vx) },
+    { "vy",                 MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(vy) },
+    { "width",              MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(width) },
+    { "height",             MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(height) },
+    { "health",             MARSHAL_TYPE_INT32,  1u, PLAYER_AT(health) },
+    { "invulnerable_timer", MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(invulnerable_timer) },
+    { "attack_cooldown",    MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(attack_cooldown) },
+    { "swing_timer",        MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(swing_timer) },
+    { "swing_angle",        MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(swing_angle) },
+    { "coyote_timer",       MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(coyote_timer) },
+    { "jump_buffer_timer",  MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(jump_buffer_timer) },
+    { "squash",             MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(squash) },
+    { "walk_phase",         MARSHAL_TYPE_REAL32, 1u, PLAYER_AT(walk_phase) },
+    { "on_ground",          MARSHAL_TYPE_UINT8,  1u, PLAYER_AT(on_ground) },
+    { "facing_left",        MARSHAL_TYPE_UINT8,  1u, PLAYER_AT(facing_left) },
+    { "reserved",           MARSHAL_TYPE_UINT8,  2u, PLAYER_AT(reserved) },
+};
+
+static const SaveField SAVE_ENEMY_FIELDS[] = {
+    { "x",          MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(x) },
+    { "y",          MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(y) },
+    { "vx",         MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(vx) },
+    { "vy",         MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(vy) },
+    { "width",      MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(width) },
+    { "height",     MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(height) },
+    { "health",     MARSHAL_TYPE_INT32,  1u, ENEMY_AT(health) },
+    { "hop_timer",  MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(hop_timer) },
+    { "hurt_timer", MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(hurt_timer) },
+    { "phase",      MARSHAL_TYPE_REAL32, 1u, ENEMY_AT(phase) },
+    { "kind",       MARSHAL_TYPE_UINT8,  1u, ENEMY_AT(kind) },
+    { "on_ground",  MARSHAL_TYPE_UINT8,  1u, ENEMY_AT(on_ground) },
+    { "reserved",   MARSHAL_TYPE_UINT8,  2u, ENEMY_AT(reserved) },
+};
+
+static const SaveField SAVE_PICKUP_FIELDS[] = {
+    { "x",        MARSHAL_TYPE_REAL32, 1u, PICKUP_AT(x) },
+    { "y",        MARSHAL_TYPE_REAL32, 1u, PICKUP_AT(y) },
+    { "vx",       MARSHAL_TYPE_REAL32, 1u, PICKUP_AT(vx) },
+    { "vy",       MARSHAL_TYPE_REAL32, 1u, PICKUP_AT(vy) },
+    { "age",      MARSHAL_TYPE_REAL32, 1u, PICKUP_AT(age) },
+    { "item",     MARSHAL_TYPE_UINT8,  1u, PICKUP_AT(item) },
+    { "reserved", MARSHAL_TYPE_UINT8,  3u, PICKUP_AT(reserved) },
+};
+
+typedef struct {
+    const char      *name;
+    const char      *comment;
+    const SaveField *fields;
+    uint32           field_count;
+} SaveStruct;
+
+enum { SS_RUN, SS_PLAYER, SS_ENEMY, SS_PICKUP, SS_COUNT };
+
+static const SaveStruct SAVE_STRUCTS[SS_COUNT] = {
+    { "Run",    "Score, floor, inventory and timers of the run", SAVE_RUN_FIELDS,    ARRAY_COUNT(SAVE_RUN_FIELDS) },
+    { "Player", "The player",                                    SAVE_PLAYER_FIELDS, ARRAY_COUNT(SAVE_PLAYER_FIELDS) },
+    { "Enemy",  "One enemy; enemies[0, run.enemy_count) are alive", SAVE_ENEMY_FIELDS, ARRAY_COUNT(SAVE_ENEMY_FIELDS) },
+    { "Pickup", "One item on the ground",                        SAVE_PICKUP_FIELDS, ARRAY_COUNT(SAVE_PICKUP_FIELDS) },
+};
+
+typedef struct {
+    const char   *name;
+    uint32        struct_index;     /* SS_*, or SS_COUNT for an array of numbers */
+    MarshalTypeID number_type;      /* when struct_index == SS_COUNT */
+    uint32        element_size;
+    uint32        count;
+} SaveArray;
+
+enum { SA_RUN, SA_PLAYER, SA_ENEMIES, SA_PICKUPS, SA_SURFACE_Y, SA_TILES, SA_EXPLORED, SA_COUNT };
+
+/* Each is a root pointer member of the save handle, in this order. */
+static const SaveArray SAVE_ARRAYS[SA_COUNT] = {
+    { "run",       SS_RUN,    0,                  sizeof(RunState), 1u },
+    { "player",    SS_PLAYER, 0,                  sizeof(Player),   1u },
+    { "enemies",   SS_ENEMY,  0,                  sizeof(Enemy),    ENEMY_MAX },
+    { "pickups",   SS_PICKUP, 0,                  sizeof(Pickup),   PICKUP_MAX },
+    { "surface_y", SS_COUNT,  MARSHAL_TYPE_INT32, 4u,               WORLD_WIDTH },
+    { "tiles",     SS_COUNT,  MARSHAL_TYPE_UINT8, 1u,               WORLD_WIDTH * WORLD_HEIGHT },
+    { "explored",  SS_COUNT,  MARSHAL_TYPE_UINT8, 1u,               WORLD_WIDTH * WORLD_HEIGHT },
+};
+
+static void save_path_make(char *buffer, size_t size, const char *suffix)
+{
+#if defined(__EMSCRIPTEN__)
+    snprintf(buffer, size, "/save/%s%s", SAVE_FILE, suffix);   /* IndexedDB-backed, mounted by web_main.c */
+#else
+    snprintf(buffer, size, "%s%s%s", GetApplicationDirectory(), SAVE_FILE, suffix);
+#endif
+}
+
+static void save_member_make(MarshalStructMember *member, MarshalTypeID type, uint32 vector, const char *name)
+{
+    member->type = type;
+    member->has_range = FALSE;
+    member->has_default = FALSE;
+    member->unit = MARSHAL_MEMBER_UNIT_NONE;
+    member->vector = vector;
+    member->name = (char *)name;
+    member->comment = NULL;
+}
+
+/* Points root member `name` at allocation `id`. Not marshal_pointer_root_set_create:
+   for an allocation of numbers it gives the member the element type (uint8,
+   real32...), which is not a pointer type, so pointer access then fails. */
+static int save_pointer_set(MarshalHandleHeader *h, const char *name, MarshalTypeID pointer_type, MarshalAllocationID id)
+{
+    MarshalStructMember member;
+    MarshalAccessReturnCode code;
+    save_member_make(&member, pointer_type, 1u, name);
+    code = marshal_member_access_pointer(h, (char *)name, MARSHAL_ALLOCATION_ROOT_ID, 0, pointer_type, &id, TRUE, &member);
+    return code == MARSHAL_ARC_SUCCESS || code == MARSHAL_ARC_SUCCESS_CREATED;
+}
+
+/* Builds an empty (zeroed) save into bytes and returns its size, or 0.
+   pads[i] bytes of padding allocation go right before array i. */
+static uint64 save_layout_write(uint8 *bytes, uint64 capacity, const uint32 pads[SA_COUNT])
+{
+    MarshalHandleHeader *h;
+    MarshalStructMember *members;
+    MarshalTypeID struct_types[SS_COUNT];
+    MarshalAllocationID id;
+    uint32 i, j, max_fields = 0u;
+    uint64 size = 0u;
+    char padding_name[64];
+    int ok = 1;
+
+    h = marshal_handle_create_root(SAVE_BUFFER_BYTES, "DelveSave", MARSHAL_STRUCT_UNIT_NONE,
+                                   "A Delve run in progress. The game works on this data in place and loads it at start.");
+    if (h == NULL) return 0u;
+    marshal_uint32_root_set_create(h, "save_version", SAVE_VERSION);
+    marshal_uint32_root_set_create(h, "world_width", WORLD_WIDTH);
+    marshal_uint32_root_set_create(h, "world_height", WORLD_HEIGHT);
+
+    for (i = 0; i < SS_COUNT; i++)
+        if (SAVE_STRUCTS[i].field_count > max_fields) max_fields = SAVE_STRUCTS[i].field_count;
+    members = (MarshalStructMember *)malloc(sizeof *members * max_fields);
+    if (members == NULL) ok = 0;
+    for (i = 0; ok && i < SS_COUNT; i++)
+    {
+        const SaveStruct *save_struct = &SAVE_STRUCTS[i];
+        for (j = 0; j < save_struct->field_count; j++)
+            save_member_make(&members[j], save_struct->fields[j].type, save_struct->fields[j].vector, save_struct->fields[j].name);
+        struct_types[i] = marshal_struct_allocate(h, (char *)save_struct->name, (char *)save_struct->comment, MARSHAL_STRUCT_UNIT_NONE,
+                                                  save_struct->field_count, members);
+    }
+    free(members);
+
+    for (i = 0; ok && i < SA_COUNT; i++)
+    {
+        const SaveArray *array = &SAVE_ARRAYS[i];
+        MarshalTypeID type = (array->struct_index < SS_COUNT) ? struct_types[array->struct_index] : array->number_type;
+        snprintf(padding_name, sizeof(padding_name), "padding_%s", array->name);
+        ok = marshal_allocation_allocate(h, pads[i], MARSHAL_TYPE_UINT8, &id, NULL, 0, TRUE) != NULL &&
+             save_pointer_set(h, padding_name, MARSHAL_TYPE_POINTER_NUMBER, id);
+        ok = ok && marshal_allocation_allocate(h, array->count, type, &id, NULL, 0, TRUE) != NULL &&
+             save_pointer_set(h, array->name, (array->struct_index < SS_COUNT) ? type : MARSHAL_TYPE_POINTER_NUMBER, id);
+    }
+    if (ok)
+    {
+        size = (uint64)marshal_handle_write_buffer_size(h);
+        if (size <= capacity) marshal_handle_write_buffer(h, bytes);
+        else size = 0u;
+    }
+    marshal_handle_free(h);
+    return size;
+}
+
+/* Finds every array in a save and checks it against the C layout. Returns
+   SA_COUNT when all match, or the first array that does not; *misaligned is
+   then its address mod 8 when that is the only problem, else 0. */
+static uint32 save_view_find(MarshalHandleHeader *view, uint8 *found[SA_COUNT], uint32 *misaligned)
+{
+    MarshalAccessReturnCode code;
+    MarshalAllocationID id;
+    MarshalTypeID type, member_type;
+    uint32 dimensions[MARSHAL_LIMIT_ALLOCATION_DIMENSIONS_FOLD_MAX];
+    uint dimension_count;
+    uint32 i, j, unit, vector;
+    size_t size, offset, struct_size;
+    char *comment;
+
+    *misaligned = 0u;
+    for (i = 0; i < SA_COUNT; i++)
+    {
+        const SaveArray *array = &SAVE_ARRAYS[i];
+        id = marshal_pointer_root_get(view, (char *)array->name, &code);
+        if (code != MARSHAL_ARC_SUCCESS || id == MARSHAL_ALLOCATION_NULL) return i;
+        found[i] = marshal_allocation_get(view, id, &size, &type, dimensions, &dimension_count);
+        /* the size check also pins Marshal's packed struct size to sizeof the C struct */
+        if (found[i] == NULL || size != (size_t)array->count * array->element_size) return i;
+        if (array->struct_index < SS_COUNT)
+        {
+            const SaveStruct *save_struct = &SAVE_STRUCTS[array->struct_index];
+            if (!MARSHAL_TYPE_IS_STRUCT(type)) return i;
+            for (j = 0; j < save_struct->field_count; j++)
+            {
+                const SaveField *field = &save_struct->fields[j];
+                if (!marshal_struct_member_lookup_by_name(view, type, (char *)field->name, &member_type, &unit, &vector, &comment,
+                                                          NULL, NULL, &offset, &struct_size)) return i;
+                if (member_type != field->type || vector != field->vector || offset != field->offset) return i;
+            }
+        }
+        else if (type != array->number_type) return i;
+        if (((size_t)found[i] & 7u) != 0u)
+        {
+            *misaligned = (uint32)((size_t)found[i] & 7u);
+            return i;
+        }
+    }
+    return SA_COUNT;
+}
+
+/* Points GameState at the save in bytes[0, size): the mapped save file, or
+   save_buffer. 0 if it is not a valid save with exactly our layout. */
+static int save_bind(GameState *game, uint8 *bytes, uint64 size)
+{
+    uint8 *found[SA_COUNT];
+    uint32 misaligned;
+    MarshalHandleHeader *view;
+
+    if (bytes == NULL || size == 0u || size > SAVE_BUFFER_BYTES) return 0;
+    view = marshal_handle_create_static(&game->save_view, bytes, (size_t)size, MARSHAL_VL_VERIFY_SILENT);
+    if (view == NULL) return 0;
+    if (marshal_uint32_root_get(view, "save_version", 0u, NULL) != SAVE_VERSION ||
+        marshal_uint32_root_get(view, "world_width", 0u, NULL) != WORLD_WIDTH ||
+        marshal_uint32_root_get(view, "world_height", 0u, NULL) != WORLD_HEIGHT) return 0;
+    if (save_view_find(view, found, &misaligned) != SA_COUNT) return 0;
+
+    game->run = (RunState *)found[SA_RUN];
+    game->player = (Player *)found[SA_PLAYER];
+    game->enemies = (Enemy *)found[SA_ENEMIES];
+    game->pickups = (Pickup *)found[SA_PICKUPS];
+    game->surface_y = (int32 *)found[SA_SURFACE_Y];
+    game->tiles = (uint8 (*)[WORLD_WIDTH])found[SA_TILES];
+    game->explored = (uint8 (*)[WORLD_WIDTH])found[SA_EXPLORED];
+    game->save_bytes = bytes;
+    game->save_size = size;
+    return 1;
+}
+
+/* Drops the current save's mapping (desktop). save_buffer needs nothing. */
+static void save_storage_release(GameState *game)
+{
+#if !defined(__EMSCRIPTEN__)
+    if (game->save_bytes != NULL && game->save_bytes != (uint8 *)game->save_buffer) munmap(game->save_bytes, (size_t)game->save_size);
+#endif
+    game->save_bytes = NULL;
+}
+
+#if !defined(__EMSCRIPTEN__)
+/* Maps SAVE_FILE read-write and shared: the game's writes go straight into the
+   file's pages in the kernel, which writes them to disk on its own. */
+static uint8 *save_file_map(uint64 *size)
+{
+    char path[512];
+    struct stat info;
+    void *mapping = MAP_FAILED;
+    int file;
+
+    save_path_make(path, sizeof(path), "");
+    file = open(path, O_RDWR);
+    if (file < 0) return NULL;
+    if (fstat(file, &info) == 0 && info.st_size > 0 && (uint64)info.st_size <= SAVE_BUFFER_BYTES)
+    {
+        *size = (uint64)info.st_size;
+        mapping = mmap(NULL, (size_t)info.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    }
+    close(file);    /* the mapping keeps the file open */
+    return (mapping == MAP_FAILED) ? NULL : (uint8 *)mapping;
+}
+#endif
+
+/* Lays out an empty save with every array 8-byte aligned and binds it.
+   Padding is grown one array at a time until all line up; the allocation
+   headers do not change size, so this settles in a few passes. On desktop the
+   layout becomes the new SAVE_FILE (written to .tmp, renamed) and is mapped. */
+static int save_layout_create(GameState *game)
+{
+    uint32 pads[SA_COUNT], pass, i, bad, misaligned;
+    uint8 *found[SA_COUNT];
+    uint8 *bytes = (uint8 *)game->save_buffer;
+    uint64 size = 0u;
+
+    for (i = 0; i < SA_COUNT; i++) pads[i] = 1u;
+    for (pass = 0; pass < 8u * SA_COUNT; pass++)
+    {
+        size = save_layout_write(bytes, SAVE_BUFFER_BYTES, pads);
+        if (size == 0u || marshal_handle_create_static(&game->save_view, bytes, (size_t)size, MARSHAL_VL_VERIFY_SILENT) == NULL) return 0;
+        bad = save_view_find(&game->save_view, found, &misaligned);
+        if (bad == SA_COUNT) break;
+        if (misaligned == 0u) return 0;          /* our own layout does not match our structs: a table is wrong */
+        pads[bad] += 8u - misaligned;
+    }
+    if (pass == 8u * SA_COUNT) return 0;
+
+    save_storage_release(game);
+#if !defined(__EMSCRIPTEN__)
+    {
+        char path[512], temporary_path[520];
+        uint64 mapped_size = 0u;
+        uint8 *mapping = NULL;
+        FILE *file;
+        int ok;
+        save_path_make(path, sizeof(path), "");
+        save_path_make(temporary_path, sizeof(temporary_path), ".tmp");
+        file = fopen(temporary_path, "wb");
+        ok = (file != NULL) && fwrite(bytes, 1, (size_t)size, file) == (size_t)size;
+        if (file != NULL) ok = (fclose(file) == 0) && ok;
+        if (ok && rename(temporary_path, path) == 0) mapping = save_file_map(&mapped_size);
+        if (mapping != NULL && mapped_size == size) bytes = mapping;
+        else
+        {
+            if (mapping != NULL) munmap(mapping, (size_t)mapped_size);
+            fprintf(stderr, "[save] could not create %s: this run is kept in memory only\n", path);
+        }
+    }
+#endif
+    return save_bind(game, bytes, size);
+}
+
+/* Desktop: the save is the mapped file, so there is nothing to copy; this only
+   asks the kernel to start writing dirty pages now (finish: and waits, on exit).
+   Browsers: no mapping, so save_buffer is written to the IndexedDB-backed file. */
+static void game_save_write(GameState *game, MarshalUiState *ui, int finish)
+{
+    double start = GetTime();
+#if !defined(__EMSCRIPTEN__)
+    if (game->save_bytes != NULL && game->save_bytes != (uint8 *)game->save_buffer)
+        msync(game->save_bytes, (size_t)game->save_size, finish ? MS_SYNC : MS_ASYNC);
+    (void)ui;
+#else
+    char path[512], temporary_path[520];
+    FILE *file;
+    int ok;
+
+    (void)finish;
+    save_path_make(path, sizeof(path), "");
+    save_path_make(temporary_path, sizeof(temporary_path), ".tmp");
+    file = fopen(temporary_path, "wb");
+    ok = (file != NULL) && fwrite(game->save_bytes, 1, (size_t)game->save_size, file) == (size_t)game->save_size;
+    if (file != NULL) ok = (fclose(file) == 0) && ok;
+    if (!ok || rename(temporary_path, path) != 0)
+    {
+        mrui_set_status(ui, "Saving the run failed");
+        return;
+    }
+    /* push the file to IndexedDB; skip if the previous push is still running */
+    EM_ASM(if (!Module.delveSyncing) { Module.delveSyncing = 1; FS.syncfs(false, function () { Module.delveSyncing = 0; }); });
+#endif
+    game->save_milliseconds = (float)((GetTime() - start) * 1000.0);
+}
+
+/* Opens SAVE_FILE as the live run (desktop: mapped; browsers: read into
+   save_buffer). 0 when there is no usable save; the caller lays out a new one. */
+static int game_save_load(GameState *game)
+{
+    uint8 *bytes;
+    uint64 size = 0u;
+    uint32 i;
+
+#if !defined(__EMSCRIPTEN__)
+    bytes = save_file_map(&size);
+    if (bytes == NULL) return 0;
+    if (!save_bind(game, bytes, size))
+    {
+        munmap(bytes, (size_t)size);
+        return 0;
+    }
+#else
+    {
+        char path[512];
+        FILE *file;
+        long length;
+        size_t read = 0;
+        save_path_make(path, sizeof(path), "");
+        file = fopen(path, "rb");
+        if (file == NULL) return 0;
+        length = (fseek(file, 0, SEEK_END) == 0) ? ftell(file) : -1;
+        if (length > 0 && (unsigned long)length <= SAVE_BUFFER_BYTES && fseek(file, 0, SEEK_SET) == 0)
+            read = fread(game->save_buffer, 1, (size_t)length, file);
+        fclose(file);
+        bytes = (uint8 *)game->save_buffer;
+        size = (length > 0) ? (uint64)length : 0u;
+        if (length <= 0 || read != (size_t)length || !save_bind(game, bytes, size)) return 0;
+    }
+#endif
+
+    /* The data is ours to trust only after these: counts and kinds index tables. */
+    if (game->run->enemy_count > ENEMY_MAX) game->run->enemy_count = ENEMY_MAX;
+    if (game->run->pickup_count > PICKUP_MAX) game->run->pickup_count = PICKUP_MAX;
+    for (i = 0; i < game->run->enemy_count; i++)
+        if (game->enemies[i].kind >= EK_COUNT) game->enemies[i].kind = EK_SLIME;
+    for (i = 0; i < game->run->pickup_count; i++)
+        if (game->pickups[i].item >= ITEM_COUNT) game->pickups[i].item = TK_DIRT;
+    game->run->hotbar_index %= HOTBAR_COUNT;
+    if (game->run->floor < 1u) game->run->floor = 1u;
+    if (game->run->mode != GM_PLAYING) game->run->mode = GM_DEAD;
+    game->run->portal_x = clamp_int32(game->run->portal_x, 0, WORLD_WIDTH - 2);
+    game->run->portal_y = clamp_int32(game->run->portal_y, 0, WORLD_HEIGHT - 3);
+    for (i = 0; i < SCARF_POINTS; i++)
+        game->scarf[i] = vector2_make(game->player->x + game->player->width * 0.5f, game->player->y + 0.55f + (float)i * 0.25f);
+    game->camera.target = Vector2Scale(player_center(game->player), TILE_PIXELS);
+    return 1;
+}
+
+/* A new run in a freshly laid out save. */
+static void run_create(GameState *game, const GameConfig *config)
+{
+    if (!save_layout_create(game))
+    {
+        /* Our own empty save does not match our structs: a SAVE_* table is out of step with its C struct. */
+        fprintf(stderr, "[save] layout check failed: fix the SAVE_*_FIELDS tables in game.c\n");
+        abort();
+    }
+    game->run->rng_state = hash_uint32((uint32)(GetTime() * 1000.0) ^ (uint32)time(NULL)) | 1u;
+    game->run->best_score = 0u;
+    game->run->show_help = 1;
+    run_start(game, config);
+}
+
+/* ============================================================================
+ * 10. Hot-reload entry points
+ * ============================================================================ */
+
+static GameState *game_state_from_app(AppState *state)
+{
+    return (GameState *)state->game_memory;
+}
+
+/* Called once per process. The game itself is set up lazily by app_frame,
+   which is the only path that sees both first runs and hot reloads. */
+void app_init(AppState *state)
+{
+    mrui_init(&state->ui, CONFIG_FILE);
+    state->config = mrui_load_or_create(&state->ui, config_create_default);
+}
+
+void app_frame(AppState *state)
+{
+    GameState *game = game_state_from_app(state);
+    MarshalHandleHeader *h = state->config;
+    GameConfig config;
+    PlayerInput input;
+    Vector2 mouse, mouse_world, mouse_tiles, top_left, bottom_right;
+    int32 view_x0, view_y0, view_x1, view_y1;
+    int screen_width = GetScreenWidth(), screen_height = GetScreenHeight();
+    int ui_busy, ui_typing, alt_down, reloaded;
+    float dt = fminf(GetFrameTime(), 1.0f / 30.0f);
+    float time;
+    Camera2D view;
+    TouchInput touch;
+
+    /* First frame (host memory is zeroed) or a reload with a different GameState layout: start fresh. */
+    if (game->magic != GAME_MAGIC || game->layout_size != (uint32)sizeof(GameState))
+    {
+        int had_game = (game->magic != 0u);
+        config_ensure_members(h);
+        config = config_read(h);
+        game_state_init(game, &config);
+        if (game_save_load(game))
+            mrui_set_status(&state->ui, TextFormat("Continuing run: floor %u, %u gold", game->run->floor, game->run->gold));
+        else
+        {
+            run_create(game, &config);
+            if (had_game) mrui_set_status(&state->ui, "Game state layout changed: new run");
+        }
+    }
+
+    /* Every config member exists: re-checked when the handle changes (LOAD) or new code is loaded (new tunables). */
+    reloaded = (game->ensured_reload != state->reload_count);
+    if (game->ensured_config != h || reloaded)
+    {
+        config_ensure_members(h);
+        game->ensured_config = h;
+        game->ensured_reload = state->reload_count;
+    }
+    config = config_read(h);
+
+    /* New code may lay out Run, Player, Enemy or Pickup differently: check the live save against it. */
+    if (reloaded && !save_bind(game, game->save_bytes, game->save_size))
+    {
+        run_create(game, &config);
+        mrui_set_status(&state->ui, "Saved run layout changed: new run");
+    }
+
+    state->sim_time += dt;
+    time = state->sim_time;
+
+    ui_busy = (state->ui.active_widget != -1) || (state->ui.active_text_member != -1) || state->ui.pie_open ||
+              state->ui.ui_visible || (state->ui.ctx_group_index >= 0) || mrui_is_ctrl_down();
+    ui_typing = (state->ui.active_text_member != -1);
+    alt_down = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+
+    /* ---- touch: the first touch switches to on-screen controls (browsers only; desktop raylib fakes touches from the mouse) ---- */
+#if defined(__EMSCRIPTEN__)
+    if (GetTouchPointCount() > 0) game->touch_mode = 1;
+#endif
+    if (game->touch_mode) touch = touch_input_read(game, screen_width, screen_height);
+    else
+    {
+        touch.held = 0u;
+        touch.pressed = 0u;
+        touch.aiming = 0;
+        touch.aim = vector2_make(0.0f, 0.0f);
+        touch.any_new_touch = 0;
+    }
+
+    /* ---- camera: small screens zoom out a little so phones see as much of the world ---- */
+    game->camera.offset = vector2_make((float)screen_width * 0.5f, (float)screen_height * 0.5f);
+    game->camera.zoom = config.camera_zoom * mrui_clampf(fminf((float)screen_width, (float)screen_height) / 600.0f, 0.5f, 1.0f);
+    {
+        Vector2 target = Vector2Scale(player_center(game->player), TILE_PIXELS);
+        float follow = 1.0f - expf(-10.0f * dt);
+        float half_width = (float)screen_width * 0.5f / game->camera.zoom, half_height = (float)screen_height * 0.5f / game->camera.zoom;
+        game->camera.target.x += (target.x - game->camera.target.x) * follow;
+        game->camera.target.y += (target.y - game->camera.target.y) * follow;
+        game->camera.target.x = mrui_clampf(game->camera.target.x, half_width, (float)WORLD_WIDTH * TILE_PIXELS - half_width);
+        game->camera.target.y = mrui_clampf(game->camera.target.y, -40.0f * TILE_PIXELS, (float)WORLD_HEIGHT * TILE_PIXELS - half_height);
+    }
+    mouse = game->touch_mode ? touch.aim : GetMousePosition();
+    mouse_world = GetScreenToWorld2D(mouse, game->camera);
+    mouse_tiles = vector2_make(mouse_world.x / TILE_PIXELS, mouse_world.y / TILE_PIXELS);
+
+    /* ---- keys ---- */
+    if (!ui_typing)
+    {
+        uint32 slot;
+        for (slot = 0; slot < HOTBAR_COUNT; slot++)
+        {
+            if (IsKeyPressed(KEY_ONE + (int)slot)) game->run->hotbar_index = slot;
+        }
+        if (IsKeyPressed(KEY_H)) game->run->show_help = (uint8)!game->run->show_help;
+        if (IsKeyPressed(KEY_F5))
+        {
+            floor_enter(game, &config);
+            mrui_set_status(&state->ui, TextFormat("Regenerated floor %u (seed %u)", game->run->floor, game->run->run_seed));
+        }
+        if (game->run->mode == GM_DEAD && IsKeyPressed(KEY_R)) run_start(game, &config);
+    }
+    if (game->touch_mode)
+    {
+        uint32 slot;
+        for (slot = 0; slot < HOTBAR_COUNT; slot++)
+        {
+            if (touch.pressed & (TB_SLOT0 << slot)) game->run->hotbar_index = slot;
+        }
+        if (touch.pressed & TB_PLACE) game->run->touch_place = (uint8)!game->run->touch_place;
+        if (touch.any_new_touch && game->run->show_help) game->run->show_help = 0;
+        if (touch.any_new_touch && game->run->mode == GM_DEAD) run_start(game, &config);
+    }
+
+    /* ---- simulate ---- */
+    input.move_x = 0.0f;
+    input.jump_pressed = 0;
+    input.jump_held = 0;
+    if (game->run->mode == GM_PLAYING && !ui_typing)
+    {
+        if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) input.move_x -= 1.0f;
+        if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) input.move_x += 1.0f;
+        input.jump_pressed = IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_W) || IsKeyPressed(KEY_UP);
+        input.jump_held = IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_W) || IsKeyDown(KEY_UP);
+        if (touch.held & TB_LEFT) input.move_x -= 1.0f;
+        if (touch.held & TB_RIGHT) input.move_x += 1.0f;
+        if (touch.pressed & TB_JUMP) input.jump_pressed = 1;
+        if (touch.held & TB_JUMP) input.jump_held = 1;
+    }
+    if (game->run->mode == GM_PLAYING)
+    {
+        game->run->run_time += dt;
+        player_update(game, &config, input, dt);
+        if (game->touch_mode) tool_update(game, &config, mouse_tiles, touch.aiming, game->run->touch_place, dt);
+        else if (!ui_busy && !alt_down && game->drag_mode == DM_NONE)
+            tool_update(game, &config, mouse_tiles, IsMouseButtonDown(MOUSE_BUTTON_LEFT),
+                        IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT), dt);
+        if (player_touches_portal(game))
+        {
+            game->run->floor++;
+            player_heal(game->player, 3, config.max_health);
+            floor_enter(game, &config);
+            game->run->portal_flash = 1.0f;
+        }
+    }
+    enemy_array_update(game, &config, dt);
+    pickup_array_update(game, &config, dt);
+    particle_array_update(game, dt);
+    scarf_update(game, dt, time);
+    game->shake = fmaxf(0.0f, game->shake - dt * 2.5f);
+    game->hurt_flash = fmaxf(0.0f, game->hurt_flash - dt * 2.0f);
+    game->run->portal_flash = fmaxf(0.0f, game->run->portal_flash - dt * 0.8f);
+
+    if (!ui_busy && !game->touch_mode) direct_manipulation_update(game, h, &config, mouse_tiles, alt_down);
+    else game->drag_mode = DM_NONE;
+
+    /* ---- autosave config ---- */
+    game->save_timer += dt;
+    if (game->save_timer >= 5.0f)
+    {
+        game->save_timer = 0.0f;
+        config_autosave(h, &state->ui);
+    }
+    game->game_save_timer += dt;
+    if (game->game_save_timer >= config.save_interval)
+    {
+        game->game_save_timer = 0.0f;
+        game_save_write(game, &state->ui, 0);
+    }
+
+    /* ---- light the visible area ---- */
+    top_left = GetScreenToWorld2D(vector2_make(0.0f, 0.0f), game->camera);
+    bottom_right = GetScreenToWorld2D(vector2_make((float)screen_width, (float)screen_height), game->camera);
+    view_x0 = clamp_int32((int32)floorf(top_left.x / TILE_PIXELS) - 1, 0, WORLD_WIDTH - 1);
+    view_y0 = clamp_int32((int32)floorf(top_left.y / TILE_PIXELS) - 1, 0, WORLD_HEIGHT - 1);
+    view_x1 = clamp_int32((int32)ceilf(bottom_right.x / TILE_PIXELS) + 1, 0, WORLD_WIDTH - 1);
+    view_y1 = clamp_int32((int32)ceilf(bottom_right.y / TILE_PIXELS) + 1, 0, WORLD_HEIGHT - 1);
+
+    light_map_compute(game, &config, view_x0, view_y0, view_x1, view_y1);
+    ambient_update(game, view_x0, view_y0, view_x1, view_y1, dt);
+
+    /* ---- GPU art: baked on first use and after every reload ---- */
+    if (!game->art_ready || game->art_reload != state->reload_count)
+    {
+        art_bake(game);
+        game->art_reload = state->reload_count;
+    }
+    {
+        /* light to texels, through a gentle curve that lifts the half-lit areas */
+        uint8 curve[256];
+        int32 x, y;
+        for (x = 0; x < 256; x++) curve[x] = (uint8)(powf((float)x / 255.0f, 0.75f) * 255.0f + 0.5f);
+        for (y = 0; y < game->light_height; y++)
+        {
+            for (x = 0; x < game->light_width; x++)
+            {
+                const float *light = game->light[y][x];
+                game->light_pixels[y * game->light_width + x] = color_make(curve[(int32)(fminf(light[0], 1.0f) * 255.0f)],
+                                                                           curve[(int32)(fminf(light[1], 1.0f) * 255.0f)],
+                                                                           curve[(int32)(fminf(light[2], 1.0f) * 255.0f)], 255);
+            }
+        }
+        UpdateTextureRec(game->light_texture, rectangle_make(0.0f, 0.0f, (float)game->light_width, (float)game->light_height), game->light_pixels);
+    }
+    game->minimap_timer -= dt;
+    if (game->minimap_timer <= 0.0f)
+    {
+        minimap_update(game, &config);
+        game->minimap_timer = 0.4f;
+    }
+
+    /* the drawn camera: shaken, and snapped to whole screen pixels so tiles stay crisp */
+    view = game->camera;
+    if (game->shake > 0.0f)
+    {
+        float strength = game->shake * game->shake * 6.0f;
+        view.offset.x += sinf(time * 71.0f) * strength;
+        view.offset.y += cosf(time * 53.0f) * strength;
+    }
+    view.target.x = roundf(view.target.x * view.zoom) / view.zoom;
+    view.target.y = roundf(view.target.y * view.zoom) / view.zoom;
+
+    /* ---- draw ---- */
+    BeginDrawing();
+    ClearBackground(BLACK);
+    sky_draw(game, &config, view, screen_width, screen_height, time);
+
+    BeginMode2D(view);
+    world_draw(game, view_x0, view_y0, view_x1, view_y1, time);
+    pickup_array_draw(game, time);
+    enemy_array_draw(game, time);
+    if (game->run->mode == GM_PLAYING) player_draw(game, &config, time);
+    particle_array_draw(game, 0);
+
+    /* light: one smooth texture multiplied over everything drawn so far */
+    if (game->light_width > 0)
+    {
+        BeginBlendMode(BLEND_MULTIPLIED);
+        DrawTexturePro(game->light_texture, rectangle_make(0.0f, 0.0f, (float)game->light_width, (float)game->light_height),
+                       rectangle_make((float)game->light_x0 * TILE_PIXELS, (float)game->light_y0 * TILE_PIXELS,
+                                      (float)game->light_width * TILE_PIXELS, (float)game->light_height * TILE_PIXELS),
+                       vector2_make(0.0f, 0.0f), 0.0f, WHITE);
+        EndBlendMode();
+    }
+    BeginBlendMode(BLEND_ADDITIVE);
+    glow_pass_draw(game, &config, view_x0, view_y0, view_x1, view_y1, time);
+    EndBlendMode();
+
+    /* cursor tile: white within reach, red beyond */
+    if (!ui_busy && game->run->mode == GM_PLAYING && (!game->touch_mode || touch.aiming))
+    {
+        int in_reach = Vector2Distance(mouse_tiles, player_center(game->player)) <= config.reach;
+        Rectangle cursor = rectangle_make(floorf(mouse_tiles.x) * TILE_PIXELS, floorf(mouse_tiles.y) * TILE_PIXELS, TILE_PIXELS, TILE_PIXELS);
+        float pulse = 0.6f + 0.4f * sinf(time * 6.0f);
+        DrawRectangleRounded(cursor, 0.25f, 4, in_reach ? color_make(255, 255, 255, (int32)(24.0f * pulse)) : color_make(255, 80, 80, 16));
+        DrawRectangleRoundedLinesEx(cursor, 0.25f, 4, 1.0f, in_reach ? color_make(255, 255, 255, (int32)(200.0f * pulse)) : color_make(255, 80, 80, 90));
+    }
+    if (game->run->mode == GM_PLAYING) manipulation_handles_draw(game, &config, mouse_tiles, alt_down && !ui_busy);
+    if (config.show_debug) debug_draw(game);
+    EndMode2D();
+
+    DrawTexturePro(game->vignette_texture, rectangle_make(0.0f, 0.0f, 128.0f, 128.0f),
+                   rectangle_make(0.0f, 0.0f, (float)screen_width, (float)screen_height), vector2_make(0.0f, 0.0f), 0.0f, WHITE);
+    if (game->hurt_flash > 0.0f)
+        DrawRectangleGradientV(0, 0, screen_width, screen_height, color_make(255, 30, 40, (int32)(game->hurt_flash * 50.0f)),
+                               color_make(255, 30, 40, (int32)(game->hurt_flash * 110.0f)));
+
+    hud_draw(game, &config, screen_width, screen_height, time);
+    if (config.show_debug)
+        DrawText(TextFormat("%d fps   save %.2f ms, %u KB every %.1f s", GetFPS(), game->save_milliseconds, (uint32)(game->save_size / 1024u), config.save_interval),
+                 12, screen_height - 22, 10, RAYWHITE);
+
+    /* The tuning UI needs a mouse and keyboard: touch screens get the plain game. */
+    if (!game->touch_mode)
+        mrui_update_and_draw(&state->config, &state->ui, config_create_default, app_hit_test, game,
+                             APP_GROUPS, ARRAY_COUNT(APP_GROUPS), screen_width, screen_height);
+
+    EndDrawing();
+}
+
+void app_shutdown(AppState *state)
+{
+    GameState *game = game_state_from_app(state);
+    if (game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState)) game_save_write(game, &state->ui, 1);
+    if (state->config != NULL)
+    {
+        config_autosave(state->config, &state->ui);
+        marshal_handle_free(state->config);
+        state->config = NULL;
+    }
+}

@@ -1,0 +1,100 @@
+# Delve: hot-reloadable roguelike platformer on Marshal + raylib.
+#   make        build host + game module
+#   make hot    rebuild only build/libgame.so (the running host reloads it)
+#   make run    build and start
+#   make web-deps  fetch the pinned web toolchain into vendor/emsdk and vendor/raylib (once)
+#   make web    browser build (desktop and phones) in build/web, with that Emscripten
+#               (vendor/emsdk) and raylib source (vendor/raylib)
+#   make serve  web build + local server on port 8080, reachable from phones on the same network
+
+CC       := gcc
+VENDOR   := vendor/marshal
+BUILD    := build
+OBJ      := $(BUILD)/obj
+
+# Vendored Marshal is third-party code: build it as-is, warnings off.
+VENDOR_CFLAGS := -g -O1 -w -I$(VENDOR)
+# Our code: warnings on; vendor headers via -isystem so their warnings stay quiet.
+WARN_CFLAGS   := -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -isystem $(VENDOR) -Isrc
+GAME_CFLAGS   := -std=c99 $(WARN_CFLAGS)
+HOST_CFLAGS   := -std=gnu99 $(WARN_CFLAGS) -Wno-sign-compare    # POSIX: dlopen, getpid, unlink
+
+HOST     := $(BUILD)/delve
+GAME_SO  := $(BUILD)/libgame.so
+
+MARSHAL_SRCS := $(wildcard $(VENDOR)/*.c)
+
+MARSHAL_OBJS := $(patsubst $(VENDOR)/%.c,$(OBJ)/%.o,$(MARSHAL_SRCS))
+
+.PHONY: all hot run clean web web-deps serve
+
+all: $(HOST) $(GAME_SO)
+
+hot: $(GAME_SO)
+
+# Host links Marshal + raylib and exports them (-rdynamic) so the module resolves them at dlopen.
+$(HOST): $(MARSHAL_OBJS) $(OBJ)/host.o
+	$(CC) -g -rdynamic $^ -o $@ -lraylib -ldl -lm
+
+$(OBJ)/host.o: src/host.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(OBJ)
+	$(CC) $(HOST_CFLAGS) -c src/host.c -o $@
+
+# Write to .tmp then rename, so the host never dlopens a half-written file.
+$(GAME_SO): src/game.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -fPIC -shared src/game.c -o $(GAME_SO).tmp -lm && mv $(GAME_SO).tmp $(GAME_SO)
+
+$(OBJ)/%.o: $(VENDOR)/%.c | $(OBJ)
+	$(CC) $(VENDOR_CFLAGS) -c $< -o $@
+
+$(BUILD) $(OBJ):
+	mkdir -p $@
+
+run: all
+	./$(HOST)
+
+clean:
+	rm -rf $(BUILD)
+
+# ---- web (Emscripten) ----
+# No hot reload in browsers: game.c is linked in statically with src/web_main.c.
+# Emscripten and raylib's source live in vendor/emsdk and vendor/raylib, fetched by
+# `make web-deps` at pinned versions (too big to commit: about 1.7 GB together).
+EMSDK         := $(abspath vendor/emsdk)
+export EM_CONFIG := $(EMSDK)/.emscripten
+export PATH   := $(EMSDK)/upstream/emscripten:$(wildcard $(EMSDK)/node/*/bin):$(PATH)
+EMCC          := emcc
+RAYLIB_SRC    := vendor/raylib/src
+# raylib 6.2
+RAYLIB_COMMIT := 02566453880e06bec97f5b8160fa6fe1e98397ca
+EMSDK_VERSION := 7.0.5
+WEB           := $(BUILD)/web
+WEB_OBJ       := $(WEB)/obj
+WEB_RAYLIB    := $(WEB)/libraylib.web.a
+WEB_CFLAGS    := -O2 -DPLATFORM_WEB -I$(RAYLIB_SRC)
+WEB_MARSHAL_OBJS := $(patsubst $(VENDOR)/%.c,$(WEB_OBJ)/%.o,$(MARSHAL_SRCS))
+WEB_LDFLAGS   := -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sSTACK_SIZE=2097152 \
+                 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=ccall -lidbfs.js -sMINIFY_HTML=0 --shell-file web/shell.html
+
+web: $(WEB)/index.html
+
+$(WEB)/index.html: src/web_main.c src/game.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h web/shell.html $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB)
+	$(EMCC) -std=gnu99 $(WEB_CFLAGS) -w -isystem $(VENDOR) -Isrc src/web_main.c src/game.c $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB) $(WEB_LDFLAGS) -o $@
+
+$(WEB_OBJ)/%.o: $(VENDOR)/%.c | $(WEB_OBJ)
+	$(EMCC) $(WEB_CFLAGS) -w -I$(VENDOR) -c $< -o $@
+
+# raylib built from source for the web (the system raylib is a desktop library).
+$(WEB_RAYLIB): | $(WEB)
+	$(MAKE) -C $(RAYLIB_SRC) PLATFORM=PLATFORM_WEB RAYLIB_RELEASE_PATH=$(abspath $(WEB)) CC=emcc AR=emar -B
+
+$(WEB) $(WEB_OBJ):
+	mkdir -p $@
+
+web-deps:
+	test -d vendor/raylib || git clone https://github.com/raysan5/raylib.git vendor/raylib
+	git -C vendor/raylib checkout --quiet $(RAYLIB_COMMIT)
+	test -d vendor/emsdk || git clone https://github.com/emscripten-core/emsdk.git vendor/emsdk
+	cd vendor/emsdk && ./emsdk install $(EMSDK_VERSION) && ./emsdk activate $(EMSDK_VERSION)
+
+serve: web
+	cd $(WEB) && python3 -m http.server 8080 --bind 0.0.0.0

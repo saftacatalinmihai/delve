@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Delve</title>
+<meta name="claude:search" content="Delve, a roguelike 2D mining platformer in pixel art, in the spirit of Terraria. Dig through procedural caves with colored torch light, mine ore, fight slimes and bats, and find the purple portal to descend. Plays with keyboard and mouse or with on-screen touch controls on phones.">
+<!-- phones: no zooming; run full screen when added to the Home Screen -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Delve">
+<meta name="theme-color" content="#0b0e14">
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #0b0e14; overflow: hidden;
+    position: fixed;                 /* no rubber-band scrolling on iOS */
+    overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas#canvas {
+    display: block; width: 100vw; height: 100vh;
+    width: 100dvw; height: 100dvh;   /* the visible area, minus Safari's toolbars */
+    touch-action: none;              /* every touch goes to the game */
+    image-rendering: pixelated;      /* crisp pixel art when the browser scales the canvas */
+    outline: none;
+  }
+  #loading {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #c8b6ff; font: 600 18px/1.4 ui-monospace, Menlo, monospace; letter-spacing: 0.2em;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="loading">DELVE&nbsp;&nbsp;loading…</div>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<script>
+  var Module = {
+    canvas: document.getElementById('canvas'),
+    print: function (text) { console.log(text); },
+    printErr: function (text) { console.warn(text); },
+    onRuntimeInitialized: function () { document.getElementById('loading').remove(); },
+  };
+  /* keyboard focus for desktop browsers; stop the page from scrolling on touch */
+  window.addEventListener('pointerdown', function () { Module.canvas.focus(); });
+  document.addEventListener('touchmove', function (event) { event.preventDefault(); }, { passive: false });
+  document.addEventListener('gesturestart', function (event) { event.preventDefault(); });
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
