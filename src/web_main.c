@@ -43,6 +43,7 @@ int main(void)
     web_state.config = NULL;
     web_state.sim_time = 0.0f;
     web_state.reload_count = 0;
+    web_state.snapshot_write = NULL;   /* no threads here: game.c writes the whole save each time */
     web_state.game_memory = calloc(1, (size_t)GAME_MEMORY_SIZE);    /* zeroed = "no game yet", as on desktop */
     if (web_state.game_memory == NULL)
     {

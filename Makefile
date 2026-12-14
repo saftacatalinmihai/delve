@@ -34,7 +34,7 @@ hot: $(GAME_SO)
 
 # Host links Marshal + raylib and exports them (-rdynamic) so the module resolves them at dlopen.
 $(HOST): $(MARSHAL_OBJS) $(OBJ)/host.o
-	$(CC) -g -rdynamic $^ -o $@ -lraylib -ldl -lm
+	$(CC) -g -rdynamic $^ -o $@ -lraylib -ldl -lpthread -lm
 
 $(OBJ)/host.o: src/host.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(OBJ)
 	$(CC) $(HOST_CFLAGS) -c src/host.c -o $@

@@ -3,6 +3,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <pthread.h>
 
 #include "game_hot_api.h"
 
@@ -16,6 +19,142 @@ typedef struct {
     AppFrameFn    frame;
     AppShutdownFn shutdown;
 } HotModule;
+
+/* ---- save snapshots: one writer thread, one pending snapshot at a time ---- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t  wake;
+    pthread_t       thread;
+    int             busy;            /* a snapshot is copied in and not yet on disk */
+    int             quit;
+    uint8          *bytes;
+    uint64          capacity;
+    uint64          size;
+    uint64          checksum_offset;
+    char            path[512];
+} SnapshotWriter;
+
+static SnapshotWriter snapshot_writer;
+
+static int snapshot_file_write(const char *path, const uint8 *bytes, uint64 size)
+{
+    char temporary_path[520], folder_path[512];
+    uint64 written = 0u;
+    ssize_t result;
+    int file, folder, ok;
+
+    snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", path);
+    file = open(temporary_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file < 0) return 0;
+    while (written < size)
+    {
+        result = write(file, bytes + written, (size_t)(size - written));
+        if (result <= 0) break;
+        written += (uint64)result;
+    }
+    ok = (written == size) && fsync(file) == 0;     /* the data is on disk before the name points at it */
+    ok = (close(file) == 0) && ok;
+    if (!ok || rename(temporary_path, path) != 0) return 0;
+    snprintf(folder_path, sizeof(folder_path), "%s", path);
+    folder = open(dirname(folder_path), O_RDONLY);  /* and the rename itself is on disk */
+    if (folder >= 0)
+    {
+        fsync(folder);
+        close(folder);
+    }
+    return 1;
+}
+
+static void *snapshot_thread(void *unused)
+{
+    SnapshotWriter *writer = &snapshot_writer;
+    uint64 zero = 0u, checksum;
+    (void)unused;
+    for (;;)
+    {
+        pthread_mutex_lock(&writer->lock);
+        while (!writer->busy && !writer->quit) pthread_cond_wait(&writer->wake, &writer->lock);
+        if (!writer->busy)
+        {
+            pthread_mutex_unlock(&writer->lock);
+            break;
+        }
+        pthread_mutex_unlock(&writer->lock);
+
+        /* bytes, size and path stay untouched while busy is set */
+        if (writer->checksum_offset + 8u <= writer->size)
+        {
+            memcpy(writer->bytes + writer->checksum_offset, &zero, 8u);
+            checksum = snapshot_checksum(writer->bytes, writer->size);
+            memcpy(writer->bytes + writer->checksum_offset, &checksum, 8u);
+        }
+        if (!snapshot_file_write(writer->path, writer->bytes, writer->size))
+            fprintf(stderr, "[host] could not write snapshot %s\n", writer->path);
+
+        pthread_mutex_lock(&writer->lock);
+        writer->busy = 0;
+        pthread_mutex_unlock(&writer->lock);
+    }
+    return NULL;
+}
+
+static int host_snapshot_write(const char *path, const void *bytes, uint64 size, uint64 checksum_offset)
+{
+    SnapshotWriter *writer = &snapshot_writer;
+    int accepted = 0;
+    pthread_mutex_lock(&writer->lock);
+    if (!writer->busy)
+    {
+        if (size > writer->capacity)
+        {
+            uint8 *grown = (uint8 *)realloc(writer->bytes, (size_t)size);
+            if (grown != NULL)
+            {
+                writer->bytes = grown;
+                writer->capacity = size;
+            }
+        }
+        if (size <= writer->capacity)
+        {
+            memcpy(writer->bytes, bytes, (size_t)size);
+            writer->size = size;
+            writer->checksum_offset = checksum_offset;
+            snprintf(writer->path, sizeof(writer->path), "%s", path);
+            writer->busy = 1;
+            accepted = 1;
+            pthread_cond_signal(&writer->wake);
+        }
+    }
+    pthread_mutex_unlock(&writer->lock);
+    return accepted;
+}
+
+static int snapshot_writer_start(void)
+{
+    SnapshotWriter *writer = &snapshot_writer;
+    pthread_mutex_init(&writer->lock, NULL);
+    pthread_cond_init(&writer->wake, NULL);
+    writer->busy = 0;
+    writer->quit = 0;
+    writer->bytes = NULL;
+    writer->capacity = 0u;
+    writer->size = 0u;
+    writer->checksum_offset = 0u;
+    writer->path[0] = '\0';
+    return pthread_create(&writer->thread, NULL, snapshot_thread, NULL) == 0;
+}
+
+/* Finishes the pending snapshot, if any, then stops the thread. */
+static void snapshot_writer_stop(void)
+{
+    SnapshotWriter *writer = &snapshot_writer;
+    pthread_mutex_lock(&writer->lock);
+    writer->quit = 1;
+    pthread_cond_signal(&writer->wake);
+    pthread_mutex_unlock(&writer->lock);
+    pthread_join(writer->thread, NULL);
+}
 
 static bool copy_file_bytes(const char *src, const char *dst)
 {
@@ -126,6 +265,8 @@ int main(void)
         return 1;
     }
 
+    state.snapshot_write = snapshot_writer_start() ? host_snapshot_write : NULL;
+
     /* Test hook: DELVE_AUTOSHOT=file.png saves one screenshot after 180 frames (3 s at 60 fps). */
     const char *autoshot_path = getenv("DELVE_AUTOSHOT");
     int frame_index = 0;
@@ -187,6 +328,7 @@ int main(void)
     }
 
     mod.shutdown(&state);
+    if (state.snapshot_write != NULL) snapshot_writer_stop();
 
     hot_unload(&mod);
     CloseWindow();

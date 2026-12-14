@@ -83,20 +83,36 @@ the file's pages in the kernel, which writes them to disk on its own. Nothing is
 copied, there is no save step, and closing or even `kill -9`-ing the game loses
 nothing. On start the file is mapped again and the run continues.
 
+- **Snapshot fallback:** a mapped file has no atomic swap. If the machine goes
+  down while the kernel is writing pages back, the file can mix old and new pages.
+  So every `save_interval` (a tunable, default 1 s) the game hands a copy of the
+  save to a thread in the host, and the thread writes `delve_save.snapshot.marshal`
+  safely:
+  - It writes to `.tmp`, runs `fsync`, renames, then runs `fsync` on the folder.
+  - It stores a checksum of the data in the copy.
+  - The thread lives in the host (`AppState.snapshot_write`) because hot reload
+    unloads the game module.
+- **Choosing at load:** the run records the boot id it was opened on, and a
+  `clean_exit` flag that is set after `msync(MS_SYNC)` on exit.
+
+  | How the last session ended | File used |
+  | --- | --- |
+  | Clean exit | the live file |
+  | Crash or `kill -9`, same boot | the live file: newest, since the kernel kept every page |
+  | Not closed cleanly, and the machine restarted since | the snapshot, if its checksum matches (at most 1 s old); it replaces the live file |
+  | Same, but no valid snapshot | the live file, the best available |
+
 - **Cost:**
   - Nothing per frame.
-  - Once a second the game calls `msync(MS_ASYNC)`, a hint to start writing back
-    (measured at 0 to 5 µs). On exit it calls `msync(MS_SYNC)` and waits.
-  - Measured on btrfs (which makes writes wait while a page is written back): 40 s
-    at a steady 120 fps with a forced `sync` every 5 s; worst frame 8.8 ms.
+  - Once a second: `msync(MS_ASYNC)`, plus the copy handed to the snapshot thread,
+    about 0.08 ms on the main thread. The thread pays for the disk.
+  - Measured on btrfs (which makes writes wait while a page is written back): a
+    steady 120 fps, worst frame 8.5 ms.
   - Laying out a new run takes about 15 ms plus world generation, and happens only
     for a new run.
-- **Trade-offs:**
-  - There is no atomic swap. A power cut while pages are being written back can
-    leave a mix of older and newer pages.
-  - A crash mid-frame keeps that frame half applied.
-  - The load-time checks catch invalid counts and kinds, but not every
-    combination of them.
+- **Remaining trade-off:** a crash mid-frame keeps that frame half applied. The
+  load-time checks catch invalid counts and kinds, but not every combination of
+  them.
 - **Self-describing:** the file names its structs (`Run`, `Player`, `Enemy`,
   `Pickup`), their members and their types, so any Marshal reader can open it.
   `marshal_handle_read_file` plus `marshal_member_access_number(... "gold" ...)`
@@ -116,9 +132,9 @@ nothing. On start the file is mapped again and the run continues.
 - **Starting over:** a save with a different `SAVE_VERSION`, world size or layout,
   or a corrupt file, starts a new run. Its file is replaced (written to `.tmp`,
   renamed, then mapped). Delete the file to start over yourself.
-- **Browsers:** they cannot map files. The same Marshal data lives in
-  `save_buffer`, and every `save_interval` seconds (a tunable, default 1 s) it is
-  written to an IndexedDB-backed file. It is also pushed when the page is hidden.
+- **Browsers:** they cannot map files and have no snapshot thread. The same
+  Marshal data lives in `save_buffer`, and every `save_interval` seconds it is
+  written whole to an IndexedDB-backed file. It is also pushed when the page is hidden.
   Reloading the page, or reopening it on a phone, continues the run. Where
   IndexedDB is blocked (private mode, sandboxed frames), the run lasts only while
   the page is open.

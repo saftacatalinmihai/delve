@@ -58,7 +58,8 @@
 #define GAME_MAGIC    0x44454C03u   /* "DEL" + version: bump the last byte when a field changes meaning but not size */
 #define CONFIG_FILE   "delve_config.marshal"
 #define SAVE_FILE     "delve_save.marshal"
-#define SAVE_VERSION  1u            /* bump when a saved member changes meaning; older saves are then ignored */
+#define SNAPSHOT_FILE "delve_save.snapshot.marshal"   /* desktop: an atomic copy of the save, every save_interval */
+#define SAVE_VERSION  2u            /* bump when a saved member changes meaning; older saves are then ignored */
 
 static int32 clamp_int32(int32 value, int32 low, int32 high)
 {
@@ -290,7 +291,7 @@ static const ConfigField CONFIG_FIELDS[] = {
     { "sky_color",         CONFIG_RGB,     CONFIG_AT(sky_color),         { 0.42f, 0.66f, 0.93f }, 0.0f,   1.0f, "Sky color" },
     { "camera_zoom",       CONFIG_REAL32,  CONFIG_AT(camera_zoom),       { 2.0f },               1.0f,   5.0f, "Camera zoom (mouse wheel)" },
     { "show_debug",        CONFIG_BOOLEAN, CONFIG_AT(show_debug),        { 0.0f },               0.0f,   1.0f, "Boxes, jump arc, light region" },
-    { "save_interval",     CONFIG_REAL32,  CONFIG_AT(save_interval),     { 1.0f },               0.1f,  30.0f, "Seconds between saves of the run in browsers; desktop saves continuously" },
+    { "save_interval",     CONFIG_REAL32,  CONFIG_AT(save_interval),     { 1.0f },               0.1f,  30.0f, "Seconds between snapshots (desktop) or saves (browsers) of the run" },
 };
 #define CONFIG_FIELD_COUNT (sizeof(CONFIG_FIELDS) / sizeof(CONFIG_FIELDS[0]))
 
@@ -619,6 +620,8 @@ typedef enum {
 
 /* Everything about the run that is not an array: lives in the save handle. */
 typedef struct {
+    uint64 checksum;                 /* snapshots only: snapshot_checksum of the file with this field zero */
+    uint64 boot_hash;                /* hash of the boot id when this run was last opened (desktop) */
     uint32 rng_state;
     uint32 run_seed;
     uint32 floor;
@@ -638,7 +641,8 @@ typedef struct {
     uint8  mode;
     uint8  show_help;
     uint8  touch_place;              /* touch "place" toggle: touches in the world place blocks instead of mining */
-    uint8  reserved;
+    uint8  clean_exit;               /* set as the game closes, after everything is on disk; cleared on open */
+    uint8  reserved[4];              /* explicit tail padding: the uint64s make the struct 8-aligned */
 } RunState;
 
 #define SAVE_BUFFER_BYTES  (768u * 1024u)
@@ -3162,11 +3166,15 @@ static void debug_draw(const GameState *game)
  * On desktop that memory IS the save file: SAVE_FILE is mapped read-write and
  * shared, so every write the game makes lands in the file's pages in the
  * kernel, which writes them to disk on its own. Killing the game loses
- * nothing; "saving" (game_save_write) is only a hint to the kernel. The cost
- * is atomicity: a power cut mid-writeback can leave a mix of old and new pages,
- * and a crash mid-frame keeps that frame half done. Browsers cannot map files,
- * so there the handle lives in save_buffer and is written out every
- * save_interval seconds.
+ * nothing. A mapped file has no atomic swap, though: if the machine goes down
+ * while the kernel is writing pages back, the file can mix old and new pages.
+ * So every save_interval the host's snapshot thread also writes a copy,
+ * SNAPSHOT_FILE, atomically (tmp, fsync, rename) with a checksum. On load,
+ * a run that was not closed cleanly on an earlier boot comes from the snapshot
+ * (at most save_interval old); otherwise the live file is used, which is newest
+ * (a crash or kill on the same boot leaves the kernel holding every page).
+ * Browsers cannot map files, so there the handle lives in save_buffer and is
+ * written out whole every save_interval seconds.
  *
  * The file describes itself (struct names, member names, types), so any
  * Marshal tool can read it. For the game to use it in place, the C structs and
@@ -3195,6 +3203,8 @@ typedef struct {
 
 /* Read-only tables, one row per C field, in C order. */
 static const SaveField SAVE_RUN_FIELDS[] = {
+    { "checksum",      MARSHAL_TYPE_UINT64, 1u,         RUN_AT(checksum) },
+    { "boot_hash",     MARSHAL_TYPE_UINT64, 1u,         RUN_AT(boot_hash) },
     { "rng_state",     MARSHAL_TYPE_UINT32, 1u,         RUN_AT(rng_state) },
     { "run_seed",      MARSHAL_TYPE_UINT32, 1u,         RUN_AT(run_seed) },
     { "floor",         MARSHAL_TYPE_UINT32, 1u,         RUN_AT(floor) },
@@ -3216,7 +3226,8 @@ static const SaveField SAVE_RUN_FIELDS[] = {
     { "mode",          MARSHAL_TYPE_UINT8,  1u,         RUN_AT(mode) },
     { "show_help",     MARSHAL_TYPE_UINT8,  1u,         RUN_AT(show_help) },
     { "touch_place",   MARSHAL_TYPE_UINT8,  1u,         RUN_AT(touch_place) },
-    { "reserved",      MARSHAL_TYPE_UINT8,  1u,         RUN_AT(reserved) },
+    { "clean_exit",    MARSHAL_TYPE_UINT8,  1u,         RUN_AT(clean_exit) },
+    { "reserved",      MARSHAL_TYPE_UINT8,  4u,         RUN_AT(reserved) },
 };
 
 static const SaveField SAVE_PLAYER_FIELDS[] = {
@@ -3303,13 +3314,29 @@ static const SaveArray SAVE_ARRAYS[SA_COUNT] = {
     { "explored",  SS_COUNT,  MARSHAL_TYPE_UINT8, 1u,               WORLD_WIDTH * WORLD_HEIGHT },
 };
 
-static void save_path_make(char *buffer, size_t size, const char *suffix)
+static void save_path_make(char *buffer, size_t size, const char *file_name, const char *suffix)
 {
 #if defined(__EMSCRIPTEN__)
-    snprintf(buffer, size, "/save/%s%s", SAVE_FILE, suffix);   /* IndexedDB-backed, mounted by web_main.c */
+    snprintf(buffer, size, "/save/%s%s", file_name, suffix);   /* IndexedDB-backed, mounted by web_main.c */
 #else
-    snprintf(buffer, size, "%s%s%s", GetApplicationDirectory(), SAVE_FILE, suffix);
+    snprintf(buffer, size, "%s%s%s", GetApplicationDirectory(), file_name, suffix);
 #endif
+}
+
+/* Identifies this boot of the machine (Linux), so a run that was never closed
+   cleanly tells "the game crashed" (same boot: the kernel still had every page)
+   from "the machine went down" (new boot: the save file may be torn). 0 = unknown. */
+static uint64 save_boot_hash(void)
+{
+    uint8 text[64];
+    size_t length = 0;
+    FILE *file = fopen("/proc/sys/kernel/random/boot_id", "rb");
+    if (file != NULL)
+    {
+        length = fread(text, 1, sizeof(text), file);
+        fclose(file);
+    }
+    return (length > 0) ? (snapshot_checksum(text, length) | 1u) : 0u;
 }
 
 static void save_member_make(MarshalStructMember *member, MarshalTypeID type, uint32 vector, const char *name)
@@ -3481,7 +3508,7 @@ static uint8 *save_file_map(uint64 *size)
     void *mapping = MAP_FAILED;
     int file;
 
-    save_path_make(path, sizeof(path), "");
+    save_path_make(path, sizeof(path), SAVE_FILE, "");
     file = open(path, O_RDWR);
     if (file < 0) return NULL;
     if (fstat(file, &info) == 0 && info.st_size > 0 && (uint64)info.st_size <= SAVE_BUFFER_BYTES)
@@ -3492,12 +3519,35 @@ static uint8 *save_file_map(uint64 *size)
     close(file);    /* the mapping keeps the file open */
     return (mapping == MAP_FAILED) ? NULL : (uint8 *)mapping;
 }
+
+/* Makes bytes the new SAVE_FILE (written to .tmp, renamed over it) and maps it. NULL if that fails. */
+static uint8 *save_file_replace(const uint8 *bytes, uint64 size)
+{
+    char path[512], temporary_path[520];
+    uint64 mapped_size = 0u;
+    uint8 *mapping = NULL;
+    FILE *file;
+    int ok;
+
+    save_path_make(path, sizeof(path), SAVE_FILE, "");
+    save_path_make(temporary_path, sizeof(temporary_path), SAVE_FILE, ".tmp");
+    file = fopen(temporary_path, "wb");
+    ok = (file != NULL) && fwrite(bytes, 1, (size_t)size, file) == (size_t)size;
+    if (file != NULL) ok = (fclose(file) == 0) && ok;
+    if (ok && rename(temporary_path, path) == 0) mapping = save_file_map(&mapped_size);
+    if (mapping != NULL && mapped_size != size)
+    {
+        munmap(mapping, (size_t)mapped_size);
+        mapping = NULL;
+    }
+    return mapping;
+}
 #endif
 
 /* Lays out an empty save with every array 8-byte aligned and binds it.
    Padding is grown one array at a time until all line up; the allocation
    headers do not change size, so this settles in a few passes. On desktop the
-   layout becomes the new SAVE_FILE (written to .tmp, renamed) and is mapped. */
+   layout becomes the new SAVE_FILE and is mapped. */
 static int save_layout_create(GameState *game)
 {
     uint32 pads[SA_COUNT], pass, i, bad, misaligned;
@@ -3520,52 +3570,52 @@ static int save_layout_create(GameState *game)
     save_storage_release(game);
 #if !defined(__EMSCRIPTEN__)
     {
-        char path[512], temporary_path[520];
-        uint64 mapped_size = 0u;
-        uint8 *mapping = NULL;
-        FILE *file;
-        int ok;
-        save_path_make(path, sizeof(path), "");
-        save_path_make(temporary_path, sizeof(temporary_path), ".tmp");
-        file = fopen(temporary_path, "wb");
-        ok = (file != NULL) && fwrite(bytes, 1, (size_t)size, file) == (size_t)size;
-        if (file != NULL) ok = (fclose(file) == 0) && ok;
-        if (ok && rename(temporary_path, path) == 0) mapping = save_file_map(&mapped_size);
-        if (mapping != NULL && mapped_size == size) bytes = mapping;
-        else
-        {
-            if (mapping != NULL) munmap(mapping, (size_t)mapped_size);
-            fprintf(stderr, "[save] could not create %s: this run is kept in memory only\n", path);
-        }
+        uint8 *mapping = save_file_replace(bytes, size);
+        if (mapping != NULL) bytes = mapping;
+        else fprintf(stderr, "[save] could not create %s: this run is kept in memory only\n", SAVE_FILE);
     }
 #endif
     return save_bind(game, bytes, size);
 }
 
-/* Desktop: the save is the mapped file, so there is nothing to copy; this only
-   asks the kernel to start writing dirty pages now (finish: and waits, on exit).
+/* Desktop: the save is the mapped file, so nothing is copied to save it. Every
+   save_interval this hints the kernel to write dirty pages, and hands a copy to
+   the host's snapshot thread, which writes SNAPSHOT_FILE atomically: the
+   fallback when the machine goes down mid-writeback and SAVE_FILE may be torn.
+   On exit (finish) it marks the run closed cleanly and waits for the disk.
    Browsers: no mapping, so save_buffer is written to the IndexedDB-backed file. */
-static void game_save_write(GameState *game, MarshalUiState *ui, int finish)
+static void game_save_write(GameState *game, AppState *state, int finish)
 {
     double start = GetTime();
 #if !defined(__EMSCRIPTEN__)
-    if (game->save_bytes != NULL && game->save_bytes != (uint8 *)game->save_buffer)
-        msync(game->save_bytes, (size_t)game->save_size, finish ? MS_SYNC : MS_ASYNC);
-    (void)ui;
+    char path[512];
+    if (game->save_bytes == NULL) return;
+    if (finish)
+    {
+        game->run->clean_exit = 1;
+        if (game->save_bytes != (uint8 *)game->save_buffer) msync(game->save_bytes, (size_t)game->save_size, MS_SYNC);
+        return;
+    }
+    if (game->save_bytes != (uint8 *)game->save_buffer) msync(game->save_bytes, (size_t)game->save_size, MS_ASYNC);
+    if (state->snapshot_write != NULL)
+    {
+        save_path_make(path, sizeof(path), SNAPSHOT_FILE, "");
+        state->snapshot_write(path, game->save_bytes, game->save_size, (uint64)((uint8 *)&game->run->checksum - game->save_bytes));
+    }
 #else
     char path[512], temporary_path[520];
     FILE *file;
     int ok;
 
     (void)finish;
-    save_path_make(path, sizeof(path), "");
-    save_path_make(temporary_path, sizeof(temporary_path), ".tmp");
+    save_path_make(path, sizeof(path), SAVE_FILE, "");
+    save_path_make(temporary_path, sizeof(temporary_path), SAVE_FILE, ".tmp");
     file = fopen(temporary_path, "wb");
     ok = (file != NULL) && fwrite(game->save_bytes, 1, (size_t)game->save_size, file) == (size_t)game->save_size;
     if (file != NULL) ok = (fclose(file) == 0) && ok;
     if (!ok || rename(temporary_path, path) != 0)
     {
-        mrui_set_status(ui, "Saving the run failed");
+        mrui_set_status(&state->ui, "Saving the run failed");
         return;
     }
     /* push the file to IndexedDB; skip if the previous push is still running */
@@ -3574,21 +3624,70 @@ static void game_save_write(GameState *game, MarshalUiState *ui, int finish)
     game->save_milliseconds = (float)((GetTime() - start) * 1000.0);
 }
 
-/* Opens SAVE_FILE as the live run (desktop: mapped; browsers: read into
-   save_buffer). 0 when there is no usable save; the caller lays out a new one. */
-static int game_save_load(GameState *game)
+typedef enum {
+    SAVE_SOURCE_NONE,        /* no usable save: start a new run */
+    SAVE_SOURCE_LIVE,        /* SAVE_FILE, as the game left it */
+    SAVE_SOURCE_SNAPSHOT     /* SNAPSHOT_FILE: SAVE_FILE was not closed cleanly before a restart */
+} SaveSource;
+
+#if !defined(__EMSCRIPTEN__)
+/* Reads SNAPSHOT_FILE into save_buffer and binds it there. 0 unless its
+   checksum matches and it has our layout. */
+static int save_snapshot_read(GameState *game)
 {
-    uint8 *bytes;
-    uint64 size = 0u;
+    char path[512];
+    FILE *file;
+    long length;
+    size_t read = 0;
+    uint64 stored;
+
+    save_path_make(path, sizeof(path), SNAPSHOT_FILE, "");
+    file = fopen(path, "rb");
+    if (file == NULL) return 0;
+    length = (fseek(file, 0, SEEK_END) == 0) ? ftell(file) : -1;
+    if (length > 0 && (unsigned long)length <= SAVE_BUFFER_BYTES && fseek(file, 0, SEEK_SET) == 0)
+        read = fread(game->save_buffer, 1, (size_t)length, file);
+    fclose(file);
+    if (length <= 0 || read != (size_t)length || !save_bind(game, (uint8 *)game->save_buffer, (uint64)length)) return 0;
+    stored = game->run->checksum;
+    game->run->checksum = 0u;
+    return snapshot_checksum((const uint8 *)game->save_buffer, (uint64)length) == stored;
+}
+#endif
+
+/* Opens the saved run. Desktop: maps SAVE_FILE, unless it was not closed
+   cleanly and the machine has restarted since; then the last snapshot replaces
+   it (the snapshot is at most save_interval old, the file maybe torn). Browsers:
+   reads it into save_buffer. */
+static SaveSource game_save_load(GameState *game)
+{
+    SaveSource source = SAVE_SOURCE_LIVE;
+    uint64 boot_hash = save_boot_hash();
     uint32 i;
 
 #if !defined(__EMSCRIPTEN__)
-    bytes = save_file_map(&size);
-    if (bytes == NULL) return 0;
-    if (!save_bind(game, bytes, size))
+    uint64 live_size = 0u;
+    uint8 *live = save_file_map(&live_size);
+    int live_ok = (live != NULL) && save_bind(game, live, live_size);
+    int trusted = live_ok && (game->run->clean_exit || boot_hash == 0u || game->run->boot_hash == boot_hash);
+
+    if (live != NULL && !live_ok)
     {
-        munmap(bytes, (size_t)size);
-        return 0;
+        munmap(live, (size_t)live_size);
+        live = NULL;
+    }
+    if (!trusted)
+    {
+        if (save_snapshot_read(game))
+        {
+            uint8 *mapping;
+            if (live != NULL) munmap(live, (size_t)live_size);
+            mapping = save_file_replace((const uint8 *)game->save_buffer, game->save_size);
+            if (mapping != NULL && !save_bind(game, mapping, game->save_size)) munmap(mapping, (size_t)game->save_size);
+            source = SAVE_SOURCE_SNAPSHOT;   /* bound to the new mapping, or else to save_buffer */
+        }
+        else if (live_ok) save_bind(game, live, live_size);   /* no good snapshot: the file is the best there is */
+        else return SAVE_SOURCE_NONE;
     }
 #else
     {
@@ -3596,19 +3695,20 @@ static int game_save_load(GameState *game)
         FILE *file;
         long length;
         size_t read = 0;
-        save_path_make(path, sizeof(path), "");
+        save_path_make(path, sizeof(path), SAVE_FILE, "");
         file = fopen(path, "rb");
-        if (file == NULL) return 0;
+        if (file == NULL) return SAVE_SOURCE_NONE;
         length = (fseek(file, 0, SEEK_END) == 0) ? ftell(file) : -1;
         if (length > 0 && (unsigned long)length <= SAVE_BUFFER_BYTES && fseek(file, 0, SEEK_SET) == 0)
             read = fread(game->save_buffer, 1, (size_t)length, file);
         fclose(file);
-        bytes = (uint8 *)game->save_buffer;
-        size = (length > 0) ? (uint64)length : 0u;
-        if (length <= 0 || read != (size_t)length || !save_bind(game, bytes, size)) return 0;
+        if (length <= 0 || read != (size_t)length || !save_bind(game, (uint8 *)game->save_buffer, (uint64)length)) return SAVE_SOURCE_NONE;
     }
 #endif
 
+    game->run->boot_hash = boot_hash;
+    game->run->clean_exit = 0;
+    game->run->checksum = 0u;
     /* The data is ours to trust only after these: counts and kinds index tables. */
     if (game->run->enemy_count > ENEMY_MAX) game->run->enemy_count = ENEMY_MAX;
     if (game->run->pickup_count > PICKUP_MAX) game->run->pickup_count = PICKUP_MAX;
@@ -3624,7 +3724,7 @@ static int game_save_load(GameState *game)
     for (i = 0; i < SCARF_POINTS; i++)
         game->scarf[i] = vector2_make(game->player->x + game->player->width * 0.5f, game->player->y + 0.55f + (float)i * 0.25f);
     game->camera.target = Vector2Scale(player_center(game->player), TILE_PIXELS);
-    return 1;
+    return source;
 }
 
 /* A new run in a freshly laid out save. */
@@ -3637,6 +3737,8 @@ static void run_create(GameState *game, const GameConfig *config)
         abort();
     }
     game->run->rng_state = hash_uint32((uint32)(GetTime() * 1000.0) ^ (uint32)time(NULL)) | 1u;
+    game->run->boot_hash = save_boot_hash();
+    game->run->clean_exit = 0;
     game->run->best_score = 0u;
     game->run->show_help = 1;
     run_start(game, config);
@@ -3681,7 +3783,10 @@ void app_frame(AppState *state)
         config_ensure_members(h);
         config = config_read(h);
         game_state_init(game, &config);
-        if (game_save_load(game))
+        SaveSource source = game_save_load(game);
+        if (source == SAVE_SOURCE_SNAPSHOT)
+            mrui_set_status(&state->ui, TextFormat("Recovered run from the last snapshot: floor %u, %u gold", game->run->floor, game->run->gold));
+        else if (source == SAVE_SOURCE_LIVE)
             mrui_set_status(&state->ui, TextFormat("Continuing run: floor %u, %u gold", game->run->floor, game->run->gold));
         else
         {
@@ -3826,7 +3931,7 @@ void app_frame(AppState *state)
     if (game->game_save_timer >= config.save_interval)
     {
         game->game_save_timer = 0.0f;
-        game_save_write(game, &state->ui, 0);
+        game_save_write(game, state, 0);
     }
 
     /* ---- light the visible area ---- */
@@ -3942,7 +4047,7 @@ void app_frame(AppState *state)
 void app_shutdown(AppState *state)
 {
     GameState *game = game_state_from_app(state);
-    if (game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState)) game_save_write(game, &state->ui, 1);
+    if (game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState)) game_save_write(game, state, 1);
     if (state->config != NULL)
     {
         config_autosave(state->config, &state->ui);
