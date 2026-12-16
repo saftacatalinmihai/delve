@@ -92,13 +92,20 @@ nothing. On start the file is mapped again and the run continues.
   - It stores a checksum of the data in the copy.
   - The thread lives in the host (`AppState.snapshot_write`) because hot reload
     unloads the game module.
+- **Half frames:** the game changes the mapped file in place, so a crash in the
+  middle of the update would leave half a frame in it. The run's `frame_open`
+  flag is set before the frame changes the run and cleared after (an empty `asm`
+  stops the compiler moving stores across it). Snapshots are always taken with
+  the flag clear. Drawing and waiting for vsync, most of each frame, happen after
+  it closes, so a `kill -9` there keeps the whole last frame.
 - **Choosing at load:** the run records the boot id it was opened on, and a
   `clean_exit` flag that is set after `msync(MS_SYNC)` on exit.
 
   | How the last session ended | File used |
   | --- | --- |
   | Clean exit | the live file |
-  | Crash or `kill -9`, same boot | the live file: newest, since the kernel kept every page |
+  | Crash or `kill -9` between frames, same boot | the live file: newest, since the kernel kept every page |
+  | Crash in the middle of a frame (`frame_open` set) | the snapshot, if its checksum matches (at most 1 s old); it replaces the live file |
   | Not closed cleanly, and the machine restarted since | the snapshot, if its checksum matches (at most 1 s old); it replaces the live file |
   | Same, but no valid snapshot | the live file, the best available |
 
@@ -110,9 +117,12 @@ nothing. On start the file is mapped again and the run continues.
     steady 120 fps, worst frame 8.5 ms.
   - Laying out a new run takes about 15 ms plus world generation, and happens only
     for a new run.
-- **Remaining trade-off:** a crash mid-frame keeps that frame half applied. The
-  load-time checks catch invalid counts and kinds, but not every combination of
-  them.
+- **Remaining trade-off:** a crash in the middle of a frame costs up to
+  `save_interval` of play (back to the last snapshot), rather than leaving a half
+  frame. With no valid snapshot the half frame is loaded; the load-time checks
+  catch invalid counts and kinds, but not every combination of them. A snapshot
+  is also taken on the first frame of each session, so it is never older than
+  the run that was opened.
 - **Self-describing:** the file names its structs (`Run`, `Player`, `Enemy`,
   `Pickup`), their members and their types, so any Marshal reader can open it.
   `marshal_handle_read_file` plus `marshal_member_access_number(... "gold" ...)`

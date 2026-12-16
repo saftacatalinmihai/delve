@@ -59,7 +59,7 @@
 #define CONFIG_FILE   "delve_config.marshal"
 #define SAVE_FILE     "delve_save.marshal"
 #define SNAPSHOT_FILE "delve_save.snapshot.marshal"   /* desktop: an atomic copy of the save, every save_interval */
-#define SAVE_VERSION  2u            /* bump when a saved member changes meaning; older saves are then ignored */
+#define SAVE_VERSION  3u            /* bump when a saved member changes meaning; older saves are then ignored */
 
 static int32 clamp_int32(int32 value, int32 low, int32 high)
 {
@@ -642,7 +642,8 @@ typedef struct {
     uint8  show_help;
     uint8  touch_place;              /* touch "place" toggle: touches in the world place blocks instead of mining */
     uint8  clean_exit;               /* set as the game closes, after everything is on disk; cleared on open */
-    uint8  reserved[4];              /* explicit tail padding: the uint64s make the struct 8-aligned */
+    uint8  frame_open;               /* set while a frame changes the run; a crash that leaves it set left the frame half applied */
+    uint8  reserved[3];              /* explicit tail padding: the uint64s make the struct 8-aligned */
 } RunState;
 
 #define SAVE_BUFFER_BYTES  (768u * 1024u)
@@ -3227,7 +3228,8 @@ static const SaveField SAVE_RUN_FIELDS[] = {
     { "show_help",     MARSHAL_TYPE_UINT8,  1u,         RUN_AT(show_help) },
     { "touch_place",   MARSHAL_TYPE_UINT8,  1u,         RUN_AT(touch_place) },
     { "clean_exit",    MARSHAL_TYPE_UINT8,  1u,         RUN_AT(clean_exit) },
-    { "reserved",      MARSHAL_TYPE_UINT8,  4u,         RUN_AT(reserved) },
+    { "frame_open",    MARSHAL_TYPE_UINT8,  1u,         RUN_AT(frame_open) },
+    { "reserved",      MARSHAL_TYPE_UINT8,  3u,         RUN_AT(reserved) },
 };
 
 static const SaveField SAVE_PLAYER_FIELDS[] = {
@@ -3578,6 +3580,29 @@ static int save_layout_create(GameState *game)
     return save_bind(game, bytes, size);
 }
 
+/* The frame's changes to the run sit between these two stores. The game writes
+   straight into the mapped file, so a crash between them (a bug in the update,
+   kill -9 mid-simulation) leaves the file holding half a frame; frame_open says
+   so, and the next start takes the snapshot instead, which is always taken
+   between frames. A crash anywhere else (drawing, waiting for vsync, which is
+   most of a frame) leaves a whole frame in the file.
+   The empty asm keeps the compiler from moving stores across the flag: the
+   CPU itself retires stores in program order, and once the process dies the
+   kernel holds exactly the stores that retired. Explored-tile bits are written
+   by the lighting after the flag closes: they only ever go from 0 to 1, so a
+   partial set is harmless. */
+static void save_frame_open(GameState *game)
+{
+    game->run->frame_open = 1;
+    __asm__ __volatile__("" ::: "memory");
+}
+
+static void save_frame_close(GameState *game)
+{
+    __asm__ __volatile__("" ::: "memory");
+    game->run->frame_open = 0;
+}
+
 /* Desktop: the save is the mapped file, so nothing is copied to save it. Every
    save_interval this hints the kernel to write dirty pages, and hands a copy to
    the host's snapshot thread, which writes SNAPSHOT_FILE atomically: the
@@ -3655,9 +3680,10 @@ static int save_snapshot_read(GameState *game)
 }
 #endif
 
-/* Opens the saved run. Desktop: maps SAVE_FILE, unless it was not closed
-   cleanly and the machine has restarted since; then the last snapshot replaces
-   it (the snapshot is at most save_interval old, the file maybe torn). Browsers:
+/* Opens the saved run. Desktop: maps SAVE_FILE, unless the game crashed in the
+   middle of changing it (frame_open), or it was not closed cleanly and the
+   machine has restarted since; then the last snapshot replaces it (the snapshot
+   is at most save_interval old, the file half a frame or torn). Browsers:
    reads it into save_buffer. */
 static SaveSource game_save_load(GameState *game)
 {
@@ -3669,7 +3695,8 @@ static SaveSource game_save_load(GameState *game)
     uint64 live_size = 0u;
     uint8 *live = save_file_map(&live_size);
     int live_ok = (live != NULL) && save_bind(game, live, live_size);
-    int trusted = live_ok && (game->run->clean_exit || boot_hash == 0u || game->run->boot_hash == boot_hash);
+    int trusted = live_ok && !game->run->frame_open &&
+                  (game->run->clean_exit || boot_hash == 0u || game->run->boot_hash == boot_hash);
 
     if (live != NULL && !live_ok)
     {
@@ -3708,6 +3735,7 @@ static SaveSource game_save_load(GameState *game)
 
     game->run->boot_hash = boot_hash;
     game->run->clean_exit = 0;
+    game->run->frame_open = 0;
     game->run->checksum = 0u;
     /* The data is ours to trust only after these: counts and kinds index tables. */
     if (game->run->enemy_count > ENEMY_MAX) game->run->enemy_count = ENEMY_MAX;
@@ -3739,6 +3767,7 @@ static void run_create(GameState *game, const GameConfig *config)
     game->run->rng_state = hash_uint32((uint32)(GetTime() * 1000.0) ^ (uint32)time(NULL)) | 1u;
     game->run->boot_hash = save_boot_hash();
     game->run->clean_exit = 0;
+    save_frame_open(game);           /* run_start fills the run; the frame that called us closes it */
     game->run->best_score = 0u;
     game->run->show_help = 1;
     run_start(game, config);
@@ -3793,6 +3822,8 @@ void app_frame(AppState *state)
             run_create(game, &config);
             if (had_game) mrui_set_status(&state->ui, "Game state layout changed: new run");
         }
+        /* Snapshot on the first frame: until then the snapshot on disk may be older than the run just opened. */
+        game->game_save_timer = config.save_interval;
     }
 
     /* Every config member exists: re-checked when the handle changes (LOAD) or new code is loaded (new tunables). */
@@ -3812,6 +3843,8 @@ void app_frame(AppState *state)
         mrui_set_status(&state->ui, "Saved run layout changed: new run");
     }
 
+    /* From here to save_frame_close the frame changes the run. */
+    save_frame_open(game);
     state->sim_time += dt;
     time = state->sim_time;
 
@@ -3919,6 +3952,7 @@ void app_frame(AppState *state)
 
     if (!ui_busy && !game->touch_mode) direct_manipulation_update(game, h, &config, mouse_tiles, alt_down);
     else game->drag_mode = DM_NONE;
+    save_frame_close(game);
 
     /* ---- autosave config ---- */
     game->save_timer += dt;
