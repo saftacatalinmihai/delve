@@ -53,7 +53,8 @@ run: all
 	./$(HOST)
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(OBJ) $(WEB)
+	rm -f $(HOST) $(GAME_SO) $(GAME_SO).tmp
 
 # ---- web (Emscripten) ----
 # No hot reload in browsers: game.c is linked in statically with src/web_main.c.
