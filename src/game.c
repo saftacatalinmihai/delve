@@ -32,6 +32,7 @@
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
 #else
+#include "marshal_stream.h"
 #include <fcntl.h>      /* the saved run is a mapped file (section 9) */
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -249,6 +250,9 @@ typedef struct {
     float camera_zoom;
     int32 show_debug;
     float save_interval;
+#if !defined(__EMSCRIPTEN__)
+    int32 predict_moves, smooth_guests, player_tags;
+#endif
 } GameConfig;
 
 typedef enum {
@@ -291,6 +295,11 @@ static const ConfigField CONFIG_FIELDS[] = {
     { "sky_color",         CONFIG_RGB,     CONFIG_AT(sky_color),         { 0.42f, 0.66f, 0.93f }, 0.0f,   1.0f, "Sky color" },
     { "camera_zoom",       CONFIG_REAL32,  CONFIG_AT(camera_zoom),       { 2.0f },               1.0f,   5.0f, "Camera zoom (mouse wheel)" },
     { "show_debug",        CONFIG_BOOLEAN, CONFIG_AT(show_debug),        { 0.0f },               0.0f,   1.0f, "Boxes, jump arc, light region" },
+#if !defined(__EMSCRIPTEN__)
+    { "predict_moves", CONFIG_BOOLEAN, CONFIG_AT(predict_moves), { 1 }, 0, 1, "Predict local movement while connected to a host" },
+    { "smooth_guests", CONFIG_BOOLEAN, CONFIG_AT(smooth_guests), { 1 }, 0, 1, "Interpolate other players on a guest" },
+    { "player_tags", CONFIG_BOOLEAN, CONFIG_AT(player_tags), { 1 }, 0, 1, "Show player numbers above other miners" },
+#endif
     { "save_interval",     CONFIG_REAL32,  CONFIG_AT(save_interval),     { 1.0f },               0.1f,  30.0f, "Seconds between snapshots (desktop) or saves (browsers) of the run" },
 };
 #define CONFIG_FIELD_COUNT (sizeof(CONFIG_FIELDS) / sizeof(CONFIG_FIELDS[0]))
@@ -646,11 +655,28 @@ typedef struct {
     uint8  reserved[3];              /* explicit tail padding: the uint64s make the struct 8-aligned */
 } RunState;
 
+/* The host's player stays in the original Marshal save. Guests are transient.
+   All players draw from the same inventory, but work independently. */
+typedef struct {
+    int32 x, y;
+    float progress;
+    uint32 slot;
+} Tool;
+
+#if !defined(__EMSCRIPTEN__)
+#include "multiplayer.h"
+#endif
+
 #define SAVE_BUFFER_BYTES  (768u * 1024u)
 
 typedef struct {
     uint32   magic;
     uint32   layout_size;        /* sizeof(GameState) when initialized: a layout change forces a fresh game */
+    uint32   cosmetic_rng;
+    int      predicting;
+#if !defined(__EMSCRIPTEN__)
+    Multiplayer net;
+#endif
     const MarshalHandleHeader *ensured_config;   /* config handle and reload that config_ensure_members last ran for */
     int32    ensured_reload;
 
@@ -979,7 +1005,7 @@ static uint32 world_box_move(const GameState *game, float *x, float *y, float wi
 static void particle_emit(GameState *game, float x, float y, float vx, float vy, float life, float size, Color color, uint32 flags)
 {
     Particle *particle;
-    if (game->particle_count >= PARTICLE_MAX) return;
+    if (game->predicting || game->particle_count >= PARTICLE_MAX) return;
     particle = &game->particles[game->particle_count++];
     particle->x = x;
     particle->y = y;
@@ -988,7 +1014,7 @@ static void particle_emit(GameState *game, float x, float y, float vx, float vy,
     particle->life_max = life;
     particle->life = life;
     particle->size = size;
-    particle->phase = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);
+    particle->phase = rng_range(&game->cosmetic_rng, 0.0f, 2.0f * PI);
     particle->flags = flags;
     particle->color = color;
 }
@@ -999,10 +1025,10 @@ static void particle_burst(GameState *game, float x, float y, Color color, uint3
     float angle, velocity;
     for (i = 0; i < count; i++)
     {
-        angle = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);
-        velocity = rng_range(&game->run->rng_state, 0.3f, 1.0f) * speed;
+        angle = rng_range(&game->cosmetic_rng, 0.0f, 2.0f * PI);
+        velocity = rng_range(&game->cosmetic_rng, 0.3f, 1.0f) * speed;
         particle_emit(game, x, y, cosf(angle) * velocity, sinf(angle) * velocity - speed * 0.4f,
-                      rng_range(&game->run->rng_state, 0.35f, 0.8f), rng_range(&game->run->rng_state, 0.08f, 0.2f), color, 0u);
+                      rng_range(&game->cosmetic_rng, 0.35f, 0.8f), rng_range(&game->cosmetic_rng, 0.08f, 0.2f), color, 0u);
     }
 }
 
@@ -1013,9 +1039,9 @@ static void dust_puff(GameState *game, float x, float y, uint32 count, float spr
     for (i = 0; i < count; i++)
     {
         float direction = (i & 1u) ? 1.0f : -1.0f;
-        particle_emit(game, x + rng_range(&game->run->rng_state, -0.2f, 0.2f), y - 0.1f,
-                      direction * rng_range(&game->run->rng_state, 0.5f, 1.0f) * spread, rng_range(&game->run->rng_state, -1.2f, -0.3f),
-                      rng_range(&game->run->rng_state, 0.3f, 0.55f), rng_range(&game->run->rng_state, 0.12f, 0.22f),
+        particle_emit(game, x + rng_range(&game->cosmetic_rng, -0.2f, 0.2f), y - 0.1f,
+                      direction * rng_range(&game->cosmetic_rng, 0.5f, 1.0f) * spread, rng_range(&game->cosmetic_rng, -1.2f, -0.3f),
+                      rng_range(&game->cosmetic_rng, 0.3f, 0.55f), rng_range(&game->cosmetic_rng, 0.12f, 0.22f),
                       color_make(210, 196, 176, 255), PF_PUFF | PF_FLOAT);
     }
 }
@@ -1045,9 +1071,8 @@ static void player_heal(Player *player, int32 amount, int32 max_health)
     player->health = clamp_int32(player->health + amount, 0, max_health);
 }
 
-static void player_reset_at_spawn(GameState *game)
+static void player_reset_at_spawn(GameState *game, Player *player, uint32 slot)
 {
-    Player *player = game->player;
     int32 spawn_x = WORLD_WIDTH / 2;
     uint32 i;
     player->width = 0.8f;
@@ -1066,7 +1091,22 @@ static void player_reset_at_spawn(GameState *game)
     player->walk_phase = 0.0f;
     player->on_ground = 0;
     player->facing_left = 0;
-    for (i = 0; i < SCARF_POINTS; i++) game->scarf[i] = vector2_make(player->x + player->width * 0.5f, player->y + 0.55f + (float)i * 0.25f);
+#if !defined(__EMSCRIPTEN__)
+    if (game->net.stream && slot)
+    {
+        /* Spread guests along the cleared ledge when there is room. */
+        static const int32 offsets[] = { 2, -2, 1, -1, 3, -3 };
+        int32 x = spawn_x + offsets[(slot-1) % ARRAY_COUNT(offsets)];
+        float y = (float)game->surface_y[x] - player->height - 0.01f;
+        if (!world_box_overlaps_solid(game,x+0.1f,y,player->width,player->height))
+        {
+            player->x = x+0.1f;
+            player->y = y;
+        }
+    }
+#endif
+    if (player == game->player)
+        for (i = 0; i < SCARF_POINTS; i++) game->scarf[i] = vector2_make(player->x + player->width * 0.5f, player->y + 0.55f + (float)i * 0.25f);
 }
 
 static uint32 game_score(const GameState *game)
@@ -1079,10 +1119,26 @@ static void floor_enter(GameState *game, const GameConfig *config)
 {
     int32 x, y;
     world_generate(game, config);
+#if !defined(__EMSCRIPTEN__)
+    if (game->net.stream)
+    {
+        uint32 slot;
+        game->net.frame.epoch++;
+        for (slot = 1; slot < DELVE_PLAYERS; slot++)
+        {
+            Guest *g = &game->net.frame.guests[slot];
+            if (!g->id) continue;
+            player_reset_at_spawn(game, &g->body, slot);
+            player_heal(&g->body,3,config->max_health);
+            g->tool.progress = 0;
+            g->tool.x = g->tool.y = -1;
+        }
+    }
+#endif
     for (y = 0; y < WORLD_HEIGHT; y++)
         for (x = 0; x < WORLD_WIDTH; x++) game->explored[y][x] = 0;
     game->minimap_timer = 0.0f;
-    player_reset_at_spawn(game);
+    player_reset_at_spawn(game, game->player, 0);
     game->run->enemy_count = 0;
     game->run->pickup_count = 0;
     game->particle_count = 0;
@@ -1116,6 +1172,11 @@ static void run_start(GameState *game, const GameConfig *config)
 
 static void game_state_init(GameState *game, const GameConfig *config)
 {
+    game->cosmetic_rng = 1234567;
+    game->predicting = 0;
+#if !defined(__EMSCRIPTEN__)
+    memset(&game->net, 0, sizeof game->net);
+#endif
     game->magic = GAME_MAGIC;
     game->layout_size = (uint32)sizeof(GameState);
     game->ensured_config = NULL;
@@ -1152,21 +1213,27 @@ static void game_state_init(GameState *game, const GameConfig *config)
     game->save_milliseconds = 0.0f;
 }
 
-static void player_damage(GameState *game, int32 amount, float from_x)
+static void player_damage(GameState *game, Player *player, int32 amount, float from_x)
 {
-    Player *player = game->player;
+    if (game->predicting) return;
     if (player->invulnerable_timer > 0.0f || game->run->mode != GM_PLAYING || amount <= 0) return;
     player->health -= amount;
     player->invulnerable_timer = 0.9f;
     Vector2 center = player_center(player);
     player->vx = signf(center.x - from_x) * 11.0f;
     player->vy = -9.0f;
-    game->shake = fmaxf(game->shake, 0.6f + 0.2f * (float)amount);
-    game->hurt_flash = 1.0f;
+    if (player == game->player)
+    {
+        game->shake = fmaxf(game->shake, 0.6f + 0.2f * (float)amount);
+        game->hurt_flash = 1.0f;
+    }
     particle_burst(game, center.x, center.y, color_make(220, 40, 50, 255), 14u, 8.0f);
     if (player->health <= 0)
     {
         player->health = 0;
+#if !defined(__EMSCRIPTEN__)
+        if (game->net.stream) return; /* co-op respawns after the simulation step */
+#endif
         game->run->mode = GM_DEAD;
         if (game_score(game) > game->run->best_score) game->run->best_score = game_score(game);
     }
@@ -1178,15 +1245,14 @@ typedef struct {
     int   jump_held;
 } PlayerInput;
 
-static void player_update(GameState *game, const GameConfig *config, PlayerInput input, float dt)
+static void player_update(GameState *game, Player *player, const GameConfig *config, PlayerInput input, float dt)
 {
-    Player *player = game->player;
     float target_vx, acceleration, fall_speed;
     uint32 hits;
     int32 fall_damage;
 
-    player->coyote_timer = player->on_ground ? 0.1f : player->coyote_timer - dt;
-    player->jump_buffer_timer = input.jump_pressed ? 0.12f : player->jump_buffer_timer - dt;
+    player->coyote_timer = player->on_ground ? 0.1f : fmaxf(0.0f,player->coyote_timer - dt);
+    player->jump_buffer_timer = input.jump_pressed ? 0.12f : fmaxf(0.0f,player->jump_buffer_timer - dt);
     if (player->jump_buffer_timer > 0.0f && player->coyote_timer > 0.0f)
     {
         player->vy = -config->jump_speed;
@@ -1234,7 +1300,7 @@ static void player_update(GameState *game, const GameConfig *config, PlayerInput
         if (fall_speed > 34.0f)
         {
             fall_damage = 1 + (int32)((fall_speed - 34.0f) / 4.0f);
-            player_damage(game, fall_damage, player_center(player).x);
+            player_damage(game, player, fall_damage, player_center(player).x);
         }
         player->vy = 0.0f;
         player->on_ground = 1;
@@ -1256,10 +1322,11 @@ static void player_update(GameState *game, const GameConfig *config, PlayerInput
             dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 1u, 1.0f);
     }
     player->squash *= expf(-12.0f * dt);
+    if (fabsf(player->squash) < 0.0001f) player->squash = 0;
 
-    player->invulnerable_timer -= dt;
-    player->attack_cooldown -= dt;
-    player->swing_timer -= dt;
+    player->invulnerable_timer = fmaxf(0.0f,player->invulnerable_timer - dt);
+    player->attack_cooldown = fmaxf(0.0f,player->attack_cooldown - dt);
+    player->swing_timer = fmaxf(0.0f,player->swing_timer - dt);
 }
 
 static void enemy_remove(GameState *game, uint32 index)
@@ -1281,6 +1348,30 @@ static void enemy_kill(GameState *game, uint32 index)
 }
 
 /* Tries a few random spots around (not on) the screen for a new enemy. */
+/* Find the closest connected player for aggro, despawning and loot. */
+static Player *nearest_player(GameState *game, float x, float y)
+{
+    Player *best = game->player;
+#if !defined(__EMSCRIPTEN__)
+    if (game->net.stream)
+    {
+        uint32 slot;
+        Vector2 point = vector2_make(x,y);
+        float distance = Vector2DistanceSqr(point, player_center(best));
+        for (slot = 1; slot < DELVE_PLAYERS; slot++)
+        {
+            Guest *guest = &game->net.frame.guests[slot];
+            if (guest->id)
+            {
+                float d = Vector2DistanceSqr(point, player_center(&guest->body));
+                if (d < distance) { best = &guest->body; distance = d; }
+            }
+        }
+    }
+#endif
+    return best;
+}
+
 static void enemy_spawn_try(GameState *game, const GameConfig *config)
 {
     uint32 attempt;
@@ -1292,6 +1383,15 @@ static void enemy_spawn_try(GameState *game, const GameConfig *config)
 
     health_scale = DIFFICULTY_HEALTH_SCALE[config->difficulty];
 
+#if !defined(__EMSCRIPTEN__)
+    if (game->net.stream)
+    {
+        uint32 slot, pick = rng_below(&game->run->rng_state, game->net.count ? game->net.count : 1);
+        for (slot = 1; slot < DELVE_PLAYERS && pick; slot++)
+            if (game->net.frame.guests[slot].id && !--pick)
+                center = player_center(&game->net.frame.guests[slot].body);
+    }
+#endif
     for (attempt = 0; attempt < 24u; attempt++)
     {
         float side = (rng_float(&game->run->rng_state) < 0.5f) ? -1.0f : 1.0f;
@@ -1351,6 +1451,8 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
     for (i = 0; i < game->run->enemy_count;)
     {
         enemy = &game->enemies[i];
+        player = nearest_player(game, enemy->x + enemy->width * 0.5f, enemy->y + enemy->height * 0.5f);
+        center = player_center(player);
         dx = center.x - (enemy->x + enemy->width * 0.5f);
         dy = center.y - (enemy->y + enemy->height * 0.5f);
         distance = sqrtf(dx * dx + dy * dy);
@@ -1420,16 +1522,15 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
         if (game->run->mode == GM_PLAYING &&
             box_overlaps_box(enemy->x, enemy->y, enemy->width, enemy->height, player->x, player->y, player->width, player->height))
         {
-            player_damage(game, damage, enemy->x + enemy->width * 0.5f);
+            player_damage(game, player, damage, enemy->x + enemy->width * 0.5f);
         }
         i++;
     }
 }
 
 /* Tools aimed at a point (mouse or touch): melee an enemy there, place a block, or mine. */
-static void tool_update(GameState *game, const GameConfig *config, Vector2 mouse_tiles, int use, int place, float dt)
+static void tool_update(GameState *game, Player *player, Tool *tool, const GameConfig *config, Vector2 mouse_tiles, int use, int place, float dt)
 {
-    Player *player = game->player;
     Vector2 center = player_center(player);
     float dx, dy, distance, aim_angle, tile_center_x, tile_center_y;
     int32 tile_x, tile_y;
@@ -1474,7 +1575,7 @@ static void tool_update(GameState *game, const GameConfig *config, Vector2 mouse
             if (place)
             {
                 /* 2. place: needs an empty tile touching something, and must not trap anyone */
-                item = HOTBAR_ITEMS[game->run->hotbar_index];
+                item = HOTBAR_ITEMS[tool->slot];
                 if (kind == TK_AIR && game->run->inventory[item] > 0u &&
                     (world_tile_get(game, tile_x - 1, tile_y) != TK_AIR || world_tile_get(game, tile_x + 1, tile_y) != TK_AIR ||
                      world_tile_get(game, tile_x, tile_y - 1) != TK_AIR || world_tile_get(game, tile_x, tile_y + 1) != TK_AIR ||
@@ -1484,6 +1585,18 @@ static void tool_update(GameState *game, const GameConfig *config, Vector2 mouse
                     if (TILE_INFO[item].solid)
                     {
                         blocked = box_overlaps_box((float)tile_x, (float)tile_y, 1.0f, 1.0f, player->x, player->y, player->width, player->height);
+#if !defined(__EMSCRIPTEN__)
+                        if (game->net.stream)
+                        {
+                            for (i = 0; i < DELVE_PLAYERS && !blocked; i++)
+                            {
+                                Guest *guest = &game->net.frame.guests[i];
+                                Player *other = i ? &guest->body : game->player;
+                                if (!i || guest->id)
+                                    blocked = box_overlaps_box(tile_x, tile_y, 1, 1, other->x, other->y, other->width, other->height);
+                            }
+                        }
+#endif
                         for (i = 0; i < game->run->enemy_count && !blocked; i++)
                         {
                             Enemy *enemy = &game->enemies[i];
@@ -1503,32 +1616,42 @@ static void tool_update(GameState *game, const GameConfig *config, Vector2 mouse
             {
                 /* 3. mine */
                 mining = 1;
-                if (tile_x != game->run->mine_x || tile_y != game->run->mine_y)
+                if (tile_x != tool->x || tile_y != tool->y)
                 {
-                    game->run->mine_x = tile_x;
-                    game->run->mine_y = tile_y;
-                    game->run->mine_progress = 0.0f;
+                    tool->x = tile_x;
+                    tool->y = tile_y;
+                    tool->progress = 0.0f;
                 }
-                game->run->mine_progress += config->mine_speed * dt / TILE_INFO[kind].hardness;
+                tool->progress += config->mine_speed * dt / TILE_INFO[kind].hardness;
                 if (player->swing_timer <= 0.0f)
                 {
                     player->swing_timer = 0.25f;
                     player->swing_angle = aim_angle;
                     particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 2u, 4.0f);
                 }
-                if (game->run->mine_progress >= 1.0f)
+                if (tool->progress >= 1.0f)
                 {
                     world_tile_set(game, tile_x, tile_y, TK_AIR);
                     if (TILE_INFO[kind].drop != TK_AIR) pickup_spawn(game, TILE_INFO[kind].drop, tile_center_x, tile_center_y);
                     particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 10u, 6.0f);
-                    game->run->mine_progress = 0.0f;
-                    game->run->mine_x = -1;
-                    game->run->mine_y = -1;
+                    tool->progress = 0.0f;
+                    tool->x = -1;
+                    tool->y = -1;
                 }
             }
         }
     }
-    if (!mining) game->run->mine_progress = fmaxf(0.0f, game->run->mine_progress - dt * 2.0f);
+    if (!mining) tool->progress = fmaxf(0.0f, tool->progress - dt * 2.0f);
+}
+
+static void local_tool_update(GameState *game, const GameConfig *config, Vector2 aim, int use, int place, float dt)
+{
+    RunState *r = game->run;
+    Tool tool = { r->mine_x, r->mine_y, r->mine_progress, r->hotbar_index };
+    tool_update(game, game->player, &tool, config, aim, use, place, dt);
+    r->mine_x = tool.x;
+    r->mine_y = tool.y;
+    r->mine_progress = tool.progress;
 }
 
 static void pickup_array_update(GameState *game, const GameConfig *config, float dt)
@@ -1543,6 +1666,8 @@ static void pickup_array_update(GameState *game, const GameConfig *config, float
     for (i = 0; i < game->run->pickup_count;)
     {
         pickup = &game->pickups[i];
+        player = nearest_player(game, pickup->x + PICKUP_SIZE * 0.5f, pickup->y + PICKUP_SIZE * 0.5f);
+        center = player_center(player);
         pickup->age += dt;
         dx = center.x - (pickup->x + PICKUP_SIZE * 0.5f);
         dy = center.y - (pickup->y + PICKUP_SIZE * 0.5f);
@@ -1654,31 +1779,30 @@ static void ambient_update(GameState *game, int32 x0, int32 y0, int32 x1, int32 
     if (game->particle_count + 120u > PARTICLE_MAX || x1 <= x0 || y1 <= y0) return;
     for (sample = 0; sample < 24u; sample++)
     {
-        int32 x = x0 + (int32)rng_below(&game->run->rng_state, (uint32)(x1 - x0));
-        int32 y = y0 + (int32)rng_below(&game->run->rng_state, (uint32)(y1 - y0));
+        int32 x = x0 + (int32)rng_below(&game->cosmetic_rng, (uint32)(x1 - x0));
+        int32 y = y0 + (int32)rng_below(&game->cosmetic_rng, (uint32)(y1 - y0));
         uint8 kind = game->tiles[y][x];
-        float roll = rng_float(&game->run->rng_state);
-        float fx = (float)x + rng_float(&game->run->rng_state), fy = (float)y + rng_float(&game->run->rng_state);
+        float roll = rng_float(&game->cosmetic_rng);
+        float fx = (float)x + rng_float(&game->cosmetic_rng), fy = (float)y + rng_float(&game->cosmetic_rng);
         if (kind == TK_TORCH && roll < 0.25f)
-            particle_emit(game, (float)x + 0.5f, (float)y + 0.25f, rng_range(&game->run->rng_state, -0.4f, 0.4f), rng_range(&game->run->rng_state, -2.2f, -1.0f),
-                          rng_range(&game->run->rng_state, 0.6f, 1.2f), 0.06f, color_make(255, 170, 70, 255), PF_GLOW | PF_FLOAT);
+            particle_emit(game, (float)x + 0.5f, (float)y + 0.25f, rng_range(&game->cosmetic_rng, -0.4f, 0.4f), rng_range(&game->cosmetic_rng, -2.2f, -1.0f),
+                          rng_range(&game->cosmetic_rng, 0.6f, 1.2f), 0.06f, color_make(255, 170, 70, 255), PF_GLOW | PF_FLOAT);
         else if (kind == TK_CRYSTAL && roll < 0.04f)
             particle_emit(game, fx, fy, 0.0f, -0.3f, 0.8f, 0.07f, color_make(240, 150, 255, 255), PF_GLOW | PF_FLOAT);
         else if (kind == TK_PORTAL && roll < 0.5f)
-            particle_emit(game, fx, fy + 0.5f, rng_range(&game->run->rng_state, -0.5f, 0.5f), rng_range(&game->run->rng_state, -1.6f, -0.6f),
-                          rng_range(&game->run->rng_state, 0.8f, 1.6f), 0.08f, color_make(200, 130, 255, 255), PF_GLOW | PF_FLOAT | PF_WANDER);
+            particle_emit(game, fx, fy + 0.5f, rng_range(&game->cosmetic_rng, -0.5f, 0.5f), rng_range(&game->cosmetic_rng, -1.6f, -0.6f),
+                          rng_range(&game->cosmetic_rng, 0.8f, 1.6f), 0.08f, color_make(200, 130, 255, 255), PF_GLOW | PF_FLOAT | PF_WANDER);
         else if (kind == TK_AIR && y <= game->surface_y[x] && y > game->surface_y[x] - 6 && roll < 0.012f)
-            particle_emit(game, fx, fy, 0.0f, 0.0f, rng_range(&game->run->rng_state, 3.0f, 6.0f), 0.06f, color_make(220, 255, 120, 255),
+            particle_emit(game, fx, fy, 0.0f, 0.0f, rng_range(&game->cosmetic_rng, 3.0f, 6.0f), 0.06f, color_make(220, 255, 120, 255),
                           PF_GLOW | PF_FLOAT | PF_WANDER);
         else if (kind == TK_AIR && y > game->surface_y[x] + 2 && roll < 0.01f)
-            particle_emit(game, fx, fy, rng_range(&game->run->rng_state, -0.15f, 0.15f), rng_range(&game->run->rng_state, -0.1f, 0.15f),
-                          rng_range(&game->run->rng_state, 2.0f, 4.0f), 0.05f, color_make(200, 190, 170, 140), PF_FLOAT | PF_WANDER);
+            particle_emit(game, fx, fy, rng_range(&game->cosmetic_rng, -0.15f, 0.15f), rng_range(&game->cosmetic_rng, -0.1f, 0.15f),
+                          rng_range(&game->cosmetic_rng, 2.0f, 4.0f), 0.05f, color_make(200, 190, 170, 140), PF_FLOAT | PF_WANDER);
     }
 }
 
-static int player_touches_portal(const GameState *game)
+static int player_touches_portal(const GameState *game, const Player *player)
 {
-    const Player *player = game->player;
     return box_overlaps_box(player->x, player->y, player->width, player->height,
                             (float)game->run->portal_x, (float)game->run->portal_y, 2.0f, 3.0f);
 }
@@ -2461,11 +2585,10 @@ static void sprite_part_draw(const SpriteFrame *frame, float x, float y, float w
     DrawRectangleRec(rectangle, color);
 }
 
-static void player_draw(const GameState *game, const GameConfig *config, float time)
+static void player_draw(const GameState *game, const Player *player, const GameConfig *config, float time, uint32 slot)
 {
-    const Player *player = game->player;
     SpriteFrame frame;
-    Color tunic = color_from_rgb(config->player_color);
+    Color tunic = slot ? ColorFromHSV(fmodf(slot * 137.5f, 360.0f), 0.65f, 0.95f) : color_from_rgb(config->player_color);
     Color tunic_dark = color_scale(tunic, 0.72f), skin = color_make(244, 200, 164, 255), hair = color_make(92, 56, 36, 255);
     Color boots = color_make(70, 48, 36, 255), pants = color_make(58, 62, 96, 255), outline = color_make(24, 18, 22, 255);
     float stride, lift_front, lift_back, arm_angle, swing_progress;
@@ -2481,7 +2604,7 @@ static void player_draw(const GameState *game, const GameConfig *config, float t
     frame.scale_y = 1.0f - player->squash;
 
     /* scarf: a short chain trailing behind, drawn first so it sits behind the body */
-    for (i = 1; i < SCARF_POINTS; i++)
+    for (i = 1; player == game->player && i < SCARF_POINTS; i++)
     {
         Vector2 a = Vector2Scale(game->scarf[i - 1], TILE_PIXELS), b = Vector2Scale(game->scarf[i], TILE_PIXELS);
         float thickness = 3.2f - (float)i * 0.45f;
@@ -2766,6 +2889,18 @@ static void minimap_draw(const GameState *game, int screen_width, float time)
     DrawRectangleRoundedLinesEx(frame, 0.08f, 6, 1.5f, color_make(120, 140, 170, 150));
     DrawCircleLinesV(portal, 3.0f + pulse * 3.0f, color_make(200, 130, 255, (int32)(255.0f * (1.0f - pulse * 0.5f))));
     DrawCircleV(portal, 2.0f, color_make(220, 160, 255, 255));
+#if !defined(__EMSCRIPTEN__)
+    if (game->net.stream)
+    {
+        uint32 i;
+        for (i = 0; i < DELVE_PLAYERS; i++)
+        {
+            const Guest *g = &game->net.frame.guests[i];
+            if (g->id && i != game->net.local)
+                DrawCircleV(vector2_make(left + g->body.x*scale_x,top + g->body.y*scale_y),2,MRUI_COL_CYAN);
+        }
+    }
+#endif
     DrawCircleV(vector2_make(left + player.x * scale_x, top + player.y * scale_y), 2.5f, WHITE);
     DrawCircleLinesV(vector2_make(left + player.x * scale_x, top + player.y * scale_y), 4.0f, ColorAlpha(WHITE, pulse));
     text_shadow_draw(TextFormat("portal %dm", (int32)sqrtf(dx * dx + dy * dy)), (int)left, (int)(top + map_height + 8.0f), 10, color_make(210, 170, 255, 255));
@@ -3001,7 +3136,19 @@ static void hud_draw(const GameState *game, const GameConfig *config, int screen
         float help_width = game->touch_mode ? fminf(440.0f, (float)screen_width - 24.0f) : 600.0f;
         DrawRectangleRounded(rectangle_make(12.0f, help_top, help_width, 18.0f + (float)line_count * 17.0f), 0.08f, 6, panel);
         for (line = 0; line < line_count; line++)
-            text_shadow_draw(lines[line], 24, (int)help_top + 10 + (int)line * 17, 12, color_make(210, 220, 235, 255));
+        {
+            const char *label = lines[line];
+#if !defined(__EMSCRIPTEN__)
+            if (game->net.stream)
+            {
+                if (line == 1) label = "Share loot and descend together. Death returns you to the entrance.";
+                if (line == 2) label = "WHEEL zoom   H hide help   Host controls floor regeneration";
+                if (line == 3) label = "Ctrl+Right-Click another miner or the network status to tune multiplayer";
+                if (line == 5 && game->net.local) label = "The host controls movement and world settings. View settings are local.";
+            }
+#endif
+            text_shadow_draw(label, 24, (int)help_top + 10 + (int)line * 17, 12, color_make(210, 220, 235, 255));
+        }
     }
     if (game->touch_mode && game->run->mode == GM_PLAYING) touch_controls_draw(game, screen_width, screen_height);
 
@@ -3037,13 +3184,19 @@ static const char *const GROUP_WORLD[]  = { "world_seed", "cave_density", "ore_d
 static const char *const GROUP_ENEMY[]  = { "difficulty", "enemy_spawn_rate", "enemy_speed", "enemy_cap" };
 static const char *const GROUP_VIEW[]   = { "light_radius", "lighting", "sky_color", "camera_zoom", "show_debug" };
 
-enum { GROUP_INDEX_PLAYER, GROUP_INDEX_WORLD, GROUP_INDEX_ENEMY, GROUP_INDEX_VIEW };
+enum { GROUP_INDEX_PLAYER, GROUP_INDEX_WORLD, GROUP_INDEX_ENEMY, GROUP_INDEX_VIEW, GROUP_INDEX_NETWORK };
+#if !defined(__EMSCRIPTEN__)
+static const char *const GROUP_NETWORK[] = { "predict_moves", "smooth_guests", "player_tags", "show_debug" };
+#endif
 
 static const MarshalUiContextGroup APP_GROUPS[] = {
     { "PLAYER", GROUP_PLAYER, ARRAY_COUNT(GROUP_PLAYER) },
     { "WORLD",  GROUP_WORLD,  ARRAY_COUNT(GROUP_WORLD) },
     { "ENEMY",  GROUP_ENEMY,  ARRAY_COUNT(GROUP_ENEMY) },
     { "VIEW",   GROUP_VIEW,   ARRAY_COUNT(GROUP_VIEW) },
+#if !defined(__EMSCRIPTEN__)
+    { "NETWORK", GROUP_NETWORK, ARRAY_COUNT(GROUP_NETWORK) },
+#endif
 };
 
 
@@ -3056,6 +3209,19 @@ static int app_hit_test(Vector2 mouse, void *user)
     int32 tile_x = (int32)floorf(x), tile_y = (int32)floorf(y);
     uint32 i;
 
+#if !defined(__EMSCRIPTEN__)
+    if (game->net.stream)
+    {
+        if (point_in_box(mouse.x,mouse.y,10,GetScreenHeight()-83,330,25)) return GROUP_INDEX_NETWORK;
+        for (i = 0; i < DELVE_PLAYERS; i++)
+        {
+            const Guest *g = &game->net.frame.guests[i];
+            if (i != game->net.local && g->id && point_in_box(x,y,g->body.x-0.2f,g->body.y-0.2f,
+                    g->body.width+0.4f,g->body.height+0.4f)) return GROUP_INDEX_NETWORK;
+        }
+        if (game->net.local) return GROUP_INDEX_VIEW;
+    }
+#endif
     if (point_in_box(x, y, game->player->x - 0.3f, game->player->y - 0.3f, game->player->width + 0.6f, game->player->height + 0.6f))
         return GROUP_INDEX_PLAYER;
     for (i = 0; i < game->run->enemy_count; i++)
@@ -3550,7 +3716,7 @@ static uint8 *save_file_replace(const uint8 *bytes, uint64 size)
    Padding is grown one array at a time until all line up; the allocation
    headers do not change size, so this settles in a few passes. On desktop the
    layout becomes the new SAVE_FILE and is mapped. */
-static int save_layout_create(GameState *game)
+static int save_layout_create(GameState *game, int transient)
 {
     uint32 pads[SA_COUNT], pass, i, bad, misaligned;
     uint8 *found[SA_COUNT];
@@ -3570,6 +3736,7 @@ static int save_layout_create(GameState *game)
     if (pass == 8u * SA_COUNT) return 0;
 
     save_storage_release(game);
+    if (transient) return save_bind(game, bytes, size);
 #if !defined(__EMSCRIPTEN__)
     {
         uint8 *mapping = save_file_replace(bytes, size);
@@ -3758,7 +3925,7 @@ static SaveSource game_save_load(GameState *game)
 /* A new run in a freshly laid out save. */
 static void run_create(GameState *game, const GameConfig *config)
 {
-    if (!save_layout_create(game))
+    if (!save_layout_create(game, 0))
     {
         /* Our own empty save does not match our structs: a SAVE_* table is out of step with its C struct. */
         fprintf(stderr, "[save] layout check failed: fix the SAVE_*_FIELDS tables in game.c\n");
@@ -3777,6 +3944,10 @@ static void run_create(GameState *game, const GameConfig *config)
  * 10. Hot-reload entry points
  * ============================================================================ */
 
+#if !defined(__EMSCRIPTEN__)
+#include "multiplayer.c"
+#endif
+
 static GameState *game_state_from_app(AppState *state)
 {
     return (GameState *)state->game_memory;
@@ -3786,7 +3957,16 @@ static GameState *game_state_from_app(AppState *state)
    which is the only path that sees both first runs and hot reloads. */
 void app_init(AppState *state)
 {
-    mrui_init(&state->ui, CONFIG_FILE);
+#if !defined(__EMSCRIPTEN__)
+    if (state->port)
+    {
+        state->stream = ms_open(state->server,state->port,DELVE_SCHEMA,sizeof(NetFrame),sizeof(Command),state->slots);
+        if (!state->stream) { perror("Delve multiplayer"); return; }
+        fprintf(stderr,"[net] %s %s:%u (UDP, up to %u players)\n",state->server ? "joining" : "hosting",
+                state->server ? state->server : "0.0.0.0",state->port,state->slots);
+    }
+#endif
+    mrui_init(&state->ui, state->server ? "delve_guest_config.marshal" : CONFIG_FILE);
     state->config = mrui_load_or_create(&state->ui, config_create_default);
 }
 
@@ -3805,6 +3985,16 @@ void app_frame(AppState *state)
     Camera2D view;
     TouchInput touch;
 
+#if !defined(__EMSCRIPTEN__)
+    if (state->stream && !ms_compatible(state->stream,DELVE_SCHEMA,sizeof(NetFrame),sizeof(Command)))
+    {
+        BeginDrawing();
+        ClearBackground(BLACK);
+        mrui_draw_centered_text("Network layout changed. Restart both builds.",screen_width/2,screen_height/2,20,MRUI_COL_AMBER);
+        EndDrawing();
+        return;
+    }
+#endif
     /* First frame (host memory is zeroed) or a reload with a different GameState layout: start fresh. */
     if (game->magic != GAME_MAGIC || game->layout_size != (uint32)sizeof(GameState))
     {
@@ -3812,8 +4002,17 @@ void app_frame(AppState *state)
         config_ensure_members(h);
         config = config_read(h);
         game_state_init(game, &config);
-        SaveSource source = game_save_load(game);
-        if (source == SAVE_SOURCE_SNAPSHOT)
+#if !defined(__EMSCRIPTEN__)
+        game->net.stream = state->stream;
+#endif
+        SaveSource source = state->server ? SAVE_SOURCE_NONE : game_save_load(game);
+        if (state->server)
+        {
+            if (!save_layout_create(game, 1)) abort();
+            game->run->hotbar_index = 0;
+            game->run->show_help = 0;
+        }
+        else if (source == SAVE_SOURCE_SNAPSHOT)
             mrui_set_status(&state->ui, TextFormat("Recovered run from the last snapshot: floor %u, %u gold", game->run->floor, game->run->gold));
         else if (source == SAVE_SOURCE_LIVE)
             mrui_set_status(&state->ui, TextFormat("Continuing run: floor %u, %u gold", game->run->floor, game->run->gold));
@@ -3822,6 +4021,7 @@ void app_frame(AppState *state)
             run_create(game, &config);
             if (had_game) mrui_set_status(&state->ui, "Game state layout changed: new run");
         }
+        if (state->stream && !state->server && game->run->mode == GM_DEAD) run_start(game, &config);
         /* Snapshot on the first frame: until then the snapshot on disk may be older than the run just opened. */
         game->game_save_timer = config.save_interval;
     }
@@ -3839,10 +4039,41 @@ void app_frame(AppState *state)
     /* New code may lay out Run, Player, Enemy or Pickup differently: check the live save against it. */
     if (reloaded && !save_bind(game, game->save_bytes, game->save_size))
     {
-        run_create(game, &config);
+        if (state->server)
+        {
+            if (!save_layout_create(game,1)) abort();
+        }
+        else run_create(game, &config);
         mrui_set_status(&state->ui, "Saved run layout changed: new run");
     }
 
+#if !defined(__EMSCRIPTEN__)
+    if (state->stream)
+    {
+        double now = GetTime();
+        ms_poll(state->stream,now);
+        if (state->server && !network_receive(game,&config))
+        {
+            Command idle = {0};
+            ms_send(state->stream,&idle);
+            BeginDrawing();
+            ClearBackground(color_make(14,18,28,255));
+            mrui_draw_centered_text(ms_stats(state->stream).full ? "Server full. Retrying..." :
+                TextFormat("Joining %s:%u ...",state->server,state->port),
+                screen_width/2.0f,screen_height/2.0f,22,MRUI_COL_AMBER);
+            EndDrawing();
+            return;
+        }
+        if (now-game->net.rate_time >= 1)
+        {
+            MsStats stats = ms_stats(state->stream);
+            uint64 bytes = state->server ? stats.received_bytes : stats.sent_bytes;
+            game->net.rate = (float)((bytes-game->net.last_bytes)/(now-game->net.rate_time)/1000);
+            game->net.last_bytes = bytes;
+            game->net.rate_time = now;
+        }
+    }
+#endif
     /* From here to save_frame_close the frame changes the run. */
     save_frame_open(game);
     state->sim_time += dt;
@@ -3851,7 +4082,7 @@ void app_frame(AppState *state)
     ui_busy = (state->ui.active_widget != -1) || (state->ui.active_text_member != -1) || state->ui.pie_open ||
               state->ui.ui_visible || (state->ui.ctx_group_index >= 0) || mrui_is_ctrl_down();
     ui_typing = (state->ui.active_text_member != -1);
-    alt_down = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+    alt_down = !state->server && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT));
 
     /* ---- touch: the first touch switches to on-screen controls (browsers only; desktop raylib fakes touches from the mouse) ---- */
 #if defined(__EMSCRIPTEN__)
@@ -3892,7 +4123,7 @@ void app_frame(AppState *state)
             if (IsKeyPressed(KEY_ONE + (int)slot)) game->run->hotbar_index = slot;
         }
         if (IsKeyPressed(KEY_H)) game->run->show_help = (uint8)!game->run->show_help;
-        if (IsKeyPressed(KEY_F5))
+        if (!state->server && IsKeyPressed(KEY_F5))
         {
             floor_enter(game, &config);
             mrui_set_status(&state->ui, TextFormat("Regenerated floor %u (seed %u)", game->run->floor, game->run->run_seed));
@@ -3926,24 +4157,32 @@ void app_frame(AppState *state)
         if (touch.pressed & TB_JUMP) input.jump_pressed = 1;
         if (touch.held & TB_JUMP) input.jump_held = 1;
     }
-    if (game->run->mode == GM_PLAYING)
     {
-        game->run->run_time += dt;
-        player_update(game, &config, input, dt);
-        if (game->touch_mode) tool_update(game, &config, mouse_tiles, touch.aiming, game->run->touch_place, dt);
-        else if (!ui_busy && !alt_down && game->drag_mode == DM_NONE)
-            tool_update(game, &config, mouse_tiles, IsMouseButtonDown(MOUSE_BUTTON_LEFT),
-                        IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT), dt);
-        if (player_touches_portal(game))
+        int use = game->touch_mode ? touch.aiming :
+                  !ui_busy && !alt_down && game->drag_mode == DM_NONE && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        int place = game->touch_mode ? game->run->touch_place : IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+#if !defined(__EMSCRIPTEN__)
+        if (state->stream) network_step(game,&config,input,mouse_tiles,use,place,fminf(GetFrameTime(),0.1f));
+        else
+#endif
         {
-            game->run->floor++;
-            player_heal(game->player, 3, config.max_health);
-            floor_enter(game, &config);
-            game->run->portal_flash = 1.0f;
+            if (game->run->mode == GM_PLAYING)
+            {
+                game->run->run_time += dt;
+                player_update(game,game->player,&config,input,dt);
+                local_tool_update(game,&config,mouse_tiles,use,place,dt);
+                if (player_touches_portal(game,game->player))
+                {
+                    game->run->floor++;
+                    player_heal(game->player,3,config.max_health);
+                    floor_enter(game,&config);
+                    game->run->portal_flash = 1.0f;
+                }
+            }
+            enemy_array_update(game,&config,dt);
+            pickup_array_update(game,&config,dt);
         }
     }
-    enemy_array_update(game, &config, dt);
-    pickup_array_update(game, &config, dt);
     particle_array_update(game, dt);
     scarf_update(game, dt, time);
     game->shake = fmaxf(0.0f, game->shake - dt * 2.5f);
@@ -3956,13 +4195,13 @@ void app_frame(AppState *state)
 
     /* ---- autosave config ---- */
     game->save_timer += dt;
-    if (game->save_timer >= 5.0f)
+    if (!state->server && game->save_timer >= 5.0f)
     {
         game->save_timer = 0.0f;
         config_autosave(h, &state->ui);
     }
     game->game_save_timer += dt;
-    if (game->game_save_timer >= config.save_interval)
+    if (!state->server && game->game_save_timer >= config.save_interval)
     {
         game->game_save_timer = 0.0f;
         game_save_write(game, state, 0);
@@ -4029,7 +4268,17 @@ void app_frame(AppState *state)
     world_draw(game, view_x0, view_y0, view_x1, view_y1, time);
     pickup_array_draw(game, time);
     enemy_array_draw(game, time);
-    if (game->run->mode == GM_PLAYING) player_draw(game, &config, time);
+#if !defined(__EMSCRIPTEN__)
+    if (state->stream) network_draw_players(game,&config,time);
+#endif
+    if (game->run->mode == GM_PLAYING)
+    {
+        uint32 slot = 0;
+#if !defined(__EMSCRIPTEN__)
+        slot = game->net.local;
+#endif
+        player_draw(game,game->player,&config,time,slot);
+    }
     particle_array_draw(game, 0);
 
     /* light: one smooth texture multiplied over everything drawn so far */
@@ -4066,6 +4315,14 @@ void app_frame(AppState *state)
                                color_make(255, 30, 40, (int32)(game->hurt_flash * 110.0f)));
 
     hud_draw(game, &config, screen_width, screen_height, time);
+#if !defined(__EMSCRIPTEN__)
+    if (state->stream)
+    {
+        text_shadow_draw(TextFormat("%s P%u   %u online   %.1f KB/s %s",
+                         state->server ? "GUEST" : "HOST",game->net.local+1,game->net.count,
+                         game->net.rate,state->server ? "in" : "out"),16,screen_height-76,14,MRUI_COL_CYAN);
+    }
+#endif
     if (config.show_debug)
         DrawText(TextFormat("%d fps   save %.2f ms, %u KB every %.1f s", GetFPS(), game->save_milliseconds, (uint32)(game->save_size / 1024u), config.save_interval),
                  12, screen_height - 22, 10, RAYWHITE);
@@ -4081,10 +4338,10 @@ void app_frame(AppState *state)
 void app_shutdown(AppState *state)
 {
     GameState *game = game_state_from_app(state);
-    if (game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState)) game_save_write(game, state, 1);
+    if (!state->server && game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState)) game_save_write(game, state, 1);
     if (state->config != NULL)
     {
-        config_autosave(state->config, &state->ui);
+        if (!state->server) config_autosave(state->config, &state->ui);
         marshal_handle_free(state->config);
         state->config = NULL;
     }

@@ -15,7 +15,7 @@ OBJ      := $(BUILD)/obj
 # Vendored Marshal is third-party code: build it as-is, warnings off.
 VENDOR_CFLAGS := -g -O1 -w -I$(VENDOR)
 # Our code: warnings on; vendor headers via -isystem so their warnings stay quiet.
-WARN_CFLAGS   := -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -isystem $(VENDOR) -Isrc
+WARN_CFLAGS   := -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -isystem $(VENDOR) -Isrc -Ilib/marshal_stream
 GAME_CFLAGS   := -std=c99 $(WARN_CFLAGS)
 HOST_CFLAGS   := -std=gnu99 $(WARN_CFLAGS) -Wno-sign-compare    # POSIX: dlopen, getpid, unlink
 
@@ -28,19 +28,27 @@ MARSHAL_OBJS := $(patsubst $(VENDOR)/%.c,$(OBJ)/%.o,$(MARSHAL_SRCS))
 
 .PHONY: all hot run clean web web-deps serve
 
+STREAM := lib/marshal_stream
+STREAM_LIB := $(BUILD)/libmarshal_stream.a
 all: $(HOST) $(GAME_SO)
+
+$(OBJ)/stream_%.o: $(STREAM)/%.c $(STREAM)/marshal_stream.h $(STREAM)/codec.h | $(OBJ)
+	$(CC) -std=c99 -O2 -Wall -Wextra -g -fPIC -c $< -o $@
+
+$(STREAM_LIB): $(OBJ)/stream_codec.o $(OBJ)/stream_udp.o
+	$(AR) rcs $@ $^
 
 hot: $(GAME_SO)
 
-# Host links Marshal + raylib and exports them (-rdynamic) so the module resolves them at dlopen.
-$(HOST): $(MARSHAL_OBJS) $(OBJ)/host.o
-	$(CC) -g -rdynamic $^ -o $@ -lraylib -ldl -lpthread -lm
+# Host links Marshal + Marshal Stream + raylib and exports them (-rdynamic) so the module resolves them at dlopen.
+$(HOST): $(MARSHAL_OBJS) $(OBJ)/host.o $(STREAM_LIB)
+	$(CC) -g -rdynamic $^ -o $@ -lraylib -ldl -lpthread -lm -lzstd
 
-$(OBJ)/host.o: src/host.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(OBJ)
+$(OBJ)/host.o: $(STREAM)/marshal_stream.h src/host.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(OBJ)
 	$(CC) $(HOST_CFLAGS) -c src/host.c -o $@
 
 # Write to .tmp then rename, so the host never dlopens a half-written file.
-$(GAME_SO): src/game.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
+$(GAME_SO): $(STREAM)/marshal_stream.h src/multiplayer.h src/multiplayer.c src/game.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -fPIC -shared src/game.c -o $(GAME_SO).tmp -lm && mv $(GAME_SO).tmp $(GAME_SO)
 
 $(OBJ)/%.o: $(VENDOR)/%.c | $(OBJ)
@@ -99,3 +107,13 @@ web-deps:
 
 serve: web
 	cd $(WEB) && python3 -m http.server 8080 --bind 0.0.0.0
+
+.PHONY: test bench
+$(BUILD)/multiplayer_test: tests/multiplayer.c src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h $(MARSHAL_OBJS) $(STREAM_LIB)
+	$(CC) $(GAME_CFLAGS) $< $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,--wrap=recvfrom -o $@ -lraylib -lm -lzstd
+
+test: $(BUILD)/multiplayer_test
+	./$(BUILD)/multiplayer_test
+
+bench: $(BUILD)/multiplayer_test
+	for n in 2 8 16 32 64 128; do ./$(BUILD)/multiplayer_test $$n || exit 1; done

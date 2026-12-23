@@ -8,6 +8,7 @@
 #include <pthread.h>
 
 #include "game_hot_api.h"
+#include "marshal_stream.h"
 
 #define APP_SO_NAME "libgame.so"
 
@@ -238,9 +239,42 @@ static bool hot_load(HotModule *mod, const char *so_path, int gen)
     return true;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
+    AppState state = { 0 };
+    if (argc != 1)
+    {
+        char *end, *port = NULL;
+        long value;
+        state.slots = MS_SLOTS;
+        if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--host"))
+        {
+            long slots = argc == 4 ? strtol(argv[3], &end, 10) : 32;
+            if (slots >= 2 && slots <= MS_SLOTS && (argc == 3 || !*end))
+            {
+                port = argv[2];
+                state.slots = (unsigned)slots;
+            }
+        }
+        if (argc == 3 && !strcmp(argv[1], "--join"))
+        {
+            port = strrchr(argv[2], ':');
+            if (port)
+            {
+                *port++ = 0;
+                state.server = argv[2];
+            }
+        }
+        value = port ? strtol(port, &end, 10) : 0;
+        if (value < 1 || value > 65535 || *end)
+        {
+            fprintf(stderr, "Usage: %s [--host PORT [2..%u] | --join IPv4:PORT]\n",argv[0],MS_SLOTS);
+            return 1;
+        }
+        state.port = (unsigned short)value;
+    }
+
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | (state.port ? FLAG_WINDOW_ALWAYS_RUN : 0));
     InitWindow(1280, 780, "Delve // handmade roguelike platformer [hot reload]");
     SetExitKey(KEY_NULL);
     {
@@ -253,7 +287,6 @@ int main(void)
     snprintf(so_path, sizeof(so_path), "%s%s", GetApplicationDirectory(), APP_SO_NAME);
 
     HotModule mod = { 0 };
-    AppState state = { 0 };
 
     /* One block for the whole game state, allocated once up front. The game
        module owns its layout and initializes it; it outlives every reload. */
@@ -265,7 +298,7 @@ int main(void)
         return 1;
     }
 
-    state.snapshot_write = snapshot_writer_start() ? host_snapshot_write : NULL;
+    state.snapshot_write = !state.server && snapshot_writer_start() ? host_snapshot_write : NULL;
 
     /* Test hook: DELVE_AUTOSHOT=file.png saves one screenshot after 180 frames (3 s at 60 fps). */
     const char *autoshot_path = getenv("DELVE_AUTOSHOT");
@@ -279,6 +312,13 @@ int main(void)
     }
 
     mod.init(&state);
+    if (state.port && !state.stream)
+    {
+        if (state.snapshot_write) snapshot_writer_stop();
+        hot_unload(&mod);
+        CloseWindow();
+        return 1;
+    }
 
     double last_poll = GetTime();
 
@@ -328,6 +368,7 @@ int main(void)
     }
 
     mod.shutdown(&state);
+    ms_close(state.stream);
     if (state.snapshot_write != NULL) snapshot_writer_stop();
 
     hot_unload(&mod);

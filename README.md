@@ -6,11 +6,11 @@ edited in-game through the Seduce-style radial UI (`marshal_raylib_ui.h`).
 
 Each run is a new procedural world. Dig down through dirt, stone and caves,
 collect ore, fight slimes and bats in the dark, and find the purple portal near
-the bottom to descend to a harder floor. Death ends the run.
+the bottom to descend to a harder floor. In solo play, death ends the run.
 
 ## Build and run
 
-Needs gcc, make and raylib (`/usr/include/raylib.h`, `-lraylib`).
+The native Linux build needs gcc, make, raylib and libzstd, including their C headers.
 
 ```sh
 make        # build/delve (host) + build/libgame.so (game module)
@@ -20,6 +20,96 @@ make hot    # rebuild only the game module; the running game reloads it live
 
 `F6` inside the window runs `make hot` for you. A change to `GameState`'s layout
 is detected on reload and starts a fresh run instead of reading stale memory.
+
+## LAN co-op on Linux
+
+Run the same build on all machines. Start a host, then launch one guest per
+additional player. The optional last number on the host is the total player
+limit, including the host. It defaults to 32 and accepts 2 through 384.
+
+```sh
+./build/delve --host 7777 32
+./build/delve --join 127.0.0.1:7777
+```
+
+For another computer, replace `127.0.0.1` with the host's LAN IPv4 address.
+The host listens on all IPv4 interfaces. Use a trusted network where the chosen
+UDP port is reachable. The protocol has no authentication or encryption.
+Browser and phone builds remain single-player.
+
+- The host continues its normal Marshal run. All players share inventory, gold,
+  kills and floor progress. Each miner has independent movement, health, hotbar
+  selection and mining progress. Death respawns that player at the entrance.
+  Any miner entering the portal takes the party down one floor.
+- Only the host writes the run, regenerates terrain with F5 and sets game
+  physics. Keep one host or solo process per save directory. Guest bodies are
+  transient. Guests use a private in-memory Marshal world, local exploration and
+  camera, and a separate, manually saved `delve_guest_config.marshal`.
+- Ctrl + Right-Click another miner or the cyan network readout to open
+  **NETWORK**. Guests can switch prediction and remote smoothing on and off.
+  Everyone can toggle player numbers and debug drawing. Teammates are marked
+  in cyan on the minimap.
+- Change gameplay code with the usual hot reload. Restart after changing the
+  stream library, host API or network layout. Bump `DELVE_SCHEMA` on incompatible
+  protocol changes.
+
+### Replication
+
+[Marshal Stream](lib/marshal_stream/README.md) builds as a separate C library.
+The host runs the game at 60 ticks per second. It copies selected Marshal
+allocations and transient players into one fixed-layout frame, leaving out the
+save header, exploration, textures, lighting and particles. A complete Zstd
+snapshot starts the connection. Most subsequent packets contain changed
+16-byte blocks relative to a snapshot the guest acknowledged. Guests sharing
+a baseline share one encode on the host.
+
+Guests immediately simulate movement locally. When confirmed state arrives,
+they replay unacknowledged movement against the new terrain. The host resolves
+tools, damage, loot and collisions. A slow or disconnected guest never blocks
+the simulation. Each stream has 32 frames of history, about 12 MB for Delve.
+
+### Tests and capacity
+
+```sh
+make test                          # codec and UDP gameplay tests
+make bench                         # 2, 8, 16, 32, 64 and 128 players
+./build/multiplayer_test 256        # one capacity run, 2 through 384
+```
+
+The tests use temporary in-memory runs and real local UDP sockets. The
+integration test discards packets during join and terrain edits, then drops
+more than a full history of snapshots to exercise resynchronization.
+The benchmark simulates one host and N−1 independent UDP clients in a single
+process. Each client decodes updates and acknowledges snapshots. It varies
+movement and input send intervals and starts with 14 enemies. After 60 warmup
+ticks it measures 240 ticks without sleeping. The largest test needs roughly
+5 GB of memory.
+
+Example results on a Ryzen 7 8845HS, with all measured updates received on
+loopback. Upload is calculated for 60 Hz and includes the stream header.
+IP, UDP and link overhead are extra.
+
+| Total players | Host tick p95 | Aggregate host upload |
+| ---: | ---: | ---: |
+| 2 | 0.20 ms | 0.26 Mbps |
+| 8 | 0.45 ms | 2.49 Mbps |
+| 16 | 0.45 ms | 6.90 Mbps |
+| 32 | 0.72 ms | 21.16 Mbps |
+| 64 | 1.26 ms | 68.34 Mbps |
+| 128 | 2.84 ms | 244.62 Mbps |
+| 192 | 5.62 ms | 522.05 Mbps |
+| 256 | 9.32 ms | 908.82 Mbps |
+| 320 | 13.33 ms | 1,420.46 Mbps |
+| 352 | 15.80 ms | 1,710.42 Mbps |
+| 368 | 16.69 ms | 1,863.69 Mbps |
+| 384 | 18.49 ms | 2,025.80 Mbps |
+
+At 60 Hz the entire frame has 16.67 ms. The times above cover host simulation,
+packing, compression and socket I/O. Rendering, lighting, save I/O, guest CPU
+and physical network delay are excluded. The 352-player result leaves less
+than 1 ms for everything else. Start with a small party on Wi-Fi. Test the
+actual network and graphics workload before increasing the cap. Every player
+receives the whole party's changes, so total traffic grows roughly quadratically.
 
 ## Web and phones (iPhone, Android)
 
@@ -154,8 +244,11 @@ nothing. On start the file is mapped again and the run continues.
 ```
 src/host.c          window, frame loop, dlopen hot reload, owns all memory
 src/game_hot_api.h  AppState: the only thing host and module share
-src/game.c          the whole game, top to bottom: helpers, config, data,
+src/game.c          core game logic, helpers, config, data,
                     world generation, simulation, lighting, rendering, UI glue
+src/multiplayer.*   co-op session, simulation and prediction
+lib/marshal_stream/ standalone UDP replication and delta codec
+tests/multiplayer.c headless tests and capacity measurements
 vendor/marshal/     Marshal + marshal_raylib_ui.h, copied from ~/Workspace/unravel (088431c)
 ```
 

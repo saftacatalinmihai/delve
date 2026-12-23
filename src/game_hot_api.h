@@ -40,6 +40,10 @@ typedef struct {
     float                sim_time;
     int                  reload_count;
     void                *game_memory;      /* GAME_MEMORY_SIZE bytes from the host, zeroed at startup */
+    struct MsStream     *stream;           /* owned across module reloads */
+    unsigned             slots;            /* includes the host */
+    unsigned short       port;             /* zero for solo */
+    const char          *server;           /* argv string, NULL on host */
     SnapshotWriteFn      snapshot_write;   /* host service; NULL in browsers (no threads), where saves are written whole */
 } AppState;
 
