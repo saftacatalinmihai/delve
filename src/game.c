@@ -4671,7 +4671,10 @@ void app_init(AppState *state)
     {
         state->stream = &browser_stream;
         state->server = "mine";
-        EM_ASM({Module.connectMine($0,$1,$2);}, DELVE_SCHEMA, sizeof(NetFrame), DELVE_PLAYERS);
+        EM_ASM({
+            Module.delveRxBuf = function () { return HEAPU8.subarray($1, $1 + $2); };
+            Module.connectMine($0, $2, $3);
+        }, DELVE_SCHEMA, delve_web_rx_buf(), WW_PACKET_MAX, DELVE_PLAYERS);
     }
 #endif
     mrui_init(&state->ui, state->server ? "delve_guest_config.marshal" : CONFIG_FILE);

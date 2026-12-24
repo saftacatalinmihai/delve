@@ -1,7 +1,7 @@
-"""Capture one raw NetFrame from a running Delve gateway and export a Marshal v4 save.
+"""Capture a native NetFrame from a local built-in gateway into a new Marshal v4 save.
 
-Used for zero-reset carry-forward migration when cutting over an in-memory gateway
-to a persistent --save world file. Refuses to overwrite an existing save file.
+Requires the same schema and native frame size. Never migrate from browser
+packets: terrain may span packets and entity records omit simulation fields.
 
 Example:
   LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
@@ -12,10 +12,11 @@ Example:
 import argparse
 import asyncio
 import ctypes as c
-import struct
+import ipaddress
 import sys
 from pathlib import Path
-from aiohttp import ClientSession, WSMsgType
+from urllib.parse import urlsplit
+from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
 build = Path(__file__).resolve().parents[1] / 'build'
 room = c.CDLL(str(build / 'room.so'))
@@ -26,34 +27,25 @@ room.room_export_save_from_frame.restype = c.c_int
 
 
 async def export_world(ws_url: str, origin: str, out_path: Path, timeout: float) -> None:
-    schema = int(room.room_schema())
-    frame_size = int(room.room_frame_size())
-    proto = f'delve-{schema}'
-    headers = {'Origin': origin}
-
-    async with ClientSession() as session:
-        async with session.ws_connect(ws_url, protocols=[proto], headers=headers, timeout=timeout) as ws:
+    if not ipaddress.ip_address(urlsplit(ws_url).hostname or '').is_loopback:
+        raise ValueError('Export requires a numeric loopback address')
+    frame_size = room.room_frame_size()
+    proto = f'delve-export-{room.room_schema()}-{frame_size}'
+    headers = {'Origin': origin, 'X-Delve-Export': '1'}
+    async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
+        async with session.ws_connect(ws_url, protocols=[proto], headers=headers,
+                                      max_msg_size=frame_size + 1) as ws:
+            if ws.protocol != proto:
+                raise RuntimeError('Gateway did not negotiate the native export schema')
             msg = await asyncio.wait_for(ws.receive(), timeout=timeout)
-            if msg.type != WSMsgType.BINARY:
-                raise RuntimeError(f'Expected binary keyframe, got {msg.type!r} ({msg.data!r})')
-            data = msg.data
-            if len(data) != frame_size + 17:
-                raise RuntimeError(f'Unexpected keyframe length {len(data)} (expected {frame_size + 17})')
-            ver, slot, tick, length = struct.unpack_from('<4I', data, 0)
-            fmt = data[16]
-            if ver != schema or length != frame_size or fmt != 0 or tick == 0 or slot == 0:
-                raise RuntimeError(
-                    f'Invalid keyframe header: schema=0x{ver:x} slot={slot} tick={tick} len={length} fmt={fmt}'
-                )
-            frame_bytes = data[17:]
-            await ws.close()
+            if msg.type != WSMsgType.BINARY or len(msg.data) != frame_size:
+                raise RuntimeError(f'Expected exactly one {frame_size}-byte native NetFrame')
+            frame = msg.data
 
     out_resolved = str(out_path.resolve())
-    buf = c.create_string_buffer(frame_bytes, frame_size)
-    ok = room.room_export_save_from_frame(out_resolved.encode(), c.byref(buf), frame_size)
-    if not ok:
+    if not room.room_export_save_from_frame(out_resolved.encode(), frame, len(frame)):
         raise RuntimeError(f'Failed to export Marshal save to {out_resolved}')
-    print(f'Exported validated NetFrame (tick={tick}, {frame_size} B) -> {out_resolved}', file=sys.stderr)
+    print(f'Exported validated full-world snapshot ({frame_size} B) -> {out_resolved}', file=sys.stderr)
 
 
 def main():

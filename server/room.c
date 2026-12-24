@@ -23,12 +23,13 @@
 #include <unistd.h>
 #include "game.c"
 #include "codec.h"
+#include "web_wire.h"
 
 #define ROOM_DEFAULT_LIMIT 16u
 #define ROOM_MAX_GUESTS (DELVE_PLAYERS - 1u) /* slot 0 is reserved for the host */
-#define ROOM_HISTORY 32u
-#define ROOM_ENCODE_CACHE 16u
-#define ROOM_DELTA_MAX 32768u
+#define ROOM_TILE_LOG 2048u
+#define ROOM_TILE_DIFF_MAX 256u
+#define ROOM_CELL_ARENA_BYTES (512u * 1024u)
 #define ROOM_SAVE_PATH_MAX 460u
 #define ROOM_DEFAULT_SAVE_INTERVAL 5.0
 
@@ -53,6 +54,11 @@ typedef struct {
     uint64 save_failures;
     uint32 recovered_from_prev;
     uint32 last_save_us;
+    uint64 bytes_sent;
+    uint64 compressed_blobs;
+    uint64 chunks_sent;
+    uint64 tile_edits_sent;
+    uint32 wire_flags;
 } RoomStats;
 
 typedef struct {
@@ -60,6 +66,10 @@ typedef struct {
     uint32 session_id;
     uint32 joined_after_tick;
     uint32 last_tick;
+    uint32 epoch_sent;
+    uint32 globals_rev_sent;
+    uint32 chunk_rev_sent[WW_CHUNK_COUNT];
+    uint8  full_world;
     /* Upstream UDP mode fields (allocated only when remote != NULL) */
     MsStream *peer;
     NetFrame *previous;
@@ -70,11 +80,17 @@ typedef struct {
 } RoomSession;
 
 typedef struct {
-    uint32 base_tick;
-    uint32 length;
-    uint8 is_raw;
-    uint8 bytes[ROOM_DELTA_MAX];
-} RoomEncodeEntry;
+    uint32 seq;
+    uint32 packed;
+    uint16 chunk_id;
+} RoomTileEdit;
+
+typedef struct {
+    uint32 seed, floor, gold, kills, level, xp, seals, gear, tonics, wardens;
+    int32 portal_x, portal_y, max_health;
+    float move_speed, jump_speed, gravity, reach, mine_speed;
+    uint32 inventory[ITEM_COUNT];
+} RoomGlobalsDigest;
 
 typedef struct {
     double now;
@@ -108,17 +124,52 @@ typedef struct {
 static GameState room;
 static GameConfig rules;
 static RoomSession sessions[ROOM_MAX_GUESTS];
-static NetFrame *history_frames;
-static uint32 history_ticks[ROOM_HISTORY];
-static unsigned history_head;
-static RoomEncodeEntry *encode_cache;
-static unsigned encode_cache_count;
-static unsigned encode_cache_next;
-static uint8 packet[sizeof(NetFrame) + 17];
+static NetFrame *snap_frame;
+static uint8 (*prev_tiles)[WORLD_WIDTH];
+static int prev_tiles_valid;
+static uint32 prev_tiles_epoch;
+static uint32 chunk_rev[WW_CHUNK_COUNT];
+static uint8 chunk_rle_valid[WW_CHUNK_COUNT];
+static uint16 chunk_rle_len[WW_CHUNK_COUNT];
+static uint8 (*chunk_rle_data)[WW_CHUNK_RLE_MAX];
+static RoomTileEdit tile_log[ROOM_TILE_LOG];
+static uint32 tile_edit_seq;
+static RoomGlobalsDigest prev_globals;
+static int prev_globals_valid;
+static uint32 globals_rev;
+
+/* Shared per-snapshot spatial index and cell-encoded entity blob arena */
+static WwPackedGuest snap_guests[DELVE_PLAYERS];
+static WwPackedEnemy snap_enemies[ENEMY_MAX];
+static WwPackedPickup snap_pickups[PICKUP_MAX];
+static WwPackedBolt snap_bolts[128];
+static uint16 cell_guest_head[WW_CHUNK_COUNT];
+static uint16 cell_guest_next[DELVE_PLAYERS];
+static uint16 cell_enemy_head[WW_CHUNK_COUNT];
+static uint16 cell_enemy_next[ENEMY_MAX];
+static uint16 cell_pickup_head[WW_CHUNK_COUNT];
+static uint16 cell_pickup_next[PICKUP_MAX];
+static uint16 cell_bolt_head[WW_CHUNK_COUNT];
+static uint16 cell_bolt_next[128];
+static uint16 snap_warden_indices[ENEMY_MAX];
+static uint32 snap_warden_count;
+static uint16 snap_total_players;
+static uint8 *cell_arena;
+static uint32 cell_arena_used;
+static uint8 cell_blob_valid[WW_CHUNK_COUNT + 1u];
+static uint32 cell_blob_off[WW_CHUNK_COUNT + 1u];
+static uint16 cell_blob_raw_len[WW_CHUNK_COUNT + 1u];
+static uint16 cell_blob_wire_len[WW_CHUNK_COUNT + 1u];
+static uint8 cell_blob_lz4[WW_CHUNK_COUNT + 1u];
+static uint8 blob_raw_scratch[WW_ENTITY_BLOB_MAX];
+static uint8 blob_lz4_scratch[WW_ENTITY_BLOB_MAX];
+
+static uint8 packet[WW_PACKET_MAX];
 static const char *upstream;
 static char address[16];
 static uint16_t port;
 static unsigned guest_limit = ROOM_DEFAULT_LIMIT;
+static uint32 configured_wire_flags = ROOM_WIRE_DEFAULT;
 static char configured_save_path[ROOM_SAVE_PATH_MAX + 1u];
 static double configured_save_interval = ROOM_DEFAULT_SAVE_INTERVAL;
 static int save_enabled;
@@ -705,14 +756,40 @@ static void room_unlink_if_exists(const char *path, const char *label)
 uint32 room_schema(void) { return DELVE_SCHEMA; }
 uint32 room_input_size(void) { return (uint32)sizeof(Command); }
 uint32 room_frame_size(void) { return (uint32)sizeof(NetFrame); }
+uint32 room_packet_max(void) { return WW_PACKET_MAX; }
 uint32 room_limit(void) { return (uint32)guest_limit; }
 uint32 room_max_limit(void) { return ROOM_MAX_GUESTS; }
+uint32 room_wire_flags(void) { return configured_wire_flags; }
 
 int room_set_limit(unsigned limit)
 {
     if (started || limit < 1u || limit > ROOM_MAX_GUESTS) return 0;
     guest_limit = limit;
     return 1;
+}
+
+int room_set_wire_flags(uint32 flags)
+{
+    if (started || (flags & ~(ROOM_WIRE_SPATIAL | ROOM_WIRE_COMPRESS)) != 0u) return 0;
+    configured_wire_flags = flags;
+    return 1;
+}
+
+int room_set_session_full(unsigned i, int full)
+{
+    if (!started || i >= guest_limit) return 0;
+    if (built_in ? !sessions[i].session_id : !sessions[i].peer) return 0;
+    sessions[i].full_world = (uint8)(full ? 1u : 0u);
+    return 1;
+}
+
+int room_decode_packet(void *replica_out, uint32 *slot_out, uint32 *tick_out,
+                       uint32 *count_out, uint16 *flags_out, int has_baseline,
+                       const void *pkt, uint32 len)
+{
+    return ww_decode_packet((NetFrame *)replica_out, slot_out, tick_out,
+                            count_out, flags_out, has_baseline,
+                            (const uint8 *)pkt, len);
 }
 
 int room_set_save_path(const char *path)
@@ -780,14 +857,26 @@ void room_stop(void)
         free(sessions[i].previous);
     }
     memset(sessions, 0, sizeof sessions);
-    free(history_frames);
-    history_frames = NULL;
-    free(encode_cache);
-    encode_cache = NULL;
-    memset(history_ticks, 0, sizeof history_ticks);
-    history_head = 0;
-    encode_cache_count = 0;
-    encode_cache_next = 0;
+    free(snap_frame);
+    snap_frame = NULL;
+    free(prev_tiles);
+    prev_tiles = NULL;
+    free(chunk_rle_data);
+    chunk_rle_data = NULL;
+    free(cell_arena);
+    cell_arena = NULL;
+    prev_tiles_valid = 0;
+    prev_tiles_epoch = 0u;
+    memset(chunk_rev, 0, sizeof chunk_rev);
+    memset(chunk_rle_valid, 0, sizeof chunk_rle_valid);
+    memset(chunk_rle_len, 0, sizeof chunk_rle_len);
+    tile_edit_seq = 0u;
+    prev_globals_valid = 0;
+    globals_rev = 0u;
+    cell_arena_used = 0u;
+    memset(cell_blob_valid, 0, sizeof cell_blob_valid);
+    snap_warden_count = 0u;
+    snap_total_players = 0u;
     upstream = NULL;
     port = 0;
     save_enabled = 0;
@@ -923,6 +1012,7 @@ int room_start(const char *remote, uint16_t number, int peaceful)
     room_stop();
     if (guest_limit < 1u || guest_limit > ROOM_MAX_GUESTS) return 0;
     stats.limit = (uint32)guest_limit;
+    stats.wire_flags = configured_wire_flags;
     if (remote)
     {
         if (configured_save_path[0])
@@ -937,9 +1027,11 @@ int room_start(const char *remote, uint16_t number, int peaceful)
         started = 1;
         return 1;
     }
-    history_frames = (NetFrame *)calloc(ROOM_HISTORY, sizeof(NetFrame));
-    encode_cache = (RoomEncodeEntry *)calloc(ROOM_ENCODE_CACHE, sizeof(RoomEncodeEntry));
-    if (!history_frames || !encode_cache)
+    snap_frame = (NetFrame *)calloc(1u, sizeof(NetFrame));
+    prev_tiles = (uint8 (*)[WORLD_WIDTH])calloc((size_t)WORLD_HEIGHT, WORLD_WIDTH);
+    chunk_rle_data = (uint8 (*)[WW_CHUNK_RLE_MAX])calloc(WW_CHUNK_COUNT, WW_CHUNK_RLE_MAX);
+    cell_arena = (uint8 *)malloc(ROOM_CELL_ARENA_BYTES);
+    if (!snap_frame || !prev_tiles || !chunk_rle_data || !cell_arena)
     {
         room_stop();
         return 0;
@@ -1005,6 +1097,15 @@ int room_start(const char *remote, uint16_t number, int peaceful)
     built_in = 1;
     started = 1;
     return 1;
+}
+
+/* Borrowed until the next room call. Capture even when the room is asleep;
+   joining a synthetic guest would advance the world being migrated. */
+const NetFrame *room_export_frame(void)
+{
+    if (!started || !built_in) return NULL;
+    network_capture_frame(&room, &rules);
+    return &room.net.frame;
 }
 
 /* Exports a validated NetFrame (e.g. captured from a running legacy gateway)
@@ -1176,20 +1277,153 @@ static uint32 room_local_input(const void *context, uint32 slot, Command *out)
     return sessions[i].session_id;
 }
 
+static void room_globals_digest(RoomGlobalsDigest *out, const NetFrame *f)
+{
+    out->seed = f->seed;
+    out->floor = f->floor;
+    out->gold = f->gold;
+    out->kills = f->kills;
+    out->level = f->level;
+    out->xp = f->xp;
+    out->seals = f->seals;
+    out->gear = f->gear;
+    out->tonics = f->tonics;
+    out->wardens = f->wardens;
+    out->portal_x = f->portal_x;
+    out->portal_y = f->portal_y;
+    out->max_health = f->max_health;
+    out->move_speed = f->move_speed;
+    out->jump_speed = f->jump_speed;
+    out->gravity = f->gravity;
+    out->reach = f->reach;
+    out->mine_speed = f->mine_speed;
+    memcpy(out->inventory, f->inventory, sizeof out->inventory);
+}
+
 static void room_snapshot_capture(void)
 {
     uint64 t0;
+    uint32 i, c;
+    RoomGlobalsDigest cur_globals;
+
     if (!started || !built_in || !sim_tick || sim_tick == snap_tick) return;
     t0 = room_now_us();
     network_capture_frame(&room, &rules);
-    history_head = (history_head + 1u) % ROOM_HISTORY;
-    history_ticks[history_head] = sim_tick;
-    memcpy(&history_frames[history_head], &room.net.frame, sizeof(NetFrame));
+    memcpy(snap_frame, &room.net.frame, sizeof(NetFrame));
     snap_tick = sim_tick;
-    encode_cache_count = 0;
-    encode_cache_next = 0;
+
+    /* 1. Globals digest (send 136-byte globals block only when values change). */
+    room_globals_digest(&cur_globals, snap_frame);
+    if (!prev_globals_valid || memcmp(&cur_globals, &prev_globals, sizeof cur_globals) != 0)
+    {
+        prev_globals = cur_globals;
+        prev_globals_valid = 1;
+        globals_rev++;
+        if (!globals_rev) globals_rev = 1u;
+    }
+
+    /* 2. Terrain diff ONCE per snapshot (~16 us via 64-bit word scan). */
+    if (!prev_tiles_valid || prev_tiles_epoch != snap_frame->epoch)
+    {
+        memcpy(prev_tiles, snap_frame->tiles, (size_t)WORLD_HEIGHT * WORLD_WIDTH);
+        prev_tiles_valid = 1;
+        prev_tiles_epoch = snap_frame->epoch;
+        tile_edit_seq = 1u;
+        for (c = 0u; c < WW_CHUNK_COUNT; c++)
+        {
+            chunk_rev[c] = 1u;
+            chunk_rle_valid[c] = 0u;
+        }
+    }
+    else
+    {
+        const uint8 *cur_p = (const uint8 *)snap_frame->tiles;
+        uint8 *prv_p = (uint8 *)prev_tiles;
+        uint32 total = (uint32)(WORLD_HEIGHT * WORLD_WIDTH);
+        uint32 off;
+        for (off = 0u; off + 8u <= total; off += 8u)
+        {
+            uint64 w_cur, w_prv;
+            memcpy(&w_cur, cur_p + off, 8u);
+            memcpy(&w_prv, prv_p + off, 8u);
+            if (w_cur == w_prv) continue;
+            {
+                uint32 b;
+                for (b = 0u; b < 8u; b++)
+                {
+                    uint32 idx = off + b;
+                    uint8 kind = cur_p[idx];
+                    if (kind == prv_p[idx]) continue;
+                    prv_p[idx] = kind;
+                    {
+                        uint32 tx = idx % (uint32)WORLD_WIDTH;
+                        uint32 ty = idx / (uint32)WORLD_WIDTH;
+                        uint32 cid = ww_chunk_index((int32)tx, (int32)ty);
+                        tile_edit_seq++;
+                        if (tile_edit_seq < 2u) tile_edit_seq = 2u;
+                        tile_log[tile_edit_seq % ROOM_TILE_LOG].seq = tile_edit_seq;
+                        tile_log[tile_edit_seq % ROOM_TILE_LOG].packed = (idx << 4) | (uint32)(kind & 0x0Fu);
+                        tile_log[tile_edit_seq % ROOM_TILE_LOG].chunk_id = (uint16)cid;
+                        chunk_rev[cid] = tile_edit_seq;
+                        chunk_rle_valid[cid] = 0u;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 3. Build 32x32 spatial index and pre-pack entities ONCE (O(N+E+P+B)). */
+    for (c = 0u; c < WW_CHUNK_COUNT; c++)
+    {
+        cell_guest_head[c] = 0xFFFFu;
+        cell_enemy_head[c] = 0xFFFFu;
+        cell_pickup_head[c] = 0xFFFFu;
+        cell_bolt_head[c] = 0xFFFFu;
+    }
+    snap_total_players = 0u;
+    for (i = 0u; i <= guest_limit && i < DELVE_PLAYERS; i++)
+    {
+        const Guest *g = &snap_frame->guests[i];
+        if (!g->id) continue;
+        snap_total_players++;
+        ww_pack_guest(&snap_guests[i], (uint16)i, g);
+        c = ww_chunk_index((int32)floorf(g->body.x), (int32)floorf(g->body.y));
+        cell_guest_next[i] = cell_guest_head[c];
+        cell_guest_head[c] = (uint16)i;
+    }
+    snap_warden_count = 0u;
+    for (i = 0u; i < snap_frame->enemy_count && i < ENEMY_MAX; i++)
+    {
+        const Enemy *e = &snap_frame->enemies[i];
+        ww_pack_enemy(&snap_enemies[i], e);
+        c = ww_chunk_index((int32)floorf(e->x), (int32)floorf(e->y));
+        cell_enemy_next[i] = cell_enemy_head[c];
+        cell_enemy_head[c] = (uint16)i;
+        if (e->kind == EK_WARDEN) snap_warden_indices[snap_warden_count++] = (uint16)i;
+    }
+    for (i = 0u; i < snap_frame->pickup_count && i < PICKUP_MAX; i++)
+    {
+        const Pickup *p = &snap_frame->pickups[i];
+        ww_pack_pickup(&snap_pickups[i], p);
+        c = ww_chunk_index((int32)floorf(p->x), (int32)floorf(p->y));
+        cell_pickup_next[i] = cell_pickup_head[c];
+        cell_pickup_head[c] = (uint16)i;
+    }
+    for (i = 0u; i < snap_frame->bolt_count && i < ARRAY_COUNT(snap_frame->bolts); i++)
+    {
+        const Bolt *b = &snap_frame->bolts[i];
+        ww_pack_bolt(&snap_bolts[i], b);
+        c = ww_chunk_index((int32)floorf(b->at.x), (int32)floorf(b->at.y));
+        cell_bolt_next[i] = cell_bolt_head[c];
+        cell_bolt_head[c] = (uint16)i;
+    }
+
+    /* 4. Reset per-snapshot shared cell entity blob arena. */
+    cell_arena_used = 0u;
+    memset(cell_blob_valid, 0, sizeof cell_blob_valid);
+
     stats.last_capture_us = (uint32)(room_now_us() - t0);
-    stats.last_encode_us = 0;
+    stats.last_encode_us = 0u;
     stats.snapshots++;
     stats.snap_tick = snap_tick;
 }
@@ -1264,131 +1498,548 @@ void room_tick(double now)
     prev_active = active;
 }
 
-static const NetFrame *room_history_find(uint32 tick)
+static const uint8 *room_chunk_rle_get(uint32 cid, uint16 *len_out)
 {
-    unsigned k;
-    if (!tick || !history_frames) return NULL;
-    for (k = 1; k < ROOM_HISTORY; k++)
+    if (!chunk_rle_valid[cid])
     {
-        unsigned idx = (history_head + ROOM_HISTORY - k) % ROOM_HISTORY;
-        if (history_ticks[idx] == tick) return &history_frames[idx];
+        uint32 n = ww_rle_encode_chunk(chunk_rle_data[cid], WW_CHUNK_RLE_MAX, snap_frame->tiles, cid);
+        chunk_rle_len[cid] = (uint16)n;
+        chunk_rle_valid[cid] = (uint8)(n > 0u);
     }
-    return NULL;
+    *len_out = chunk_rle_len[cid];
+    return chunk_rle_data[cid];
 }
 
-/* The gateway calls this only when the previous send has drained. Ordered
-   delivery means the last queued frame is always the next delta's baseline. */
-int room_frame(unsigned i, const void **out)
+/* Obtain shared SoA (+ selective LZ4) entity+guest blob for an AOI cell (or full world). */
+static const uint8 *room_entity_blob_get(uint32 center_cell, int full_world,
+                                         uint16 *raw_len_out, uint16 *wire_len_out, int *lz4_out)
 {
-    if (!started || i >= guest_limit || !out) return 0;
-    if (!built_in)
-    {
-        if (!sessions[i].peer) return 0;
-        MsStats st = ms_stats(sessions[i].peer);
-        const NetFrame *f = ms_latest(sessions[i].peer);
-        if (st.full) return -1;
-        if (!f || !st.slot || st.tick == sessions[i].last_tick || !f->guests[st.slot].id) return 0;
-        uint32 header[] = { DELVE_SCHEMA, st.slot, st.tick, (uint32)sizeof *f };
-        memcpy(packet, header, sizeof header);
-        uint32 n = ms_pack(NULL, packet + 16, sizeof *f + 1, f,
-                           sessions[i].last_tick ? sessions[i].previous : NULL, sizeof *f);
-        if (!n) return 0;
-        sessions[i].last_tick = st.tick;
-        memcpy(sessions[i].previous, f, sizeof *f);
-        *out = packet;
-        return (int)n + 16;
-    }
-    if (!sessions[i].session_id) return 0;
-    if (!explicit_snapshots && sim_tick > snap_tick) room_snapshot_capture();
-    if (!snap_tick || snap_tick <= sessions[i].joined_after_tick || snap_tick == sessions[i].last_tick) return 0;
-    {
-        uint32 wire_slot = i + 1u;
-        const NetFrame *cur = &history_frames[history_head];
-        uint32 base_tick = sessions[i].last_tick;
-        const NetFrame *base = NULL;
-        uint32 header[4] = { DELVE_SCHEMA, wire_slot, snap_tick, (uint32)sizeof(NetFrame) };
-        uint32 payload_len = 0;
+    uint32 key = full_world ? WW_CHUNK_COUNT : center_cell;
+    uint64 t0;
+    static WwPackedGuest g_list[DELVE_PLAYERS];
+    static WwPackedEnemy e_list[ENEMY_MAX];
+    static WwPackedPickup p_list[PICKUP_MAX];
+    static WwPackedBolt b_list[128];
+    uint32 gn = 0u, en = 0u, pn = 0u, bn = 0u;
+    uint32 raw_len, wire_len;
+    int is_lz4 = 0;
+    const uint8 *src_ptr;
 
-        if (!cur->guests[wire_slot].id) return 0;
-        if (base_tick)
+    if (cell_blob_valid[key])
+    {
+        stats.cache_hits++;
+        *raw_len_out = cell_blob_raw_len[key];
+        *wire_len_out = cell_blob_wire_len[key];
+        *lz4_out = (int)cell_blob_lz4[key];
+        return cell_arena + cell_blob_off[key];
+    }
+
+    t0 = room_now_us();
+    stats.cache_misses++;
+    stats.encode_calls++;
+
+    if (full_world)
+    {
+        uint32 i;
+        for (i = 0u; i <= guest_limit && i < DELVE_PLAYERS; i++)
+            if (snap_frame->guests[i].id) g_list[gn++] = snap_guests[i];
+        for (i = 0u; i < snap_frame->enemy_count && i < ENEMY_MAX; i++)
+            e_list[en++] = snap_enemies[i];
+        for (i = 0u; i < snap_frame->pickup_count && i < PICKUP_MAX; i++)
+            p_list[pn++] = snap_pickups[i];
+        for (i = 0u; i < snap_frame->bolt_count && i < ARRAY_COUNT(snap_frame->bolts); i++)
+            b_list[bn++] = snap_bolts[i];
+    }
+    else
+    {
+        int32 pcx = (int32)(center_cell % WW_CHUNK_COLS);
+        int32 pcy = (int32)(center_cell / WW_CHUNK_COLS);
+        int32 cx0 = pcx - WW_AOI_RX, cx1 = pcx + WW_AOI_RX;
+        int32 cy0 = pcy - WW_AOI_RY, cy1 = pcy + WW_AOI_RY;
+        int32 cx, cy;
+        uint8 enemy_seen[ENEMY_MAX];
+        uint32 wi;
+
+        if (cx0 < 0) cx0 = 0;
+        if (cx1 >= (int32)WW_CHUNK_COLS) cx1 = (int32)WW_CHUNK_COLS - 1;
+        if (cy0 < 0) cy0 = 0;
+        if (cy1 >= (int32)WW_CHUNK_ROWS) cy1 = (int32)WW_CHUNK_ROWS - 1;
+        if (snap_warden_count) memset(enemy_seen, 0, sizeof enemy_seen);
+
+        for (cy = cy0; cy <= cy1; cy++)
         {
-            base = room_history_find(base_tick);
-            if (!base)
+            for (cx = cx0; cx <= cx1; cx++)
             {
-                stats.slow_resyncs++;
-                base_tick = 0;
+                uint32 cid = (uint32)cy * WW_CHUNK_COLS + (uint32)cx;
+                uint16 idx;
+                for (idx = cell_guest_head[cid]; idx != 0xFFFFu; idx = cell_guest_next[idx])
+                    g_list[gn++] = snap_guests[idx];
+                for (idx = cell_enemy_head[cid]; idx != 0xFFFFu; idx = cell_enemy_next[idx])
+                {
+                    e_list[en++] = snap_enemies[idx];
+                    if (snap_warden_count) enemy_seen[idx] = 1u;
+                }
+                for (idx = cell_pickup_head[cid]; idx != 0xFFFFu; idx = cell_pickup_next[idx])
+                    p_list[pn++] = snap_pickups[idx];
+                for (idx = cell_bolt_head[cid]; idx != 0xFFFFu; idx = cell_bolt_next[idx])
+                    b_list[bn++] = snap_bolts[idx];
             }
         }
-        memcpy(packet, header, sizeof header);
-        if (!base_tick)
+        /* Hollow Warden boss is always replicated worldwide for compass & boss bar. */
+        for (wi = 0u; wi < snap_warden_count; wi++)
         {
-            packet[16] = 0;
-            memcpy(packet + 17, cur, sizeof(NetFrame));
-            payload_len = (uint32)sizeof(NetFrame) + 1u;
-            stats.keyframes_sent++;
+            uint16 idx = snap_warden_indices[wi];
+            if (!enemy_seen[idx] && en < ENEMY_MAX) e_list[en++] = snap_enemies[idx];
+        }
+    }
+
+    raw_len = ww_write_entities_soa(blob_raw_scratch, WW_ENTITY_BLOB_MAX,
+                                    g_list, gn, e_list, en, p_list, pn, b_list, bn);
+    if (!raw_len) return NULL;
+    wire_len = raw_len;
+    src_ptr = blob_raw_scratch;
+
+    if ((configured_wire_flags & ROOM_WIRE_COMPRESS) && raw_len >= WW_COMPRESS_MIN)
+    {
+        uint32 lz = ww_lz4_compress(blob_lz4_scratch, raw_len, blob_raw_scratch, raw_len);
+        if (lz > 0u && lz + 8u < raw_len)
+        {
+            wire_len = lz;
+            src_ptr = blob_lz4_scratch;
+            is_lz4 = 1;
+        }
+    }
+
+    if (cell_arena_used + wire_len <= ROOM_CELL_ARENA_BYTES)
+    {
+        uint32 off = cell_arena_used;
+        memcpy(cell_arena + off, src_ptr, wire_len);
+        cell_arena_used += wire_len;
+        cell_blob_off[key] = off;
+        cell_blob_raw_len[key] = (uint16)raw_len;
+        cell_blob_wire_len[key] = (uint16)wire_len;
+        cell_blob_lz4[key] = (uint8)is_lz4;
+        cell_blob_valid[key] = 1u;
+        src_ptr = cell_arena + off;
+    }
+
+    stats.last_encode_us += (uint32)(room_now_us() - t0);
+    *raw_len_out = (uint16)raw_len;
+    *wire_len_out = (uint16)wire_len;
+    *lz4_out = is_lz4;
+    return src_ptr;
+}
+
+static void room_add_chunk_unique(uint16 *list, uint32 *count, uint8 *seen, uint32 cid)
+{
+    if (cid >= WW_CHUNK_COUNT || seen[cid]) return;
+    seen[cid] = 1u;
+    list[(*count)++] = (uint16)cid;
+}
+
+/* Upstream UDP mode encoder: emits the exact same web_wire v3 packet from a native host NetFrame. */
+static int room_frame_upstream(unsigned i, const void **out)
+{
+    MsStats st;
+    const NetFrame *f;
+    RoomSession *sess = &sessions[i];
+    int need_reset, need_globals, full_world, is_lz4 = 0;
+    uint16 flags = 0u, total_players = 0u;
+    uint32 slot, k, gn = 0u, en = 0u, pn = 0u, bn = 0u, raw_len, wire_len;
+    uint32 cand_count = 0u, chunk_count = 0u, edit_count = 0u, actual_chunks = 0u;
+    uint16 cand_chunks[WW_CHUNK_COUNT];
+    uint8 cand_seen[WW_CHUNK_COUNT];
+    uint16 emit_chunks[WW_CHUNK_COUNT];
+    uint32 emit_edits[256];
+    static WwPackedGuest ug[DELVE_PLAYERS];
+    static WwPackedEnemy ue[ENEMY_MAX];
+    static WwPackedPickup up[PICKUP_MAX];
+    static WwPackedBolt ub[128];
+    const uint8 *blob_ptr;
+    WwWriter w;
+    int32 pcx, pcy;
+
+    if (!sess->peer) return 0;
+    st = ms_stats(sess->peer);
+    f = ms_latest(sess->peer);
+    if (st.full) return -1;
+    if (!f || !st.slot || st.tick == sess->last_tick || !f->guests[st.slot].id) return 0;
+
+    slot = st.slot;
+    need_reset = (sess->last_tick == 0u) || (sess->epoch_sent != f->epoch);
+    full_world = (sess->full_world != 0u) || ((configured_wire_flags & ROOM_WIRE_SPATIAL) == 0u);
+    if (need_reset)
+    {
+        memset(sess->chunk_rev_sent, 0, sizeof sess->chunk_rev_sent);
+        need_globals = 1;
+    }
+    else
+    {
+        RoomGlobalsDigest g0, g1;
+        room_globals_digest(&g0, sess->previous);
+        room_globals_digest(&g1, f);
+        need_globals = (memcmp(&g0, &g1, sizeof g0) != 0);
+    }
+
+    pcx = clamp_int32((int32)floorf(f->guests[slot].body.x) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_COLS - 1);
+    pcy = clamp_int32((int32)floorf(f->guests[slot].body.y) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_ROWS - 1);
+
+    for (k = 0u; k < DELVE_PLAYERS; k++)
+    {
+        if (!f->guests[k].id) continue;
+        total_players++;
+        if (!full_world)
+        {
+            int32 gcx = clamp_int32((int32)floorf(f->guests[k].body.x) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_COLS - 1);
+            int32 gcy = clamp_int32((int32)floorf(f->guests[k].body.y) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_ROWS - 1);
+            if (abs(gcx - pcx) > WW_AOI_RX || abs(gcy - pcy) > WW_AOI_RY) continue;
+        }
+        ww_pack_guest(&ug[gn++], (uint16)k, &f->guests[k]);
+    }
+    for (k = 0u; k < f->enemy_count && k < ENEMY_MAX; k++)
+    {
+        const Enemy *e = &f->enemies[k];
+        if (!full_world && e->kind != EK_WARDEN)
+        {
+            int32 ecx = clamp_int32((int32)floorf(e->x) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_COLS - 1);
+            int32 ecy = clamp_int32((int32)floorf(e->y) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_ROWS - 1);
+            if (abs(ecx - pcx) > WW_AOI_RX || abs(ecy - pcy) > WW_AOI_RY) continue;
+        }
+        ww_pack_enemy(&ue[en++], e);
+    }
+    for (k = 0u; k < f->pickup_count && k < PICKUP_MAX; k++)
+    {
+        const Pickup *p = &f->pickups[k];
+        if (!full_world)
+        {
+            int32 xcx = clamp_int32((int32)floorf(p->x) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_COLS - 1);
+            int32 xcy = clamp_int32((int32)floorf(p->y) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_ROWS - 1);
+            if (abs(xcx - pcx) > WW_AOI_RX || abs(xcy - pcy) > WW_AOI_RY) continue;
+        }
+        ww_pack_pickup(&up[pn++], p);
+    }
+    for (k = 0u; k < f->bolt_count && k < ARRAY_COUNT(f->bolts); k++)
+    {
+        const Bolt *b = &f->bolts[k];
+        if (!full_world)
+        {
+            int32 bcx = clamp_int32((int32)floorf(b->at.x) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_COLS - 1);
+            int32 bcy = clamp_int32((int32)floorf(b->at.y) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_ROWS - 1);
+            if (abs(bcx - pcx) > WW_AOI_RX || abs(bcy - pcy) > WW_AOI_RY) continue;
+        }
+        ww_pack_bolt(&ub[bn++], b);
+    }
+
+    raw_len = ww_write_entities_soa(blob_raw_scratch, WW_ENTITY_BLOB_MAX, ug, gn, ue, en, up, pn, ub, bn);
+    if (!raw_len) return 0;
+    wire_len = raw_len;
+    blob_ptr = blob_raw_scratch;
+    if ((configured_wire_flags & ROOM_WIRE_COMPRESS) && raw_len >= WW_COMPRESS_MIN)
+    {
+        uint32 lz = ww_lz4_compress(blob_lz4_scratch, raw_len, blob_raw_scratch, raw_len);
+        if (lz > 0u && lz + 8u < raw_len)
+        {
+            wire_len = lz;
+            blob_ptr = blob_lz4_scratch;
+            is_lz4 = 1;
+        }
+    }
+
+    memset(cand_seen, 0, sizeof cand_seen);
+    if (full_world)
+    {
+        for (k = 0u; k < WW_CHUNK_COUNT; k++) cand_chunks[cand_count++] = (uint16)k;
+    }
+    else
+    {
+        int32 cx, cy;
+        for (cy = pcy - WW_AOI_RY; cy <= pcy + WW_AOI_RY; cy++)
+            for (cx = pcx - WW_AOI_RX; cx <= pcx + WW_AOI_RX; cx++)
+                if (cx >= 0 && cx < (int32)WW_CHUNK_COLS && cy >= 0 && cy < (int32)WW_CHUNK_ROWS)
+                    room_add_chunk_unique(cand_chunks, &cand_count, cand_seen, (uint32)cy * WW_CHUNK_COLS + (uint32)cx);
+        room_add_chunk_unique(cand_chunks, &cand_count, cand_seen, ww_chunk_index(f->portal_x, f->portal_y));
+    }
+
+    for (k = 0u; k < cand_count; k++)
+    {
+        uint16 cid = cand_chunks[k];
+        if (!sess->chunk_rev_sent[cid])
+        {
+            emit_chunks[chunk_count++] = cid;
         }
         else
         {
-            unsigned k;
-            int found = -1;
-            for (k = 0; k < encode_cache_count; ++k)
-                if (encode_cache[k].base_tick == base_tick) { found = (int)k; break; }
-            if (found >= 0)
+            uint32 cx = cid % WW_CHUNK_COLS, cy = cid / WW_CHUNK_COLS;
+            uint32 x0 = cx * WW_CHUNK_SIZE, y0 = cy * WW_CHUNK_SIZE;
+            uint32 x1 = x0 + WW_CHUNK_SIZE > WORLD_WIDTH ? WORLD_WIDTH : x0 + WW_CHUNK_SIZE;
+            uint32 y1 = y0 + WW_CHUNK_SIZE > WORLD_HEIGHT ? WORLD_HEIGHT : y0 + WW_CHUNK_SIZE;
+            uint32 ty, tx, local_edits = 0u;
+            uint32 tmp_edits[16];
+            for (ty = y0; ty < y1 && local_edits <= 16u; ty++)
+                for (tx = x0; tx < x1 && local_edits <= 16u; tx++)
+                    if (f->tiles[ty][tx] != sess->previous->tiles[ty][tx])
+                    {
+                        if (local_edits < 16u)
+                            tmp_edits[local_edits] = ((ty * (uint32)WORLD_WIDTH + tx) << 4) | (uint32)(f->tiles[ty][tx] & 0x0Fu);
+                        local_edits++;
+                    }
+            if (local_edits > 16u || edit_count + local_edits > ARRAY_COUNT(emit_edits))
+                emit_chunks[chunk_count++] = cid;
+            else if (local_edits > 0u)
             {
-                RoomEncodeEntry *e = &encode_cache[found];
-                stats.cache_hits++;
-                if (e->is_raw)
+                memcpy(emit_edits + edit_count, tmp_edits, local_edits * sizeof(uint32));
+                edit_count += local_edits;
+            }
+        }
+    }
+
+    if (need_reset) flags |= WW_FLAG_RESET;
+    if (need_globals) flags |= WW_FLAG_GLOBALS;
+    if (is_lz4) flags |= WW_FLAG_ENT_LZ4;
+    ww_writer_init(&w, packet, WW_PACKET_MAX);
+    ww_put_u32(&w, DELVE_SCHEMA);
+    ww_put_u16(&w, (uint16)slot);
+    ww_put_u16(&w, flags);
+    ww_put_u32(&w, st.tick);
+    ww_put_u32(&w, f->epoch);
+    ww_put_u16(&w, total_players);
+    ww_put_f32(&w, f->run_time);
+    if (need_globals) ww_write_globals(&w, f);
+    if (need_reset) ww_write_surface(&w, f->surface_y);
+    ww_write_self(&w, &f->guests[slot]);
+
+    {
+        uint32 reserve = 2u + edit_count * 4u + 4u + wire_len;
+        uint32 cc_pos = w.pos;
+        uint8 rle_tmp[WW_CHUNK_RLE_MAX];
+        ww_put_u16(&w, 0u);
+        for (k = 0u; k < chunk_count; k++)
+        {
+            uint16 cid = emit_chunks[k];
+            uint32 rlen = ww_rle_encode_chunk(rle_tmp, sizeof rle_tmp, f->tiles, cid);
+            if (!rlen || w.pos + 4u + rlen + reserve > WW_PACKET_MAX) break;
+            ww_put_u16(&w, cid);
+            ww_put_u16(&w, (uint16)rlen);
+            ww_put_bytes(&w, rle_tmp, rlen);
+            actual_chunks++;
+        }
+        packet[cc_pos] = (uint8)(actual_chunks & 0xFFu);
+        packet[cc_pos + 1u] = (uint8)(actual_chunks >> 8);
+    }
+    ww_put_u16(&w, (uint16)edit_count);
+    for (k = 0u; k < edit_count; k++) ww_put_u32(&w, emit_edits[k]);
+    ww_put_u16(&w, (uint16)raw_len);
+    ww_put_u16(&w, (uint16)wire_len);
+    ww_put_bytes(&w, blob_ptr, wire_len);
+    if (w.overflow) return 0;
+
+    if (full_world && actual_chunks == chunk_count) packet[6] |= WW_FLAG_FULL_WORLD;
+    sess->last_tick = st.tick;
+    sess->epoch_sent = f->epoch;
+    /* Only advance terrain that reached this client. Other chunks may have
+       changed outside the AOI or been deferred by the packet budget. */
+    if (need_globals)
+        memcpy(sess->previous, f, offsetof(NetFrame, surface_y));
+    for (k = 0; k < actual_chunks; k++)
+    {
+        uint16 cid = emit_chunks[k];
+        uint32 x = (cid % WW_CHUNK_COLS) * WW_CHUNK_SIZE;
+        uint32 y = (cid / WW_CHUNK_COLS) * WW_CHUNK_SIZE;
+        uint32 end = y + WW_CHUNK_SIZE;
+        uint32 width = x + WW_CHUNK_SIZE > WORLD_WIDTH ? WORLD_WIDTH - x : WW_CHUNK_SIZE;
+        for (; y < end && y < WORLD_HEIGHT; y++)
+            memcpy(&sess->previous->tiles[y][x], &f->tiles[y][x], width);
+        sess->chunk_rev_sent[cid] = 1u;
+    }
+    for (k = 0; k < edit_count; k++)
+    {
+        uint32 index = emit_edits[k] >> 4;
+        sess->previous->tiles[index / WORLD_WIDTH][index % WORLD_WIDTH] = (uint8)(emit_edits[k] & 15u);
+    }
+    *out = packet;
+    return (int)w.pos;
+}
+
+/* The gateway calls this only when the previous send has drained. Ordered
+   delivery means every accepted packet advances the client's terrain chunk
+   revisions and global digest cleanly without baseline drift. */
+int room_frame(unsigned i, const void **out)
+{
+    RoomSession *sess;
+    uint32 wire_slot, center_cell, cand_count = 0u, chunk_count = 0u, edit_count = 0u, k;
+    int need_reset, need_globals, full_world, is_lz4 = 0;
+    uint16 flags = 0u, raw_len = 0u, wire_len = 0u;
+    uint16 cand_chunks[WW_CHUNK_COUNT];
+    uint8 cand_seen[WW_CHUNK_COUNT];
+    uint16 emit_chunks[WW_CHUNK_COUNT];
+    uint32 emit_edits[512];
+    const uint8 *blob_ptr;
+    WwWriter w;
+
+    if (!started || i >= guest_limit || !out) return 0;
+    if (!built_in) return room_frame_upstream(i, out);
+
+    sess = &sessions[i];
+    if (!sess->session_id) return 0;
+    if (!explicit_snapshots && sim_tick > snap_tick) room_snapshot_capture();
+    if (!snap_tick || snap_tick <= sess->joined_after_tick || snap_tick == sess->last_tick) return 0;
+
+    wire_slot = i + 1u;
+    if (!snap_frame->guests[wire_slot].id) return 0;
+
+    need_reset = (sess->last_tick == 0u) || (sess->epoch_sent != snap_frame->epoch);
+    full_world = (sess->full_world != 0u) || ((configured_wire_flags & ROOM_WIRE_SPATIAL) == 0u);
+    if (need_reset)
+    {
+        memset(sess->chunk_rev_sent, 0, sizeof sess->chunk_rev_sent);
+        need_globals = 1;
+    }
+    else
+    {
+        need_globals = (sess->globals_rev_sent != globals_rev);
+    }
+
+    center_cell = ww_chunk_index((int32)floorf(snap_frame->guests[wire_slot].body.x),
+                                 (int32)floorf(snap_frame->guests[wire_slot].body.y));
+    blob_ptr = room_entity_blob_get(center_cell, full_world, &raw_len, &wire_len, &is_lz4);
+    if (!blob_ptr) return 0;
+
+    /* Select candidate terrain chunks: either entire world or 7x5 AOI + 3 shrines + portal. */
+    memset(cand_seen, 0, sizeof cand_seen);
+    if (full_world)
+    {
+        for (k = 0u; k < WW_CHUNK_COUNT; k++) cand_chunks[cand_count++] = (uint16)k;
+    }
+    else
+    {
+        int32 pcx = (int32)(center_cell % WW_CHUNK_COLS);
+        int32 pcy = (int32)(center_cell / WW_CHUNK_COLS);
+        int32 cx, cy;
+        uint32 s;
+        for (cy = pcy - WW_AOI_RY; cy <= pcy + WW_AOI_RY; cy++)
+        {
+            if (cy < 0 || cy >= (int32)WW_CHUNK_ROWS) continue;
+            for (cx = pcx - WW_AOI_RX; cx <= pcx + WW_AOI_RX; cx++)
+            {
+                if (cx < 0 || cx >= (int32)WW_CHUNK_COLS) continue;
+                room_add_chunk_unique(cand_chunks, &cand_count, cand_seen, (uint32)cy * WW_CHUNK_COLS + (uint32)cx);
+            }
+        }
+        /* Always keep shrine chests and portal chunks synced for objective compass. */
+        for (s = 0u; s < 3u; s++)
+        {
+            Vector2 sh = shrine(&room, s);
+            room_add_chunk_unique(cand_chunks, &cand_count, cand_seen, ww_chunk_index((int32)sh.x, (int32)sh.y));
+        }
+        room_add_chunk_unique(cand_chunks, &cand_count, cand_seen,
+                              ww_chunk_index(snap_frame->portal_x, snap_frame->portal_y));
+    }
+
+    /* Decide per candidate chunk: skip (0 B), 4-byte tile edits, or shared cached RLE chunk. */
+    for (k = 0u; k < cand_count; k++)
+    {
+        uint16 cid = cand_chunks[k];
+        uint32 cur_rev = chunk_rev[cid];
+        uint32 sent_rev = sess->chunk_rev_sent[cid];
+        if (sent_rev == cur_rev) continue;
+        if (sent_rev == 0u || tile_edit_seq < sent_rev || tile_edit_seq - sent_rev > ROOM_TILE_DIFF_MAX)
+        {
+            emit_chunks[chunk_count++] = cid;
+            if (sent_rev != 0u) stats.slow_resyncs++;
+        }
+        else
+        {
+            uint32 seq;
+            uint32 local_edits[16];
+            uint32 local_n = 0u;
+            int too_many = 0;
+            for (seq = sent_rev + 1u; seq <= tile_edit_seq; seq++)
+            {
+                const RoomTileEdit *ed = &tile_log[seq % ROOM_TILE_LOG];
+                if (ed->seq != seq) { too_many = 1; break; }
+                if (ed->chunk_id != cid) continue;
+                if (local_n >= 16u || edit_count + local_n >= ARRAY_COUNT(emit_edits))
                 {
-                    packet[16] = 0;
-                    memcpy(packet + 17, cur, sizeof(NetFrame));
-                    payload_len = (uint32)sizeof(NetFrame) + 1u;
-                    stats.keyframes_sent++;
+                    too_many = 1;
+                    break;
                 }
-                else
-                {
-                    memcpy(packet + 16, e->bytes, e->length);
-                    payload_len = e->length;
-                    stats.deltas_sent++;
-                }
+                local_edits[local_n++] = ed->packed;
+            }
+            if (too_many)
+            {
+                emit_chunks[chunk_count++] = cid;
+                stats.slow_resyncs++;
             }
             else
             {
-                uint64 t0 = room_now_us();
-                uint32 n = ms_pack(NULL, packet + 16, sizeof(NetFrame) + 1u, cur, base, sizeof(NetFrame));
-                stats.last_encode_us += (uint32)(room_now_us() - t0);
-                stats.cache_misses++;
-                stats.encode_calls++;
-                if (!n) return 0;
-                payload_len = n;
-                if (packet[16] == 0)
+                if (local_n)
                 {
-                    unsigned slot_idx = encode_cache_count < ROOM_ENCODE_CACHE ? encode_cache_count++ : encode_cache_next;
-                    if (slot_idx == encode_cache_next && encode_cache_count == ROOM_ENCODE_CACHE)
-                        encode_cache_next = (encode_cache_next + 1u) % ROOM_ENCODE_CACHE;
-                    encode_cache[slot_idx].base_tick = base_tick;
-                    encode_cache[slot_idx].is_raw = 1;
-                    encode_cache[slot_idx].length = n;
-                    stats.keyframes_sent++;
+                    memcpy(emit_edits + edit_count, local_edits, local_n * sizeof(uint32));
+                    edit_count += local_n;
                 }
-                else
-                {
-                    if (n <= ROOM_DELTA_MAX)
-                    {
-                        unsigned slot_idx = encode_cache_count < ROOM_ENCODE_CACHE ? encode_cache_count++ : encode_cache_next;
-                        if (slot_idx == encode_cache_next && encode_cache_count == ROOM_ENCODE_CACHE)
-                            encode_cache_next = (encode_cache_next + 1u) % ROOM_ENCODE_CACHE;
-                        encode_cache[slot_idx].base_tick = base_tick;
-                        encode_cache[slot_idx].is_raw = 0;
-                        encode_cache[slot_idx].length = n;
-                        memcpy(encode_cache[slot_idx].bytes, packet + 16, n);
-                    }
-                    stats.deltas_sent++;
-                }
+                sess->chunk_rev_sent[cid] = cur_rev;
             }
         }
-        sessions[i].last_tick = snap_tick;
-        stats.frames_sent++;
-        *out = packet;
-        return (int)(payload_len + 16u);
     }
+
+    if (need_reset) flags |= WW_FLAG_RESET;
+    if (need_globals) flags |= WW_FLAG_GLOBALS;
+    if (is_lz4) flags |= WW_FLAG_ENT_LZ4;
+    ww_writer_init(&w, packet, WW_PACKET_MAX);
+    ww_put_u32(&w, DELVE_SCHEMA);
+    ww_put_u16(&w, (uint16)wire_slot);
+    ww_put_u16(&w, flags);
+    ww_put_u32(&w, snap_tick);
+    ww_put_u32(&w, snap_frame->epoch);
+    ww_put_u16(&w, snap_total_players);
+    ww_put_f32(&w, snap_frame->run_time);
+    if (need_globals) ww_write_globals(&w, snap_frame);
+    if (need_reset) ww_write_surface(&w, snap_frame->surface_y);
+    ww_write_self(&w, &snap_frame->guests[wire_slot]);
+
+    /* Write as many RLE chunks as fit while reserving space for edits + entity blob. */
+    {
+        uint32 reserve = 2u + edit_count * 4u + 4u + (uint32)wire_len;
+        uint32 cc_pos = w.pos;
+        uint32 actual_chunks = 0u;
+        ww_put_u16(&w, 0u);
+        for (k = 0u; k < chunk_count; k++)
+        {
+            uint16 cid = emit_chunks[k];
+            uint16 rlen = 0u;
+            const uint8 *rbytes = room_chunk_rle_get(cid, &rlen);
+            if (!rlen || w.pos + 4u + (uint32)rlen + reserve > WW_PACKET_MAX) break;
+            ww_put_u16(&w, cid);
+            ww_put_u16(&w, rlen);
+            ww_put_bytes(&w, rbytes, rlen);
+            sess->chunk_rev_sent[cid] = chunk_rev[cid];
+            actual_chunks++;
+        }
+        packet[cc_pos] = (uint8)(actual_chunks & 0xFFu);
+        packet[cc_pos + 1u] = (uint8)(actual_chunks >> 8);
+        if (full_world && actual_chunks == chunk_count) packet[6] |= WW_FLAG_FULL_WORLD;
+        stats.chunks_sent += actual_chunks;
+    }
+
+    ww_put_u16(&w, (uint16)edit_count);
+    for (k = 0u; k < edit_count; k++) ww_put_u32(&w, emit_edits[k]);
+    stats.tile_edits_sent += edit_count;
+
+    ww_put_u16(&w, raw_len);
+    ww_put_u16(&w, wire_len);
+    ww_put_bytes(&w, blob_ptr, wire_len);
+    if (w.overflow) return 0;
+
+    sess->last_tick = snap_tick;
+    sess->epoch_sent = snap_frame->epoch;
+    if (need_globals) sess->globals_rev_sent = globals_rev;
+
+    stats.frames_sent++;
+    if (need_reset) stats.keyframes_sent++;
+    else stats.deltas_sent++;
+    if (is_lz4) stats.compressed_blobs++;
+    stats.bytes_sent += w.pos;
+
+    *out = packet;
+    return (int)w.pos;
 }

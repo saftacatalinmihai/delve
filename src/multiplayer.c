@@ -274,6 +274,7 @@ static int network_receive(GameState *game, GameConfig *config)
     net->frame.epoch = f->epoch;
     net->count = 0;
     for (i = 0; i < DELVE_PLAYERS; i++) if (f->guests[i].id) net->count++;
+    if (stats.count > net->count) net->count = stats.count;
     if (!reset && f->seals > r->seals) sound_play(&game->sound,FX_ORE);
     if (!reset && f->gear != r->gear) sound_play(&game->sound,FX_FORGE);
     if (!reset && f->level > r->level) sound_play(&game->sound,FX_LEVEL);

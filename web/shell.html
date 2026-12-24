@@ -60,12 +60,12 @@
     if (leaveMine) leaveMine();
     try { e.source.postMessage({ type: 'delve-stopped' }, e.origin && e.origin !== 'null' ? e.origin : '*'); } catch {}
   });
-  Module.connectMine = (schema, size, slots) => {
+  Module.connectMine = (schema, maxPacket, slots) => {
     const panel = document.getElementById('join');
     const msg = panel.querySelector('span');
     const url = new URL('/play/delve/room', location.origin);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const m = Module.mine = {tick:0, slot:0, id:0, bytes:0, count:0, frame:new Uint8Array(size)};
+    const m = Module.mine = {tick:0, slot:0, id:0, bytes:0, count:0};
     let delay = 600, retry, watchdog, stopped = stopRequested;
     panel.hidden = false;
     function leave() {
@@ -84,6 +84,7 @@
       ws.onclose = e => {
         if (ws !== m.ws) return;
         clearInterval(watchdog);
+        if (Module._delve_web_reset) Module._delve_web_reset();
         m.tick = m.slot = m.id = m.count = 0;
         if (stopped) return;
         panel.hidden = false;
@@ -94,26 +95,11 @@
       ws.onmessage = e => {
         if (ws !== m.ws || stopped) return;
         const bytes = new Uint8Array(e.data);
-        if (bytes.length < 17 || bytes.length > size+17) return ws.close();
-        const [version,slot,tick,length] = new Uint32Array(e.data,0,4);
-        if (version !== schema || length !== size || !tick || !slot || slot >= slots) return ws.close();
-        if (bytes[16] === 0 && bytes.length === size+17) m.frame.set(bytes.subarray(17));
-        else if (bytes[16] === 2 && m.tick && slot === m.slot) {
-          // Marshal Stream 16-byte blocks, applied in WebSocket delivery order.
-          let end = 0;
-          for (let i=17; i<bytes.length;) {
-            if (i+2>bytes.length) return ws.close();
-            const at = (bytes[i] + bytes[i+1]*256)*16;
-            const n = Math.min(16,size-at);
-            i += 2;
-            if (at<end || n<=0 || i+n>bytes.length) return ws.close();
-            m.frame.set(bytes.subarray(i,i+n),at);
-            i += n;
-            end = at+n;
-          }
-        } else return ws.close();
-        m.tick = tick;
-        m.slot = slot;
+        if (bytes.length < 22 || bytes.length > maxPacket) return ws.close();
+        Module.delveRxBuf().set(bytes);
+        if (!Module._delve_web_rx(bytes.length)) return ws.close();
+        m.tick = Module._delve_web_tick();
+        m.slot = Module._delve_web_slot();
         m.bytes += bytes.length;
         seen = performance.now();
         delay = 600;

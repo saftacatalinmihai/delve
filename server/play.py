@@ -37,6 +37,11 @@ class RoomStats(c.Structure):
         ('save_failures', c.c_uint64),
         ('recovered_from_prev', c.c_uint32),
         ('last_save_us', c.c_uint32),
+        ('bytes_sent', c.c_uint64),
+        ('compressed_blobs', c.c_uint64),
+        ('chunks_sent', c.c_uint64),
+        ('tile_edits_sent', c.c_uint64),
+        ('wire_flags', c.c_uint32),
     ]
 
 
@@ -77,16 +82,22 @@ room.room_schema.restype = c.c_uint32
 room.room_input_size.restype = c.c_uint32
 room.room_limit.restype = c.c_uint32
 room.room_max_limit.restype = c.c_uint32
+room.room_wire_flags.restype = c.c_uint32
 room.room_set_limit.argtypes = [c.c_uint]
 room.room_set_limit.restype = c.c_int
+room.room_set_wire_flags.argtypes = [c.c_uint32]
+room.room_set_wire_flags.restype = c.c_int
+room.room_set_session_full.argtypes = [c.c_uint, c.c_int]
+room.room_set_session_full.restype = c.c_int
 room.room_set_save_path.argtypes = [c.c_char_p]
 room.room_set_save_path.restype = c.c_int
 room.room_set_save_interval.argtypes = [c.c_double]
 room.room_set_save_interval.restype = c.c_int
 room.room_save_now.argtypes = []
 room.room_save_now.restype = c.c_int
-room.room_export_save_from_frame.argtypes = [c.c_char_p, c.c_void_p, c.c_uint32]
-room.room_export_save_from_frame.restype = c.c_int
+room.room_export_frame.argtypes = []
+room.room_export_frame.restype = c.c_void_p
+room.room_frame_size.restype = c.c_uint32
 room.room_start.argtypes = [c.c_char_p, c.c_ushort, c.c_int]
 room.room_start.restype = c.c_int
 room.room_stop.argtypes = []
@@ -104,6 +115,7 @@ room.room_command.restype = c.c_int
 room.room_stats.argtypes = [c.POINTER(RoomStats)]
 room.room_stats.restype = None
 protocol = 'delve-' + str(room.room_schema())
+export_protocol = f'delve-export-{room.room_schema()}-{room.room_frame_size()}'
 input_size = room.room_input_size()
 clients = {}
 active_ws = set()
@@ -168,6 +180,11 @@ def _write_metrics(path):
         'save_failures': st.save_failures,
         'recovered_from_prev': st.recovered_from_prev,
         'last_save_us': st.last_save_us,
+        'bytes_sent': st.bytes_sent,
+        'compressed_blobs': st.compressed_blobs,
+        'chunks_sent': st.chunks_sent,
+        'tile_edits_sent': st.tile_edits_sent,
+        'wire_flags': st.wire_flags,
         'sim_us_p50': _pct(metrics['sim_us'], 0.50),
         'sim_us_p95': _pct(metrics['sim_us'], 0.95),
         'sim_us_p99': _pct(metrics['sim_us'], 0.99),
@@ -291,7 +308,9 @@ async def snapshots(ws, slot, signal):
                 return
             if n:
                 # Copy before yielding: the C scratch buffer is shared.
-                await asyncio.wait_for(ws.send_bytes(c.string_at(out, n)), 4)
+                payload = c.string_at(out, n)
+                async with asyncio.timeout(4):
+                    await ws.send_bytes(payload)
                 last = monotonic()
             elif monotonic() - last > 6:
                 if metrics is not None:
@@ -314,7 +333,13 @@ async def join(request):
         if metrics is not None:
             metrics['origin_rejects'] += 1
         raise web.HTTPForbidden()
-    if request.headers.get('Sec-WebSocket-Protocol') != protocol:
+    requested = request.headers.get('Sec-WebSocket-Protocol')
+    if requested == export_protocol:
+        if (not _is_loopback(request.remote) or not _is_loopback(request.url.host) or
+                request.headers.get('X-Delve-Export') != '1' or
+                any(h in request.headers for h in ('Forwarded', 'X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP'))):
+            raise web.HTTPForbidden()
+    elif requested != protocol:
         raise web.HTTPBadRequest(text='Refresh Delve to match the server.')
 
     ip = _client_ip(request)
@@ -351,18 +376,26 @@ async def join(request):
     slot = -1
     writer = None
     try:
-        ws = web.WebSocketResponse(protocols=[protocol], max_msg_size=input_size + 1,
+        ws = web.WebSocketResponse(protocols=[requested], max_msg_size=input_size + 1,
                                    heartbeat=15, compress=False, receive_timeout=30)
         await ws.prepare(request)
         active_ws.add(ws)
+        if requested == export_protocol:
+            frame = room.room_export_frame()
+            if not frame:
+                await ws.close(code=1008, message=b'Built-in rooms only')
+            else:
+                await ws.send_bytes(c.string_at(frame, room.room_frame_size()))
+                await ws.close()
+            return ws
         if request.transport is not None:
             request.transport.set_write_buffer_limits(high=65536, low=16384)
             sock = request.transport.get_extra_info('socket')
             if sock is not None:
                 try:
-                    # One keyframe (~380 KiB) fits without user-space buffering spikes,
-                    # while still bounding per-socket memory and triggering backpressure.
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                    # Spatial joins are ~3-5 KiB; 128 KiB bounds per-socket memory
+                    # while leaving generous burst headroom and triggering backpressure.
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
                 except OSError:
                     pass
         slot = room.room_join()
@@ -371,6 +404,9 @@ async def join(request):
                 metrics['full_rejects'] += 1
             await ws.close(code=1013, message=b'Mine full')
             return ws
+        if (request.query.get('full') == '1' and _is_loopback(request.remote) and
+                not request.headers.get('CF-Connecting-IP')):
+            room.room_set_session_full(slot, 1)
         clients[slot] = signal = asyncio.Event()
         writer = asyncio.create_task(snapshots(ws, slot, signal))
         try:
@@ -502,11 +538,16 @@ if __name__ == '__main__':
     parser.add_argument('--save-interval', type=float, default=5.0,
                         help='seconds between periodic checkpoints while players are active (0.1..3600, default 5.0)')
     parser.add_argument('--upstream', help='trusted LAN Delve host IPv4:port instead of built-in room')
+    parser.add_argument('--wire-flags', type=int, default=None,
+                        help='bitmask: 1=spatial AOI, 2=selective LZ4 (default 3=both)')
     parser.add_argument('--stats', help='write JSON timing/encode/CPU metrics to this path on exit')
     args = parser.parse_args()
     if args.limit is not None:
         if not room.room_set_limit(args.limit):
             parser.error(f'--limit must be between 1 and {room.room_max_limit()}')
+    if args.wire_flags is not None:
+        if not room.room_set_wire_flags(args.wire_flags):
+            parser.error('--wire-flags must be 0..3 (1=spatial, 2=compress)')
     if args.max_per_ip < 0:
         parser.error('--max-per-ip must be >= 0')
     if args.save and args.upstream:

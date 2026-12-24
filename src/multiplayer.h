@@ -1,6 +1,6 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
 #define DELVE_PLAYERS MS_SLOTS
-#define DELVE_SCHEMA 0x444c5602u
+#define DELVE_SCHEMA 0x444c5603u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 

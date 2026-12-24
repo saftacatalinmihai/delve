@@ -86,7 +86,7 @@ WEB_LDFLAGS   := -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728
 
 web: $(WEB)/index.html
 
-$(WEB)/index.html: src/browser_stream.h src/multiplayer.c src/multiplayer.h $(STREAM)/marshal_stream.h src/web_main.c src/game.c src/game_hot_api.h src/interface.h src/sky.h src/sound.h $(VENDOR)/marshal_raylib_ui.h web/shell.html $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB)
+$(WEB)/index.html: src/browser_stream.h src/web_wire.h src/multiplayer.c src/multiplayer.h $(STREAM)/marshal_stream.h src/web_main.c src/game.c src/game_hot_api.h src/interface.h src/sky.h src/sound.h $(VENDOR)/marshal_raylib_ui.h web/shell.html $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB)
 	$(EMCC) -std=gnu99 $(WEB_CFLAGS) -w -isystem $(VENDOR) -Isrc src/web_main.c src/game.c $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB) $(WEB_LDFLAGS) -o $@
 
 $(WEB_OBJ)/%.o: $(VENDOR)/%.c | $(WEB_OBJ)
@@ -112,7 +112,7 @@ serve: web
 $(BUILD)/multiplayer_test: tests/multiplayer.c src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) $< $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,--wrap=recvfrom -o $@ -lraylib -lm -lzstd
 
-$(BUILD)/room_test: tests/room_test.c server/room.c src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(MARSHAL_OBJS) $(STREAM_LIB)
+$(BUILD)/room_test: tests/room_test.c server/room.c src/web_wire.h src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) $(STREAM_LIB) -o $@ -lraylib -lpthread -lm -lzstd
 
 test: $(BUILD)/multiplayer_test $(BUILD)/room_test
@@ -129,7 +129,7 @@ $(OBJ)/pic/%.o: $(VENDOR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(VENDOR_CFLAGS) -fPIC -c $< -o $@
 room: $(BUILD)/room.so
-$(BUILD)/room.so: server/room.c src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(STREAM)/udp.c $(STREAM)/codec.c $(STREAM)/marshal_stream.h $(STREAM)/codec.h $(ROOM_OBJS) | $(BUILD)
+$(BUILD)/room.so: server/room.c src/web_wire.h src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(STREAM)/udp.c $(STREAM)/codec.c $(STREAM)/marshal_stream.h $(STREAM)/codec.h $(ROOM_OBJS) | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -fPIC -shared -DMS_LOOPBACK_HOST server/room.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-z,defs -o $@.tmp -lraylib -lpthread -lm -lzstd && mv $@.tmp $@
 
 online: room $(BUILD)/Delve.html
