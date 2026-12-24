@@ -42,7 +42,7 @@
 <body>
 <div id="loading">DELVE&nbsp;&nbsp;loading…</div>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
-<div id="join" role="status" hidden><span>Joining the mine…</span><a href="?solo">Play solo instead</a></div>
+<div id="join" role="status" hidden><span>Joining the mine…</span><a id="join-refresh" href="" hidden>Refresh Delve</a><a href="?solo">Play solo instead</a></div>
 <script>
   var Module = {
     canvas: document.getElementById('canvas'),
@@ -63,10 +63,14 @@
   Module.connectMine = (schema, maxPacket, slots) => {
     const panel = document.getElementById('join');
     const msg = panel.querySelector('span');
+    const refreshLink = document.getElementById('join-refresh');
+    if (refreshLink) refreshLink.onclick = e => { e.preventDefault(); location.reload(); };
     const url = new URL('/play/delve/room', location.origin);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const expectedProto = 'delve-' + schema;
+    const reloadKey = 'delveReloadSchema';
     const m = Module.mine = {tick:0, slot:0, id:0, bytes:0, count:0};
-    let delay = 600, retry, watchdog, stopped = stopRequested;
+    let delay = 600, retry, watchdog, stopped = stopRequested, lastProbe = 0, lastInfo = null;
     panel.hidden = false;
     function leave() {
       stopped = true;
@@ -75,22 +79,123 @@
       if (m.ws) m.ws.close();
     }
     leaveMine = leave;
+    function schedule(minDelay, maxDelay) {
+      if (stopped) return;
+      clearTimeout(retry);
+      const wait = minDelay + Math.random() * Math.max(0, maxDelay - minDelay);
+      retry = setTimeout(connect, wait);
+    }
+    async function probeReason() {
+      const now = performance.now();
+      if (lastInfo && now - lastProbe < 2500) return lastInfo;
+      lastProbe = now;
+      // Diagnosis is optional. Bound both the response and JSON body wait.
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2000);
+      try {
+        const res = await fetch('/healthz', { cache: 'no-store', signal: controller.signal });
+        if (res.status === 429) {
+          lastInfo = { kind: 'busy', retryAfter: Number(res.headers.get('Retry-After')) || 5 };
+          return lastInfo;
+        }
+        if (!res.ok) { lastInfo = { kind: 'offline' }; return lastInfo; }
+        const h = await res.json();
+        if (h.schema && h.schema !== expectedProto) {
+          lastInfo = { kind: 'mismatch', schema: h.schema };
+          return lastInfo;
+        }
+        if (typeof h.players === 'number' && typeof h.limit === 'number' && h.players >= h.limit) {
+          lastInfo = { kind: 'full', players: h.players, limit: h.limit };
+          return lastInfo;
+        }
+        if (h.ip_full) {
+          lastInfo = { kind: 'ip_full', maxPerIp: h.max_per_ip || 4 };
+          return lastInfo;
+        }
+        lastInfo = { kind: 'busy' };
+        return lastInfo;
+      } catch {
+        lastInfo = { kind: 'offline' };
+        return lastInfo;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
     function connect() {
       if (stopped) return;
-      const ws = m.ws = new WebSocket(url, 'delve-' + schema);
+      const ws = m.ws = new WebSocket(url, expectedProto);
       ws.binaryType = 'arraybuffer';
-      let seen = performance.now();
+      let seen = performance.now(), opened = false;
+      ws.onopen = () => { opened = true; lastInfo = null; seen = performance.now(); };
       watchdog = setInterval(() => { if (performance.now()-seen > 7500) ws.close(); }, 1500);
-      ws.onclose = e => {
+      ws.onclose = async e => {
         if (ws !== m.ws) return;
         clearInterval(watchdog);
         if (Module._delve_web_reset) Module._delve_web_reset();
         m.tick = m.slot = m.id = m.count = 0;
         if (stopped) return;
         panel.hidden = false;
-        msg.textContent = e.code === 1013 ? 'Mine full. Retrying…' : 'Reconnecting to the mine…';
-        retry = setTimeout(connect, delay + Math.random()*250);
-        delay = Math.min(12000, delay*2);
+        if (refreshLink) refreshLink.hidden = true;
+        if (e.code === 1013) {
+          msg.textContent = 'Mine full. Waiting for a slot…';
+          const d = delay;
+          delay = Math.min(12000, delay * 1.7);
+          schedule(d * 0.5, d * 1.25);
+          return;
+        }
+        if (e.code === 1001) {
+          msg.textContent = 'Mine restarting. Reconnecting…';
+          delay = 1500;
+          schedule(1000, 5000);
+          return;
+        }
+        if (!opened) {
+          const info = await probeReason();
+          if (stopped || ws !== m.ws) return;
+          if (info && info.kind === 'mismatch') {
+            let canReload = false;
+            try {
+              if (sessionStorage.getItem(reloadKey) !== info.schema) {
+                sessionStorage.setItem(reloadKey, info.schema);
+                canReload = true;
+              }
+            } catch {}
+            if (canReload) {
+              msg.textContent = 'Delve updated. Reloading…';
+              location.reload();
+              return;
+            }
+            msg.textContent = 'Delve updated. Refresh this page to join.';
+            if (refreshLink) refreshLink.hidden = false;
+            return;
+          }
+          if (info && info.kind === 'full') {
+            msg.textContent = `Mine full (${info.players}/${info.limit}). Waiting for a slot…`;
+            const d = Math.max(delay, 1200);
+            delay = Math.min(12000, d * 1.7);
+            schedule(d * 0.5, d * 1.25);
+            return;
+          }
+          if (info && info.kind === 'ip_full') {
+            msg.textContent = `Network limit reached (${info.maxPerIp} per network). Waiting…`;
+            delay = Math.min(12000, Math.max(delay, 3000) * 1.5);
+            schedule(delay * 0.6, delay * 1.2);
+            return;
+          }
+          if (info && info.kind === 'busy') {
+            msg.textContent = 'Mine busy. Retrying shortly…';
+            const d = Math.max(delay, info.retryAfter ? info.retryAfter * 1000 : 1200);
+            delay = Math.min(10000, d * 1.6);
+            schedule(info.retryAfter ? d : d * 0.5, d * 1.25);
+            return;
+          }
+          msg.textContent = 'Cannot reach the mine. Retrying…';
+        } else {
+          msg.textContent = 'Reconnecting to the mine…';
+        }
+        const d = delay;
+        delay = Math.min(12000, delay * 1.7);
+        schedule(d * 0.5, d * 1.25);
       };
       ws.onmessage = e => {
         if (ws !== m.ws || stopped) return;
@@ -98,11 +203,16 @@
         if (bytes.length < 22 || bytes.length > maxPacket) return ws.close();
         Module.delveRxBuf().set(bytes);
         if (!Module._delve_web_rx(bytes.length)) return ws.close();
+        if (m.bytes === 0) {
+          try { sessionStorage.removeItem(reloadKey); } catch {}
+          if (refreshLink) refreshLink.hidden = true;
+        }
         m.tick = Module._delve_web_tick();
         m.slot = Module._delve_web_slot();
         m.bytes += bytes.length;
         seen = performance.now();
         delay = 600;
+        lastInfo = null;
       };
     }
     Module.delveStop = async () => leave();

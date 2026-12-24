@@ -114,6 +114,18 @@ room.room_command.argtypes = [c.c_uint, c.c_char_p, c.c_uint, c.c_double]
 room.room_command.restype = c.c_int
 room.room_stats.argtypes = [c.POINTER(RoomStats)]
 room.room_stats.restype = None
+class _ClientConn:
+    """Per-guest gateway connection state for snapshot waking and stalled-send detection."""
+    __slots__ = ('ws', 'transport', 'signal', 'sending_since', 'timed_out')
+
+    def __init__(self, ws, transport, signal):
+        self.ws = ws
+        self.transport = transport
+        self.signal = signal
+        self.sending_since = 0.0
+        self.timed_out = False
+
+
 protocol = 'delve-' + str(room.room_schema())
 export_protocol = f'delve-export-{room.room_schema()}-{room.room_frame_size()}'
 input_size = room.room_input_size()
@@ -268,8 +280,19 @@ async def simulation():
                 if st.active_sessions:
                     metrics['capture_us'].append(st.last_capture_us)
                     had_snapshot = True
-            for signal in list(clients.values()):
-                signal.set()
+            for conn in list(clients.values()):
+                conn.signal.set()
+        if tick % 15 == 0 and clients:
+            for conn in list(clients.values()):
+                if conn.sending_since and now - conn.sending_since > 4.0:
+                    conn.timed_out = True
+                    conn.sending_since = 0.0
+                    if metrics is not None:
+                        metrics['send_timeouts'] += 1
+                    if conn.transport is not None:
+                        conn.transport.abort()
+                    else:
+                        asyncio.create_task(conn.ws.close())
         if metrics is not None and clients:
             metrics['tick_wall_us'].append((monotonic() - now) * 1e6)
         due = max(now - .05, due + 1/60)
@@ -295,7 +318,9 @@ async def run_room(app):
         room.room_stop()
 
 
-async def snapshots(ws, slot, signal):
+async def snapshots(conn, slot):
+    ws = conn.ws
+    signal = conn.signal
     out = c.c_void_p()
     last = monotonic()
     try:
@@ -309,8 +334,9 @@ async def snapshots(ws, slot, signal):
             if n:
                 # Copy before yielding: the C scratch buffer is shared.
                 payload = c.string_at(out, n)
-                async with asyncio.timeout(4):
-                    await ws.send_bytes(payload)
+                conn.sending_since = monotonic()
+                await ws.send_bytes(payload)
+                conn.sending_since = 0.0
                 last = monotonic()
             elif monotonic() - last > 6:
                 if metrics is not None:
@@ -318,13 +344,15 @@ async def snapshots(ws, slot, signal):
                 await ws.close(code=1011, message=b'Host unavailable')
                 return
     except TimeoutError:
-        if metrics is not None:
+        if metrics is not None and not conn.timed_out:
             metrics['send_timeouts'] += 1
         await ws.close()
     except ConnectionError:
-        if metrics is not None:
+        if metrics is not None and not conn.timed_out:
             metrics['send_errors'] += 1
         await ws.close()
+    finally:
+        conn.sending_since = 0.0
 
 
 async def join(request):
@@ -377,7 +405,7 @@ async def join(request):
     writer = None
     try:
         ws = web.WebSocketResponse(protocols=[requested], max_msg_size=input_size + 1,
-                                   heartbeat=15, compress=False, receive_timeout=30)
+                                   heartbeat=15, compress=False)
         await ws.prepare(request)
         active_ws.add(ws)
         if requested == export_protocol:
@@ -407,8 +435,9 @@ async def join(request):
         if (request.query.get('full') == '1' and _is_loopback(request.remote) and
                 not request.headers.get('CF-Connecting-IP')):
             room.room_set_session_full(slot, 1)
-        clients[slot] = signal = asyncio.Event()
-        writer = asyncio.create_task(snapshots(ws, slot, signal))
+        conn = _ClientConn(ws, request.transport, asyncio.Event())
+        clients[slot] = conn
+        writer = asyncio.create_task(snapshots(conn, slot))
         try:
             start, packets = monotonic(), 0
             async for message in ws:
@@ -473,10 +502,13 @@ async def healthz(request):
         raise web.HTTPTooManyRequests(headers={'Retry-After': '5', 'Cache-Control': 'no-store'})
     st = RoomStats()
     room.room_stats(c.byref(st))
+    max_per_ip = request.app[max_per_ip_key]
     payload = {
         'ok': True,
         'players': len(clients),
         'limit': int(room.room_limit()),
+        'max_per_ip': int(max_per_ip),
+        'ip_full': bool(max_per_ip > 0 and ip_conns.get(ip, 0) >= max_per_ip),
         'schema': protocol,
         'persistent': bool(request.app.get(save_path_key)),
         'saves_written': int(st.saves_written),
@@ -595,13 +627,14 @@ if __name__ == '__main__':
     app.router.add_get('/play/delve/', play)
     app.router.add_get('/', play)
     app.router.add_get('/healthz', healthz)
+    listen_backlog = max(512, int(room.room_limit()) * 2)
     print(
         f'Delve gateway ready on http://{args.bind}:{args.port}/ '
-        f'(limit={room.room_limit()}, max_per_ip={args.max_per_ip}, '
+        f'(limit={room.room_limit()}, max_per_ip={args.max_per_ip}, backlog={listen_backlog}, '
         f'trust_cf_ip={args.trust_cf_ip}, origins={sorted(allowed_origins)}, '
         f'save={save_path_resolved or "memory-only"}, '
         f'etag={html_asset["etag"]}, html_gz={len(html_asset["gzip"])}B)',
         file=sys.stderr,
         flush=True,
     )
-    web.run_app(app, host=args.bind, port=args.port, access_log=None, shutdown_timeout=2)
+    web.run_app(app, host=args.bind, port=args.port, access_log=None, shutdown_timeout=2, backlog=listen_backlog)

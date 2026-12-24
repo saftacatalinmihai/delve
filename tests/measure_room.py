@@ -542,6 +542,7 @@ def run_tier(n, limit, warmup, duration, scenario, verify, peaceful, min_free_mi
         'join_bytes_avg': round(stats.mean(join_bytes), 1) if join_bytes else 0.0,
         'join_ms_p50': round(pct(join_ms, 0.50), 1),
         'join_ms_p95': round(pct(join_ms, 0.95), 1),
+        'join_ms_p99': round(pct(join_ms, 0.99), 1),
         'lz4_pct': round(lz4_frames * 100.0 / max(1, total_rx_frames), 1),
         'rss_mib': round(rss_mib, 1),
         'server_sockets': server_sockets,
