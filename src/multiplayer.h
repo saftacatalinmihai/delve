@@ -1,19 +1,23 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
 #define DELVE_PLAYERS MS_SLOTS
-#define DELVE_SCHEMA 0x444c5601u
+#define DELVE_SCHEMA 0x444c5602u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 
 typedef struct {
     uint32 sequence, jump; /* sequence of the latest jump press, repeated until the next */
     Vector2 aim;
-    uint8 left, right, held, use, place, slot, reserved[2];
+    uint8 left, right, held, use, place, slot, speed, weapon;
+    uint32 action_tick; /* Repeat one-shot actions until the next edge. */
+    uint8 actions, recipe, reserved[2];
 } Command;
 
 typedef struct {
     Player body;
     Tool tool;
     uint32 id, processed;
+    float dash_time, dash_cooldown, slash_time;
+    uint8 jumped, reserved[3];
 } Guest;
 
 /* Only gameplay data crosses the network. The allocation tables, crash
@@ -22,6 +26,8 @@ typedef struct {
     Guest guests[DELVE_PLAYERS];
     Enemy enemies[ENEMY_MAX];
     Pickup pickups[PICKUP_MAX];
+    Bolt bolts[128];
+    uint32 bolt_count, level, xp, seals, gear, tonics, wardens;
     uint32 inventory[ITEM_COUNT];
     uint32 epoch, seed, floor, gold, kills, enemy_count, pickup_count;
     int32 portal_x, portal_y, max_health;
@@ -40,8 +46,13 @@ typedef struct {
     Command inputs[INPUT_HISTORY];
     uint32 sequence, jump, applied, local, count;
     float accumulator, blend;
-    int jump_pressed;
+    int jump_pressed, dedicated;
+    uint32 action_tick;
+    uint8 pending_actions, pending_recipe, actions, recipe;
     double rate_time;
     uint64 last_bytes;
     float rate;
 } Multiplayer;
+
+enum { ACT_DASH=1, ACT_DRINK=2 };
+enum { NET_FIRE=3, NET_DIG_DOWN=4, NET_BOW=5 };

@@ -33,11 +33,16 @@
     color: #c8b6ff; font: 600 18px/1.4 ui-monospace, Menlo, monospace; letter-spacing: 0.2em;
     pointer-events: none;
   }
+  #join { position:fixed; z-index:2; inset:0; display:grid; place-content:center; gap:20px;
+    text-align:center; color:#fff2cd; background:#0d1325; font: bold 16px monospace; }
+  #join[hidden] {display:none}
+  #join a {color:#67f0c7; padding:14px}
 </style>
 </head>
 <body>
 <div id="loading">DELVE&nbsp;&nbsp;loading…</div>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="join" role="status" hidden><span>Joining the mine…</span><a href="?solo">Play solo instead</a></div>
 <script>
   var Module = {
     canvas: document.getElementById('canvas'),
@@ -45,8 +50,121 @@
     printErr: function (text) { console.warn(text); },
     onRuntimeInitialized: function () { document.getElementById('loading').remove(); },
   };
+  // The host is chosen by the publisher, never by a visitor's query string.
+  Module.online = /^https?:$/.test(location.protocol) && !new URLSearchParams(location.search).has('solo');
+  let stopRequested = false;
+  let leaveMine = null;
+  addEventListener('message', e => {
+    if (!Module.online || e.source !== window.parent || !e.data || e.data.type !== 'delve-stop') return;
+    stopRequested = true;
+    if (leaveMine) leaveMine();
+    try { e.source.postMessage({ type: 'delve-stopped' }, e.origin && e.origin !== 'null' ? e.origin : '*'); } catch {}
+  });
+  Module.connectMine = (schema, size, slots) => {
+    const panel = document.getElementById('join');
+    const msg = panel.querySelector('span');
+    const url = new URL('/play/delve/room', location.origin);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const m = Module.mine = {tick:0, slot:0, id:0, bytes:0, count:0, frame:new Uint8Array(size)};
+    let delay = 600, retry, watchdog, stopped = stopRequested;
+    panel.hidden = false;
+    function leave() {
+      stopped = true;
+      clearTimeout(retry);
+      clearInterval(watchdog);
+      if (m.ws) m.ws.close();
+    }
+    leaveMine = leave;
+    function connect() {
+      if (stopped) return;
+      const ws = m.ws = new WebSocket(url, 'delve-' + schema);
+      ws.binaryType = 'arraybuffer';
+      let seen = performance.now();
+      watchdog = setInterval(() => { if (performance.now()-seen > 7500) ws.close(); }, 1500);
+      ws.onclose = e => {
+        if (ws !== m.ws) return;
+        clearInterval(watchdog);
+        m.tick = m.slot = m.id = m.count = 0;
+        if (stopped) return;
+        panel.hidden = false;
+        msg.textContent = e.code === 1013 ? 'Mine full. Retrying…' : 'Reconnecting to the mine…';
+        retry = setTimeout(connect, delay + Math.random()*250);
+        delay = Math.min(12000, delay*2);
+      };
+      ws.onmessage = e => {
+        if (ws !== m.ws || stopped) return;
+        const bytes = new Uint8Array(e.data);
+        if (bytes.length < 17 || bytes.length > size+17) return ws.close();
+        const [version,slot,tick,length] = new Uint32Array(e.data,0,4);
+        if (version !== schema || length !== size || !tick || !slot || slot >= slots) return ws.close();
+        if (bytes[16] === 0 && bytes.length === size+17) m.frame.set(bytes.subarray(17));
+        else if (bytes[16] === 2 && m.tick && slot === m.slot) {
+          // Marshal Stream 16-byte blocks, applied in WebSocket delivery order.
+          let end = 0;
+          for (let i=17; i<bytes.length;) {
+            if (i+2>bytes.length) return ws.close();
+            const at = (bytes[i] + bytes[i+1]*256)*16;
+            const n = Math.min(16,size-at);
+            i += 2;
+            if (at<end || n<=0 || i+n>bytes.length) return ws.close();
+            m.frame.set(bytes.subarray(i,i+n),at);
+            i += n;
+            end = at+n;
+          }
+        } else return ws.close();
+        m.tick = tick;
+        m.slot = slot;
+        m.bytes += bytes.length;
+        seen = performance.now();
+        delay = 600;
+      };
+    }
+    Module.delveStop = async () => leave();
+    addEventListener('pagehide',leave);
+    addEventListener('pageshow',e => { if (e.persisted) location.reload(); });
+    connect();
+  };
   /* keyboard focus for desktop browsers; stop the page from scrolling on touch */
-  window.addEventListener('pointerdown', function () { Module.canvas.focus(); });
+  window.addEventListener('pointerdown', function (event) {
+    Module.canvas.focus();
+    /* A whole tap can land between two WebGL frames. Remember the leading edge. */
+    if (!event.isPrimary && event.pointerType === 'touch' && event.button === 0) {
+      Module.delveSecond = [event.clientX, event.clientY];
+    }
+    if (event.isPrimary && event.button === 0) {
+      Module.delvePress = event.pointerType === 'touch' ? 2 : 1;
+      Module.delveX = event.clientX;
+      Module.delveY = event.clientY;
+    }
+  });
+  // Preserve where each thumb started and its live canvas-relative position, even
+  // if it drags far outside the pad or canvas, or if the browser recycles Touch objects.
+  Module.delveFingers = new Map();
+  function touchPoint(t) {
+    const r = Module.canvas.getBoundingClientRect();
+    return { x: t.clientX - r.left, y: t.clientY - r.top, w: r.width, h: r.height };
+  }
+  window.addEventListener('touchstart', function (event) {
+    for (const t of event.changedTouches) {
+      const p = touchPoint(t);
+      Module.delveFingers.set(t.identifier | 0, { sx: p.x, sy: p.y, x: p.x, y: p.y, w: p.w, h: p.h });
+    }
+  }, true);
+  window.addEventListener('touchmove', function (event) {
+    for (const t of event.touches) {
+      const f = Module.delveFingers.get(t.identifier | 0);
+      if (!f) continue;
+      const p = touchPoint(t);
+      f.x = p.x; f.y = p.y; f.w = p.w; f.h = p.h;
+    }
+  }, true);
+  function lift(event) {
+    if (event.type === 'touchcancel') Module.delveSecond = null;
+    for (const t of event.changedTouches) Module.delveFingers.delete(t.identifier | 0);
+  }
+  window.addEventListener('touchend', lift, true);
+  window.addEventListener('touchcancel', lift, true);
+  window.addEventListener('blur', function () { Module.delveFingers.clear(); Module.delvePress = 0; Module.delveSecond = null; });
   document.addEventListener('touchmove', function (event) { event.preventDefault(); }, { passive: false });
   document.addEventListener('gesturestart', function (event) { event.preventDefault(); });
 </script>

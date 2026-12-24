@@ -109,6 +109,8 @@ static void connect_test(GameConfig *config)
         {
             assert(network_receive(&client,&local));
             assert(client.net.local == 1 && client.net.count == 2);
+            assert(client.run->level == host.run->level && client.run->tonics == host.run->tonics);
+            assert(client.run->seals == host.run->seals && client.run->gear == host.run->gear);
             assert(!memcmp(host.tiles,client.tiles,sizeof(NetFrame)-offsetof(NetFrame,tiles)));
             assert(!memcmp(&host.net.frame.guests[1].body,client.player,sizeof(Player)));
             if (t == 7) start = client.player->x;

@@ -36,7 +36,9 @@ int main(void)
     int height = EM_ASM_INT({ return window.innerHeight; });
 
     /* Resizable: raylib's web backend then follows the browser window (and phone rotation). */
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
+    /* Pixel art is already point-sampled. Multisampling the entire WebGL canvas
+       can starve the browser's audio queue on software and mobile GPUs. */
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(width > 0 ? width : 1280, height > 0 ? height : 720, "Delve");
     SetExitKey(KEY_NULL);
 
@@ -52,6 +54,8 @@ int main(void)
     }
 
     EM_ASM({
+        // Shared runs live on the host. Do not mount or flush a visitor's solo files.
+        if (Module.online) { Module.delveSaveReady = 1; return; }
         Module.delveSaveReady = 0;
         try {
             FS.mkdir('/save');

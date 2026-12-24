@@ -29,10 +29,10 @@
 #include "game_hot_api.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include "marshal_stream.h"
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
 #else
-#include "marshal_stream.h"
 #include <fcntl.h>      /* the saved run is a mapped file (section 9) */
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -58,9 +58,14 @@
 #define ARRAY_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
 #define GAME_MAGIC    0x44454C03u   /* "DEL" + version: bump the last byte when a field changes meaning but not size */
 #define CONFIG_FILE   "delve_config.marshal"
-#define SAVE_FILE     "delve_save.marshal"
-#define SNAPSHOT_FILE "delve_save.snapshot.marshal"   /* desktop: an atomic copy of the save, every save_interval */
-#define SAVE_VERSION  3u            /* bump when a saved member changes meaning; older saves are then ignored */
+#if defined(DELVE_TEST_RUN)
+#define SAVE_FILE     "gameplay_test.marshal"
+#define SNAPSHOT_FILE "gameplay_test.snapshot.marshal"
+#else
+#define SAVE_FILE     "delve_echoes.marshal"
+#define SNAPSHOT_FILE "delve_echoes.snapshot.marshal"   /* desktop: an atomic copy of the save, every save_interval */
+#endif
+#define SAVE_VERSION  4u            /* bump when a saved member changes meaning; older saves are then ignored */
 
 static int32 clamp_int32(int32 value, int32 low, int32 high)
 {
@@ -249,10 +254,10 @@ typedef struct {
     float sky_color[3];
     float camera_zoom;
     int32 show_debug;
+    float music_volume, sfx_volume;
+    int32 mute;
     float save_interval;
-#if !defined(__EMSCRIPTEN__)
     int32 predict_moves, smooth_guests, player_tags;
-#endif
 } GameConfig;
 
 typedef enum {
@@ -295,11 +300,12 @@ static const ConfigField CONFIG_FIELDS[] = {
     { "sky_color",         CONFIG_RGB,     CONFIG_AT(sky_color),         { 0.42f, 0.66f, 0.93f }, 0.0f,   1.0f, "Sky color" },
     { "camera_zoom",       CONFIG_REAL32,  CONFIG_AT(camera_zoom),       { 2.0f },               1.0f,   5.0f, "Camera zoom (mouse wheel)" },
     { "show_debug",        CONFIG_BOOLEAN, CONFIG_AT(show_debug),        { 0.0f },               0.0f,   1.0f, "Boxes, jump arc, light region" },
-#if !defined(__EMSCRIPTEN__)
     { "predict_moves", CONFIG_BOOLEAN, CONFIG_AT(predict_moves), { 1 }, 0, 1, "Predict local movement while connected to a host" },
     { "smooth_guests", CONFIG_BOOLEAN, CONFIG_AT(smooth_guests), { 1 }, 0, 1, "Interpolate other players on a guest" },
     { "player_tags", CONFIG_BOOLEAN, CONFIG_AT(player_tags), { 1 }, 0, 1, "Show player numbers above other miners" },
-#endif
+    { "music_volume",      CONFIG_REAL32,  CONFIG_AT(music_volume),      { 0.63f },              0.0f,   1.0f, "Score volume" },
+    { "sfx_volume",        CONFIG_REAL32,  CONFIG_AT(sfx_volume),        { 0.78f },              0.0f,   1.0f, "Sound effect volume" },
+    { "mute",              CONFIG_BOOLEAN, CONFIG_AT(mute),              { 0.0f },               0.0f,   1.0f, "Mute both channels (V)" },
     { "save_interval",     CONFIG_REAL32,  CONFIG_AT(save_interval),     { 1.0f },               0.1f,  30.0f, "Seconds between snapshots (desktop) or saves (browsers) of the run" },
 };
 #define CONFIG_FIELD_COUNT (sizeof(CONFIG_FIELDS) / sizeof(CONFIG_FIELDS[0]))
@@ -450,6 +456,8 @@ static const float DIFFICULTY_SPAWN_SCALE[DIFFICULTY_COUNT]  = { 0.6f, 1.0f, 1.5
 static const float DIFFICULTY_HEALTH_SCALE[DIFFICULTY_COUNT] = { 0.75f, 1.0f, 1.4f };
 static const int32 DIFFICULTY_DAMAGE[DIFFICULTY_COUNT]       = { 1, 1, 2 };
 
+#include "sound.h"
+
 /* ============================================================================
  * 3. Game data
  * ============================================================================ */
@@ -469,6 +477,7 @@ typedef enum {
     TK_TORCH,
     TK_BEDROCK,
     TK_PORTAL,
+    TK_CACHE,
     TK_COUNT
 } TileKind;
 
@@ -503,6 +512,7 @@ static const TileInfo TILE_INFO[TK_COUNT] = {
     { "Torch",   { 255, 196,  92, 255 }, 0, 0.05f, 1.00f, { 255, 178, 100, 255 }, TK_TORCH,   0 },
     { "Bedrock", {  38,  34,  44, 255 }, 1, 0.00f, 0.00f, {   0,   0,   0,   0 }, TK_AIR,     0 },
     { "Portal",  { 168,  92, 255, 255 }, 0, 0.00f, 0.95f, { 170, 100, 255, 255 }, TK_AIR,     0 },
+    { "Sun chest",{ 255, 188, 58, 255 }, 0, 0.45f, 0.92f, { 255, 185,  76, 255 }, TK_AIR,     0 },
 };
 
 #define HOTBAR_COUNT 4u
@@ -549,6 +559,8 @@ enum {
 typedef enum {
     EK_SLIME,
     EK_BAT,
+    EK_WISP,
+    EK_WARDEN,
     EK_COUNT
 } EnemyKind;
 
@@ -562,6 +574,8 @@ typedef struct {
 static const EnemyInfo ENEMY_INFO[EK_COUNT] = {
     { 1.0f, 0.75f, 6, {  80, 200, 110, 220 } },    /* EK_SLIME */
     { 0.8f, 0.60f, 4, { 130,  90, 160, 255 } },    /* EK_BAT */
+    { 0.9f, 0.90f, 7, { 255, 115, 68, 255 } },      /* EK_WISP */
+    { 2.4f, 2.6f, 76, { 175, 103, 255, 255 } },     /* EK_WARDEN */
 };
 
 /* Enemy, Pickup and Player live inside the save's Marshal handle (section 9),
@@ -627,6 +641,19 @@ typedef enum {
     DM_JUMP_APEX
 } DragMode;
 
+enum { BLADE, BOW, PRISM, WEAPON_COUNT };
+static const char *const WEAPON_NAMES[] = { "Dawnblade", "Longbow", "Prism rod" };
+enum { DRILL, EDGE, TWIN, ROD, WINGS, TONIC, TORCHES, RECIPE_COUNT };
+#define GEAR(i) (1u << (i))
+
+typedef struct {
+    Vector2 at, velocity;
+    float life;
+    int32 damage;
+    uint8 kind;
+} Bolt;
+#define HOSTILE 3u
+
 /* Everything about the run that is not an array: lives in the save handle. */
 typedef struct {
     uint64 checksum;                 /* snapshots only: snapshot_checksum of the file with this field zero */
@@ -653,6 +680,13 @@ typedef struct {
     uint8  clean_exit;               /* set as the game closes, after everything is on disk; cleared on open */
     uint8  frame_open;               /* set while a frame changes the run; a crash that leaves it set left the frame half applied */
     uint8  reserved[3];              /* explicit tail padding: the uint64s make the struct 8-aligned */
+    uint32 level;
+    uint32 xp;
+    uint32 seals;
+    uint32 weapon;
+    uint32 gear;
+    uint32 tonics;
+    uint32 wardens;
 } RunState;
 
 /* The host's player stays in the original Marshal save. Guests are transient.
@@ -663,9 +697,7 @@ typedef struct {
     uint32 slot;
 } Tool;
 
-#if !defined(__EMSCRIPTEN__)
 #include "multiplayer.h"
-#endif
 
 #define SAVE_BUFFER_BYTES  (768u * 1024u)
 
@@ -674,9 +706,7 @@ typedef struct {
     uint32   layout_size;        /* sizeof(GameState) when initialized: a layout change forces a fresh game */
     uint32   cosmetic_rng;
     int      predicting;
-#if !defined(__EMSCRIPTEN__)
     Multiplayer net;
-#endif
     const MarshalHandleHeader *ensured_config;   /* config handle and reload that config_ensure_members last ran for */
     int32    ensured_reload;
 
@@ -719,6 +749,18 @@ typedef struct {
     float    ambient_timer;
     Vector2  scarf[SCARF_POINTS];                      /* tiles; [0] is tied to the neck */
 
+    Soundscape sound;
+    Bolt bolts[128];
+    uint32 bolt_count;
+    float dash_time, dash_cooldown;
+    uint8 jumped;
+    float slash_time;
+    float impact_time;
+    uint8 title, forge_open, show_map, wait_release;
+    int32 recipe;
+    char notice[96];
+    float notice_time;
+
     /* GPU art: baked by art_bake, again after every hot reload so art edits show live */
     uint8     art_ready;
     int32     art_reload;
@@ -727,10 +769,19 @@ typedef struct {
     Color     art_pixels[ATLAS_WIDTH * ATLAS_HEIGHT];  /* CPU scratch for baking */
     Color     light_pixels[LIGHT_MAX_W * LIGHT_MAX_H];
     Color     minimap_pixels[WORLD_WIDTH * WORLD_HEIGHT];
+    int32     stick_enemy;       /* live index, never serialized; -1 when not targeting */
+    uint32    stick_weapon;      /* actual attack, including the automatic bow */
+    Vector2   combat_direction;
+    float     mine_delay;        /* don't break the floor just as a target dies */
 } GameState;
 
 /* Compile-time check: GameState must fit in the block the host allocates. */
 typedef char game_state_fits_in_game_memory[(sizeof(GameState) <= GAME_MEMORY_SIZE) ? 1 : -1];
+
+static int network_active(const GameState *game)
+{
+    return game->net.stream != NULL || game->net.dedicated != 0;
+}
 
 /* ============================================================================
  * 4. World generation
@@ -776,6 +827,16 @@ static void world_circle_carve(GameState *game, float center_x, float center_y, 
     }
 }
 
+/* The same seed locates the three shrines for generation, compass and boss AI. */
+static Vector2 shrine(const GameState *game, uint32 index)
+{
+    int32 side = (game->run->run_seed ^ game->run->floor) & 1u ? 1 : -1;
+    int32 x = WORLD_WIDTH/2;
+    if (index == 0) return vector2_make(x + 3, game->surface_y[x + 3] - 1);
+    if (index == 1) return vector2_make(x + side * 4, game->surface_y[x] + 15);
+    return vector2_make(x - side * 6, game->surface_y[x] + 44);
+}
+
 static void world_generate(GameState *game, const GameConfig *config)
 {
     uint32 seed, rng, i, count, steps, step;
@@ -794,6 +855,11 @@ static void world_generate(GameState *game, const GameConfig *config)
         surface = 80 + (int32)(n * (24.0f + config->surface_roughness * 130.0f) + hills * config->surface_roughness * 14.0f);
         game->surface_y[x] = clamp_int32(surface, 30, 150);
     }
+
+    /* A first-run lesson in both directions: clear shot left, sun chest right. */
+    int entrance_left = WORLD_WIDTH/2 - (game->run->floor == 1 ? 8 : 4);
+    for (x = entrance_left; x <= WORLD_WIDTH/2 + 4; x++)
+        game->surface_y[x] = game->surface_y[WORLD_WIDTH/2];
 
     /* 2. Layers: air, grass, dirt, stone. */
     for (x = 0; x < WORLD_WIDTH; x++)
@@ -874,6 +940,7 @@ static void world_generate(GameState *game, const GameConfig *config)
     for (x = 4; x < WORLD_WIDTH - 4; x++)
     {
         surface = game->surface_y[x];
+        if (abs(x - WORLD_WIDTH/2) < 6) continue;
         if (rng_float(&rng) > config->tree_density * 0.14f) continue;
         if (game->tiles[surface][x] != TK_GRASS) continue;
         if (game->surface_y[x - 1] != surface || game->surface_y[x + 1] != surface) continue;
@@ -914,10 +981,39 @@ static void world_generate(GameState *game, const GameConfig *config)
         world_tile_set(game, game->run->portal_x + 1, y, TK_PORTAL);
     }
 
-    /* 9. Clear the spawn point of trees. */
-    for (x = WORLD_WIDTH / 2 - 3; x <= WORLD_WIDTH / 2 + 3; x++)
+    /* 9. Clear the spawn point of trees. Tunnels can cut through the level
+       ground we made earlier; keep a short, mineable roof over them here. */
+    for (x = entrance_left; x <= WORLD_WIDTH / 2 + 3; x++)
     {
-        for (y = 0; y < game->surface_y[x]; y++) world_tile_set(game, x, y, TK_AIR);
+        surface = game->surface_y[x];
+        for (y = 0; y < surface; y++) world_tile_set(game, x, y, TK_AIR);
+        if (game->run->floor == 1)
+            for (y = surface; y < surface + 3; y++)
+                if (world_tile_get(game,x,y) == TK_AIR)
+                    world_tile_set(game,x,y,y == surface ? TK_GRASS : TK_DIRT);
+    }
+    /* 10. A short set of waypoints into the dark, independent of cave density. */
+    for (i = 0; i < 3; i++)
+    {
+        Vector2 site = shrine(game, i);
+        int32 cx = (int32)site.x, cy = (int32)site.y;
+        int32 width = i == 2 ? 13 : 6, roof = i == 2 ? 9 : 5;
+        if (i > 0)
+        {
+            for (x = cx-width; x <= cx+width; x++)
+            {
+                for (y = cy-roof; y <= cy; y++) world_tile_set(game, x, y, TK_AIR);
+                world_tile_set(game, x, cy+1, TK_PLANK);
+                if (abs(x-cx) == width-1)
+                {
+                    for (y = cy-roof; y <= cy; y++) world_tile_set(game, x, y, TK_TRUNK);
+                    world_tile_set(game, x, cy-2, TK_TORCH);
+                }
+                if (abs(x-cx) <= 2) world_tile_set(game, x, cy+2, i == 1 ? TK_IRON : TK_CRYSTAL);
+                if (i == 2 && abs(x-cx) >= 5 && abs(x-cx) <= 8) world_tile_set(game, x, cy-3, TK_PLANK);
+            }
+        }
+        world_tile_set(game, cx, cy, TK_CACHE);
     }
 }
 
@@ -1071,6 +1167,107 @@ static void player_heal(Player *player, int32 amount, int32 max_health)
     player->health = clamp_int32(player->health + amount, 0, max_health);
 }
 
+static void announce(GameState *game, const char *message)
+{
+    snprintf(game->notice, sizeof(game->notice), "%s", message);
+    game->notice_time = 2.6f;
+}
+
+static uint32 level_cost(const RunState *run)
+{
+    return 12u + 6u * run->level;
+}
+
+static int32 health_limit(const RunState *run, const GameConfig *config)
+{
+    return config->max_health + (int32)run->level - 1;
+}
+
+#define LEVEL_CAP 20u
+static void gain_xp(GameState *game, uint32 amount)
+{
+    RunState *run = game->run;
+    if (run->level == LEVEL_CAP) return;
+    run->xp += amount;
+    while (run->level < LEVEL_CAP && run->xp >= level_cost(run))
+    {
+        run->xp -= level_cost(run);
+        sound_play(&game->sound, FX_LEVEL);
+        run->level++;
+        game->player->health++;
+        Vector2 center = player_center(game->player);
+        particle_burst(game, center.x, center.y, color_make(125, 255, 227, 255), 32u, 10.0f);
+        announce(game, TextFormat("LEVEL %u    +1 heart%s", run->level, run->level % 2 == 0 ? "   +1 damage" : ""));
+    }
+    if (run->level == LEVEL_CAP) run->xp = 0u;
+}
+
+typedef struct {
+    const char *name, *effect;
+    uint8 ore, count, gold;
+} Recipe;
+
+static const Recipe RECIPES[RECIPE_COUNT] = {
+    { "Copper drill", "Mine 2.2x faster",        TK_COPPER, 3,  4 },
+    { "Sunsteel",     "+4 blade damage",         TK_IRON,   2,  6 },
+    { "Twinstring",   "Shoot paired arrows",     TK_IRON,   3, 10 },
+    { "Prism rod",    "Seek with three sparks",  TK_CRYSTAL,2, 16 },
+    { "Sky boots",    "Jump again in the air",   TK_COPPER, 3,  8 },
+    { "Rose tonic",   "Drink to mend 5 HP",      TK_AIR,    0, 10 },
+    { "Torch kit",    "Pack eight lights",       TK_PLANK,  2,  0 },
+};
+
+static int can_forge(const RunState *r, uint32 item)
+{
+    const Recipe *recipe = &RECIPES[item];
+    return !(r->gear & GEAR(item)) && r->gold >= recipe->gold && r->inventory[recipe->ore] >= recipe->count;
+}
+
+static int forge(GameState *game, uint32 item)
+{
+    RunState *r = game->run;
+    const Recipe *recipe = &RECIPES[item];
+    if (!can_forge(r,item))
+    {
+        if (r->gear & GEAR(item)) announce(game,"Already equipped");
+        else if (r->inventory[recipe->ore] < recipe->count)
+            announce(game,TextFormat("Need %u more %s",recipe->count-r->inventory[recipe->ore],TILE_INFO[recipe->ore].name));
+        else announce(game,TextFormat("Need %u more gold",recipe->gold-r->gold));
+        return 0;
+    }
+    if (game->net.local)
+    {
+        game->net.pending_recipe = (uint8)(item+1);
+        return 1;
+    }
+    sound_play(&game->sound, FX_FORGE);
+    r->gold -= recipe->gold;
+    r->inventory[recipe->ore] -= recipe->count;
+    if (item == TONIC) r->tonics++;
+    else if (item == TORCHES) r->inventory[TK_TORCH] += 8;
+    else r->gear |= GEAR(item);
+    if (item == ROD) r->weapon = PRISM;
+    if (item == TWIN) r->weapon = BOW;
+    if (item == EDGE) r->weapon = BLADE;
+    announce(game, TextFormat("Forged: %s",recipe->name));
+    return 1;
+}
+
+static void drink(GameState *game, const GameConfig *config)
+{
+    int32 limit = health_limit(game->run,config);
+    if (!game->run->tonics) announce(game,"Out of tonics    Brew more in the forge");
+    else if (game->player->health >= limit) announce(game,"Already at full health");
+    else
+    {
+        sound_play(&game->sound, FX_HEAL);
+        game->run->tonics--;
+        player_heal(game->player,5,limit);
+        particle_burst(game,game->player->x,game->player->y, PINK,20,6);
+        announce(game,"Rose tonic    Health restored");
+    }
+}
+
 static void player_reset_at_spawn(GameState *game, Player *player, uint32 slot)
 {
     int32 spawn_x = WORLD_WIDTH / 2;
@@ -1091,12 +1288,11 @@ static void player_reset_at_spawn(GameState *game, Player *player, uint32 slot)
     player->walk_phase = 0.0f;
     player->on_ground = 0;
     player->facing_left = 0;
-#if !defined(__EMSCRIPTEN__)
-    if (game->net.stream && slot)
+    if (network_active(game) && slot && !(game->net.dedicated && slot == 1))
     {
         /* Spread guests along the cleared ledge when there is room. */
         static const int32 offsets[] = { 2, -2, 1, -1, 3, -3 };
-        int32 x = spawn_x + offsets[(slot-1) % ARRAY_COUNT(offsets)];
+        int32 x = spawn_x + offsets[(slot-1-game->net.dedicated) % ARRAY_COUNT(offsets)];
         float y = (float)game->surface_y[x] - player->height - 0.01f;
         if (!world_box_overlaps_solid(game,x+0.1f,y,player->width,player->height))
         {
@@ -1104,7 +1300,6 @@ static void player_reset_at_spawn(GameState *game, Player *player, uint32 slot)
             player->y = y;
         }
     }
-#endif
     if (player == game->player)
         for (i = 0; i < SCARF_POINTS; i++) game->scarf[i] = vector2_make(player->x + player->width * 0.5f, player->y + 0.55f + (float)i * 0.25f);
 }
@@ -1115,12 +1310,19 @@ static uint32 game_score(const GameState *game)
 }
 
 /* Builds the current floor and puts the player at its entrance. */
+static void stick_clear(GameState *game)
+{
+    game->stick_enemy = -1;
+    game->stick_weapon = BLADE;
+    game->combat_direction = vector2_make(0,0);
+    game->mine_delay = 0;
+}
+
 static void floor_enter(GameState *game, const GameConfig *config)
 {
     int32 x, y;
     world_generate(game, config);
-#if !defined(__EMSCRIPTEN__)
-    if (game->net.stream)
+    if (network_active(game))
     {
         uint32 slot;
         game->net.frame.epoch++;
@@ -1134,18 +1336,39 @@ static void floor_enter(GameState *game, const GameConfig *config)
             g->tool.x = g->tool.y = -1;
         }
     }
-#endif
     for (y = 0; y < WORLD_HEIGHT; y++)
         for (x = 0; x < WORLD_WIDTH; x++) game->explored[y][x] = 0;
     game->minimap_timer = 0.0f;
     player_reset_at_spawn(game, game->player, 0);
     game->run->enemy_count = 0;
+    stick_clear(game);
     game->run->pickup_count = 0;
     game->particle_count = 0;
     game->run->mine_x = -1;
     game->run->mine_y = -1;
     game->run->mine_progress = 0.0f;
-    game->run->spawn_timer = 4.0f;
+    game->bolt_count = 0;
+    game->dash_time = game->dash_cooldown = 0;
+    game->jumped = 0;
+    game->slash_time = 0.0f;
+    game->impact_time = 0.0f;
+    game->notice_time = 0.0f;
+    game->run->seals = 0u;
+    game->run->spawn_timer = 3.0f;
+    /* A visible first encounter, not a random wait for an off-screen spawn. */
+    if (config->enemy_cap && config->enemy_spawn_rate > 0)
+    {
+        Enemy *e = &game->enemies[game->run->enemy_count++];
+        e->kind = EK_SLIME;
+        e->width = ENEMY_INFO[e->kind].width;
+        e->height = ENEMY_INFO[e->kind].height;
+        e->x = WORLD_WIDTH/2 - (game->run->floor == 1 ? 7 : 9);
+        e->y = game->surface_y[(int32)e->x] - 1;
+        e->health = 4 + (int32)game->run->floor*2;
+        e->vx = e->vy = e->hurt_timer = e->phase = 0;
+        e->on_ground = 0;
+        e->hop_timer = 3;
+    }
     game->drag_mode = DM_NONE;
     game->camera.target = Vector2Scale(player_center(game->player), TILE_PIXELS);
 }
@@ -1157,6 +1380,14 @@ static void run_start(GameState *game, const GameConfig *config)
     else game->run->run_seed = rng_next(&game->run->rng_state) % 100000u;
     game->run->mode = GM_PLAYING;
     game->run->floor = 1u;
+    game->run->weapon = BLADE;
+    game->run->gear = 0;
+    game->run->tonics = 2;
+    game->run->wardens = 0;
+    game->run->show_help = 0;
+    game->forge_open = 0;
+    game->run->level = 1u;
+    game->run->xp = 0u;
     game->run->gold = 0u;
     game->run->kills = 0u;
     game->run->run_time = 0.0f;
@@ -1174,9 +1405,7 @@ static void game_state_init(GameState *game, const GameConfig *config)
 {
     game->cosmetic_rng = 1234567;
     game->predicting = 0;
-#if !defined(__EMSCRIPTEN__)
     memset(&game->net, 0, sizeof game->net);
-#endif
     game->magic = GAME_MAGIC;
     game->layout_size = (uint32)sizeof(GameState);
     game->ensured_config = NULL;
@@ -1205,9 +1434,18 @@ static void game_state_init(GameState *game, const GameConfig *config)
     game->ambient_timer = 0.0f;
     game->art_ready = 0;    /* textures of an older layout (if any) leak once; the GPU objects are tiny */
     game->art_reload = -1;
+    /* Audio is initialized only by the windowed app, never by headless tests. */
+    game->title = 1;
+    game->forge_open = game->show_map = game->wait_release = 0;
+    game->recipe = 0;
+#if defined(__EMSCRIPTEN__)
+    game->touch_mode = EM_ASM_INT({ return matchMedia('(pointer:coarse)').matches ? 1 : 0; });
+#else
     game->touch_mode = 0;
+#endif
     game->touch_held = 0u;
     game->touch_held_world = 0;
+    stick_clear(game);
     game->minimap_timer = 0.0f;
     game->game_save_timer = 0.0f;
     game->save_milliseconds = 0.0f;
@@ -1217,6 +1455,7 @@ static void player_damage(GameState *game, Player *player, int32 amount, float f
 {
     if (game->predicting) return;
     if (player->invulnerable_timer > 0.0f || game->run->mode != GM_PLAYING || amount <= 0) return;
+    sound_play(&game->sound, FX_HURT);
     player->health -= amount;
     player->invulnerable_timer = 0.9f;
     Vector2 center = player_center(player);
@@ -1231,19 +1470,30 @@ static void player_damage(GameState *game, Player *player, int32 amount, float f
     if (player->health <= 0)
     {
         player->health = 0;
-#if !defined(__EMSCRIPTEN__)
-        if (game->net.stream) return; /* co-op respawns after the simulation step */
-#endif
+        if (network_active(game)) return; /* co-op respawns after the simulation step */
+        sound_play(&game->sound, FX_DEATH);
         game->run->mode = GM_DEAD;
         if (game_score(game) > game->run->best_score) game->run->best_score = game_score(game);
     }
 }
 
 typedef struct {
-    float move_x;        /* -1, 0 or 1 */
+    float move_x;        /* signed fraction of running speed */
     int   jump_pressed;
     int   jump_held;
 } PlayerInput;
+
+static void dash(GameState *game, float direction)
+{
+    if (game->dash_cooldown > 0) return;
+    Player *p = game->player;
+    if (direction == 0) direction = p->facing_left ? -1 : 1;
+    p->vx = 28.0f * direction;
+    p->invulnerable_timer = fmaxf(.24f, p->invulnerable_timer);
+    sound_play(&game->sound, FX_DASH);
+    game->dash_time = .13f;
+    game->dash_cooldown = 1.15f;
+}
 
 static void player_update(GameState *game, Player *player, const GameConfig *config, PlayerInput input, float dt)
 {
@@ -1253,8 +1503,12 @@ static void player_update(GameState *game, Player *player, const GameConfig *con
 
     player->coyote_timer = player->on_ground ? 0.1f : fmaxf(0.0f,player->coyote_timer - dt);
     player->jump_buffer_timer = input.jump_pressed ? 0.12f : fmaxf(0.0f,player->jump_buffer_timer - dt);
-    if (player->jump_buffer_timer > 0.0f && player->coyote_timer > 0.0f)
+    if (player->on_ground) game->jumped = 0;
+    int air_jump = (game->run->gear & GEAR(WINGS)) && !game->jumped && input.jump_pressed;
+    if (player->jump_buffer_timer > 0.0f && (player->coyote_timer > 0.0f || air_jump))
     {
+        if (player->coyote_timer <= 0.0f) game->jumped = 1;
+        if (!game->predicting) sound_play(&game->sound, FX_JUMP);
         player->vy = -config->jump_speed;
         player->squash = -0.22f;
         dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 4u, 2.0f);
@@ -1272,11 +1526,22 @@ static void player_update(GameState *game, Player *player, const GameConfig *con
     if (!input.jump_held && player->vy < 0.0f) player->vy += config->gravity * 1.6f * dt;    /* short hop on release */
     if (player->vy > 48.0f) player->vy = 48.0f;
 
+    game->dash_cooldown = fmaxf(0,game->dash_cooldown - dt);
+    if (game->dash_time > 0)
+    {
+        game->dash_time -= dt;
+        player->vy = 0;
+        player->vx = signf(player->vx) * 28;
+        particle_emit(game, player->x+.4f, player->y+.9f, -player->vx*.2f, 0, .22f, .32f, SKYBLUE, PF_GLOW | PF_FLOAT);
+        if (game->dash_time <= 0) player->vx = signf(player->vx)*config->move_speed;
+    }
+
     fall_speed = player->vy;
     hits = world_box_move(game, &player->x, &player->y, player->width, player->height, player->vx * dt, player->vy * dt);
 
     if (hits & MOVE_HIT_X)
     {
+        game->dash_time = 0;
         /* Step up one-tile ledges while walking, like Terraria. */
         float direction = signf(player->vx);
         if (player->on_ground && input.move_x != 0.0f &&
@@ -1332,7 +1597,34 @@ static void player_update(GameState *game, Player *player, const GameConfig *con
 static void enemy_remove(GameState *game, uint32 index)
 {
     game->run->enemy_count--;
+    /* A swap must not hand the reticle to the enemy replacing a dead target. */
+    if (game->stick_enemy == (int32)index) game->stick_enemy = -1;
+    else if (game->stick_enemy == (int32)game->run->enemy_count) game->stick_enemy = (int32)index;
     game->enemies[index] = game->enemies[game->run->enemy_count];
+}
+
+static int32 warden_health(const RunState *r)
+{
+    return ENEMY_INFO[EK_WARDEN].base_health + (int32)(r->floor-1)*32;
+}
+
+static void warden_awaken(GameState *game)
+{
+    RunState *r = game->run;
+    if (r->enemy_count == ENEMY_MAX) enemy_remove(game, 0);
+    Enemy *e = &game->enemies[r->enemy_count++];
+    e->kind = EK_WARDEN;
+    e->width = ENEMY_INFO[EK_WARDEN].width;
+    e->height = ENEMY_INFO[EK_WARDEN].height;
+    e->x = game->player->x + 5;
+    e->y = game->player->y - 4;
+    e->health = warden_health(r);
+    e->vx = e->vy = e->hurt_timer = e->phase = 0;
+    e->on_ground = 0;
+    e->hop_timer = 2.1f;
+    sound_play(&game->sound, FX_BOSS);
+    game->shake = .9f;
+    announce(game, "THE HOLLOW WARDEN    Dodge the volley!");
 }
 
 static void enemy_kill(GameState *game, uint32 index)
@@ -1342,9 +1634,202 @@ static void enemy_kill(GameState *game, uint32 index)
     game->shake = fmaxf(game->shake, 0.35f);
     if (rng_float(&game->run->rng_state) < 0.3f) pickup_spawn(game, ITEM_HEART, enemy->x + enemy->width * 0.5f, enemy->y);
     if (rng_float(&game->run->rng_state) < 0.5f) pickup_spawn(game, TK_TORCH, enemy->x + enemy->width * 0.5f, enemy->y);
+    if (enemy->kind == EK_WISP) pickup_spawn(game,TK_CRYSTAL,enemy->x,enemy->y);
     game->run->gold += 1u + game->run->floor;
+    gain_xp(game, 6u);
+    sound_play(&game->sound, FX_KILL);
     game->run->kills++;
+    if (enemy->kind == EK_WARDEN)
+    {
+        RunState *r = game->run;
+        int32 x, y;
+        /* Bring the deep gate to the player. Leave room to collect drops before crossing. */
+        for (x=r->portal_x; x<r->portal_x+2; x++)
+            for (y=r->portal_y; y<r->portal_y+3; y++) world_tile_set(game,x,y,TK_AIR);
+        r->portal_x = clamp_int32((int32)game->player->x + (game->player->x > WORLD_WIDTH/2 ? -6 : 5), 3, WORLD_WIDTH-5);
+        r->portal_y = clamp_int32((int32)ceilf(game->player->y + game->player->height)-3, 0, WORLD_HEIGHT-6);
+        for (x=r->portal_x; x<r->portal_x+2; x++)
+        {
+            for (y=r->portal_y; y<r->portal_y+3; y++) world_tile_set(game,x,y,TK_PORTAL);
+            world_tile_set(game,x,y,TK_STONE);
+        }
+        r->wardens++;
+        r->seals = 4;
+        r->inventory[TK_CRYSTAL] += 3;
+        r->gold += 40;
+        game->bolt_count = 0;
+        gain_xp(game, 32);
+        announce(game, "WARDEN FALLEN    +40 gold    Enter the violet gate");
+    }
     enemy_remove(game, index);
+}
+
+static void enemy_hit(GameState *game, uint32 index, int32 damage, float push)
+{
+    Enemy *e = &game->enemies[index];
+    sound_play(&game->sound, FX_HIT);
+    e->health -= damage;
+    e->hurt_timer = 0.15f;
+    e->vx = push;
+    e->vy = -5.0f;
+    game->impact_time = 0.045f;
+    particle_burst(game, e->x + e->width/2, e->y + e->height/2, color_make(255,230,144,255), 8u, 7.0f);
+    if (e->health <= 0) enemy_kill(game, index);
+}
+
+static void bolt_launch(GameState *game, Vector2 start, float angle, float speed, int32 damage, uint8 kind)
+{
+    if (game->bolt_count == ARRAY_COUNT(game->bolts)) return;
+    Bolt *b = &game->bolts[game->bolt_count++];
+    b->at = start;
+    b->velocity = vector2_make(cosf(angle)*speed, sinf(angle)*speed);
+    b->life = kind == HOSTILE ? 3.2f : 1.15f;
+    b->damage = damage;
+    b->kind = kind;
+}
+
+static Player *nearest_player(GameState *game, float x, float y);
+
+static void bolts_update(GameState *game, float dt)
+{
+    for (uint32 i = game->bolt_count; i-- > 0;)
+    {
+        Bolt *b = &game->bolts[i];
+        b->life -= dt;
+        if (b->kind == PRISM)
+        {
+            float best = 12.0f;
+            for (uint32 j=0; j<game->run->enemy_count; j++)
+            {
+                Enemy *e = &game->enemies[j];
+                Vector2 to = Vector2Subtract(vector2_make(e->x + e->width/2, e->y + e->height/2), b->at);
+                float d = Vector2Length(to);
+                if (d < best && d > .01f)
+                {
+                    best = d;
+                    b->velocity = Vector2Lerp(b->velocity, Vector2Scale(to, 22.0f/d), dt*9);
+                }
+            }
+        }
+        /* Sub-tile steps stop fast arrows at the first wall even on 30 Hz phones. */
+        int steps = 1 + (int)(dt * Vector2Length(b->velocity) * 4);
+        for (int step=0; step<steps && b->life>0; step++)
+        {
+            b->at = Vector2Add(b->at,Vector2Scale(b->velocity, dt/steps));
+            if (world_tile_is_solid(game,(int32)floorf(b->at.x),(int32)floorf(b->at.y))) b->life = 0;
+            else if (b->kind == HOSTILE)
+            {
+                Player *p = nearest_player(game,b->at.x,b->at.y);
+                if (point_in_box(b->at.x,b->at.y,p->x-.12f,p->y-.12f,p->width+.24f,p->height+.24f))
+                {
+                    player_damage(game,p,b->damage,b->at.x);
+                    b->life = 0;
+                }
+            }
+            else for (uint32 j=0; j<game->run->enemy_count; j++)
+            {
+                Enemy *e = &game->enemies[j];
+                if (!point_in_box(b->at.x,b->at.y,e->x-.2f,e->y-.2f,e->width+.4f,e->height+.4f)) continue;
+                enemy_hit(game,j,b->damage,signf(b->velocity.x)*4);
+                b->life = 0;
+                break;
+            }
+        }
+        if (b->life <= 0)
+        {
+            particle_burst(game,b->at.x,b->at.y,b->kind == HOSTILE ? RED : GOLD,4,3.0f);
+            if (!game->bolt_count) return; /* boss cleared the volley */
+            *b = game->bolts[--game->bolt_count];
+        }
+    }
+}
+
+/* Step across tile boundaries from the miner, not from the camera or the thumb.
+   For a shot (no tile output), only solid faces stop the ray; for a pick,
+   include things like chests and torches. */
+static int player_ray_hit(const GameState *game, Vector2 direction, float reach, Vector2 *target)
+{
+    Vector2 origin = player_center(game->player);
+    int x = (int)floorf(origin.x), y = (int)floorf(origin.y);
+    int sx = direction.x < 0 ? -1 : 1, sy = direction.y < 0 ? -1 : 1;
+    if (direction.x == 0 && direction.y == 0) return 0;
+    float dx = direction.x ? 1.0f / fabsf(direction.x) : INFINITY;
+    float dy = direction.y ? 1.0f / fabsf(direction.y) : INFINITY;
+    float next_x = direction.x ? fabsf(x + (sx > 0) - origin.x) * dx : INFINITY;
+    float next_y = direction.y ? fabsf(y + (sy > 0) - origin.y) * dy : INFINITY;
+    while (next_x <= reach || next_y <= reach)
+    {
+        /* An exact corner enters the diagonal cell, not a side it only grazes. */
+        float edge = fminf(next_x, next_y);
+        if (next_x == edge) { x += sx; next_x += dx; }
+        if (next_y == edge) { y += sy; next_y += dy; }
+        if (!target)
+        {
+            if (world_tile_is_solid(game,x,y)) return 1;
+            continue;
+        }
+        uint8 kind = world_tile_get(game, x, y);
+        /* When standing across a seam, clear the other foot before the next row. */
+        if (direction.x == 0 && direction.y > 0 && kind == TK_AIR)
+        {
+            const Player *p = game->player;
+            int other = (int)(p->x+.001f) == x ? (int)(p->x+p->width-.001f) : (int)(p->x+.001f);
+            if (other != x && world_tile_is_solid(game,other,y))
+            {
+                x = other;
+                kind = world_tile_get(game,x,y);
+            }
+        }
+        if (kind == TK_AIR || kind == TK_PORTAL) continue;
+        if (TILE_INFO[kind].hardness <= 0) return 0;
+        Vector2 cell = vector2_make(x + .5f, y + .5f);
+        if (Vector2Distance(origin, cell) > reach) return 0;
+        *target = cell;
+        return 1;
+    }
+    return 0;
+}
+
+static void weapon_fire(GameState *game, const GameConfig *config, float angle, uint32 weapon)
+{
+    RunState *r = game->run;
+    Player *p = game->player;
+    Vector2 center = player_center(p);
+    int32 power = (int32)(r->level/2 + r->floor/2);
+    if (p->attack_cooldown > 0) return;
+    game->slash_time = 0;
+    p->swing_angle = angle;
+    p->facing_left = cosf(angle) < 0;
+    if (weapon != BLADE)
+    {
+        int prism = weapon == PRISM;
+        int n = prism ? 3 : (r->gear & GEAR(TWIN)) ? 2 : 1;
+        for (int i=0; i<n; i++)
+        {
+            float spread = (i - (n-1)*.5f) * (prism ? .65f : .07f);
+            bolt_launch(game, center, angle+spread, prism ? 20 : 32, (prism ? 2 : 3) + power, (uint8)weapon);
+        }
+        sound_play(&game->sound, prism ? FX_MAGIC : FX_BOW);
+        p->attack_cooldown = prism ? .74f : .39f;
+        p->swing_timer = 0;
+        return;
+    }
+    if (r->gear & GEAR(EDGE)) power += 4;
+    p->swing_timer = game->slash_time = 0.21f;
+    sound_play(&game->sound, FX_SLASH);
+    p->attack_cooldown = 0.33f;
+    int stick_attack = game->stick_enemy >= 0;
+    /* Descending order: a dead foe is replaced by one we have already struck. */
+    for (uint32 i = r->enemy_count; i-- > 0;)
+    {
+        Enemy *e = &game->enemies[i];
+        float x = e->x + e->width/2 - center.x, y = e->y + e->height/2 - center.y;
+        float distance = sqrtf(x*x + y*y);
+        if (distance > fminf(4.0f, config->reach) + e->width/2) continue;
+        if (distance > 1.0f && x*cosf(angle) + y*sinf(angle) < 0.24f*distance) continue;
+        if (stick_attack && player_ray_hit(game,vector2_make(x,y),1,NULL)) continue;
+        enemy_hit(game, i, 4 + power, 11.0f * signf(x));
+    }
 }
 
 /* Tries a few random spots around (not on) the screen for a new enemy. */
@@ -1352,12 +1837,11 @@ static void enemy_kill(GameState *game, uint32 index)
 static Player *nearest_player(GameState *game, float x, float y)
 {
     Player *best = game->player;
-#if !defined(__EMSCRIPTEN__)
-    if (game->net.stream)
+    if (network_active(game))
     {
         uint32 slot;
         Vector2 point = vector2_make(x,y);
-        float distance = Vector2DistanceSqr(point, player_center(best));
+        float distance = game->net.dedicated ? INFINITY : Vector2DistanceSqr(point, player_center(best));
         for (slot = 1; slot < DELVE_PLAYERS; slot++)
         {
             Guest *guest = &game->net.frame.guests[slot];
@@ -1368,7 +1852,6 @@ static Player *nearest_player(GameState *game, float x, float y)
             }
         }
     }
-#endif
     return best;
 }
 
@@ -1383,15 +1866,14 @@ static void enemy_spawn_try(GameState *game, const GameConfig *config)
 
     health_scale = DIFFICULTY_HEALTH_SCALE[config->difficulty];
 
-#if !defined(__EMSCRIPTEN__)
-    if (game->net.stream)
+    if (network_active(game))
     {
         uint32 slot, pick = rng_below(&game->run->rng_state, game->net.count ? game->net.count : 1);
+        if (game->net.dedicated) pick++;
         for (slot = 1; slot < DELVE_PLAYERS && pick; slot++)
             if (game->net.frame.guests[slot].id && !--pick)
                 center = player_center(&game->net.frame.guests[slot].body);
     }
-#endif
     for (attempt = 0; attempt < 24u; attempt++)
     {
         float side = (rng_float(&game->run->rng_state) < 0.5f) ? -1.0f : 1.0f;
@@ -1401,6 +1883,7 @@ static void enemy_spawn_try(GameState *game, const GameConfig *config)
         if (world_tile_is_solid(game, x, y) || world_tile_is_solid(game, x, y - 1) || world_tile_is_solid(game, x + 1, y)) continue;
 
         kind = (y > game->surface_y[x] + 8 && rng_float(&game->run->rng_state) < 0.5f) ? EK_BAT : EK_SLIME;
+        if (kind == EK_BAT && rng_float(&game->run->rng_state) < .38f) kind = EK_WISP;
         if (kind == EK_SLIME)
         {
             /* drop to the ground below */
@@ -1457,7 +1940,7 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
         dy = center.y - (enemy->y + enemy->height * 0.5f);
         distance = sqrtf(dx * dx + dy * dy);
 
-        if (distance > 80.0f)
+        if (distance > 80.0f && enemy->kind != EK_WARDEN)
         {
             enemy_remove(game, i);    /* too far away to matter */
             continue;
@@ -1468,6 +1951,36 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
 
         switch (enemy->kind)
         {
+            case EK_WARDEN:
+            case EK_WISP:
+            {
+                int boss = enemy->kind == EK_WARDEN;
+                int enraged = boss && enemy->health < warden_health(game->run)/2;
+                float wave = sinf(enemy->phase*1.35f);
+                enemy->hop_timer -= dt;
+                /* A hovering archer winds up, then fires a fan with a dodgeable gap. */
+                float speed_limit = boss ? (distance > 15 ? 12 : 5) : 3;
+                float offset = boss ? wave*7 : -signf(dx)*5;
+                target_x = mrui_clampf(dx+offset, -speed_limit, speed_limit);
+                target_y = mrui_clampf(dy-3.5f+cosf(enemy->phase*2), -speed_limit, speed_limit);
+                enemy->vx = approachf(enemy->vx,target_x,25*dt);
+                enemy->vy = approachf(enemy->vy,target_y,25*dt);
+                if (boss)
+                {
+                    enemy->x += enemy->vx*dt;
+                    enemy->y += enemy->vy*dt;
+                }
+                else world_box_move(game,&enemy->x,&enemy->y,enemy->width,enemy->height,enemy->vx*dt,enemy->vy*dt);
+                if (enemy->hop_timer <= 0)
+                {
+                    Vector2 at = vector2_make(center.x-dx, center.y-dy);
+                    int count = boss ? (enraged ? 3 : 2) : 0;
+                    for (int j=-count; j<=count; j++)
+                        bolt_launch(game, at, atan2f(dy,dx) + j*.32f, enraged ? 9 : 7, damage, HOSTILE);
+                    enemy->hop_timer = boss ? (enraged ? 1.18f : 1.75f) : 2.65f;
+                }
+            } break;
+
             case EK_SLIME:
             {
                 enemy->vy += config->gravity * 0.8f * dt;
@@ -1528,6 +2041,13 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
     }
 }
 
+static int mine_target(const GameState *game, Vector2 direction, float reach, Vector2 *target)
+{
+    return player_ray_hit(game,direction,reach,target);
+}
+
+enum { TOOL_IDLE, TOOL_USE, TOOL_MINE_ONLY };
+
 /* Tools aimed at a point (mouse or touch): melee an enemy there, place a block, or mine. */
 static void tool_update(GameState *game, Player *player, Tool *tool, const GameConfig *config, Vector2 mouse_tiles, int use, int place, float dt)
 {
@@ -1551,22 +2071,15 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
     {
         player->facing_left = (uint8)(dx < 0.0f);
 
-        /* 1. melee: an enemy under the cursor takes the click even when it can't be hit yet */
-        for (i = 0; i < game->run->enemy_count; i++)
+        /* Stick combat is resolved before this point. Never retarget a selected tile. */
+        for (i = 0; use == TOOL_USE && !place && i < game->run->enemy_count; i++)
         {
             Enemy *enemy = &game->enemies[i];
-            if (!point_in_box(mouse_tiles.x, mouse_tiles.y, enemy->x, enemy->y, enemy->width, enemy->height)) continue;
-            if (distance > config->reach + 1.0f || player->attack_cooldown > 0.0f) break;
-            enemy->health -= 3 + (int32)(game->run->floor / 2u);
-            enemy->hurt_timer = 0.15f;
-            enemy->vx = signf(enemy->x + enemy->width * 0.5f - center.x) * 12.0f;
-            enemy->vy = -7.0f;
-            player->attack_cooldown = 0.3f;
-            player->swing_timer = 0.2f;
-            player->swing_angle = aim_angle;
-            particle_burst(game, mouse_tiles.x, mouse_tiles.y, color_make(255, 240, 200, 255), 6u, 6.0f);
-            if (enemy->health <= 0) enemy_kill(game, i);
-            return;
+            if (point_in_box(mouse_tiles.x, mouse_tiles.y, enemy->x - .35f, enemy->y - .35f, enemy->width + .7f, enemy->height + .7f))
+            {
+                weapon_fire(game, config, aim_angle, game->run->weapon == BLADE && distance > 4 ? BOW : game->run->weapon);
+                return;
+            }
         }
 
         if (distance <= config->reach)
@@ -1585,18 +2098,16 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
                     if (TILE_INFO[item].solid)
                     {
                         blocked = box_overlaps_box((float)tile_x, (float)tile_y, 1.0f, 1.0f, player->x, player->y, player->width, player->height);
-#if !defined(__EMSCRIPTEN__)
-                        if (game->net.stream)
+                        if (network_active(game))
                         {
                             for (i = 0; i < DELVE_PLAYERS && !blocked; i++)
                             {
                                 Guest *guest = &game->net.frame.guests[i];
-                                Player *other = i ? &guest->body : game->player;
-                                if (!i || guest->id)
+                                Player *other = &guest->body;
+                                if (i ? guest->id != 0 : !game->net.dedicated)
                                     blocked = box_overlaps_box(tile_x, tile_y, 1, 1, other->x, other->y, other->width, other->height);
                             }
                         }
-#endif
                         for (i = 0; i < game->run->enemy_count && !blocked; i++)
                         {
                             Enemy *enemy = &game->enemies[i];
@@ -1606,6 +2117,7 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
                     if (!blocked)
                     {
                         world_tile_set(game, tile_x, tile_y, item);
+                        sound_play(&game->sound, FX_PLACE);
                         game->run->inventory[item]--;
                         player->swing_timer = 0.12f;
                         player->swing_angle = aim_angle;
@@ -1622,9 +2134,11 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
                     tool->y = tile_y;
                     tool->progress = 0.0f;
                 }
-                tool->progress += config->mine_speed * dt / TILE_INFO[kind].hardness;
+                float power = config->mine_speed * ((game->run->gear & GEAR(DRILL)) ? 2.2f : 1);
+                tool->progress += power * dt / TILE_INFO[kind].hardness;
                 if (player->swing_timer <= 0.0f)
                 {
+                    sound_play(&game->sound, FX_MINE);
                     player->swing_timer = 0.25f;
                     player->swing_angle = aim_angle;
                     particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 2u, 4.0f);
@@ -1632,6 +2146,20 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
                 if (tool->progress >= 1.0f)
                 {
                     world_tile_set(game, tile_x, tile_y, TK_AIR);
+                    if (kind == TK_CACHE)
+                    {
+                        RunState *r = game->run;
+                        sound_play(&game->sound, FX_ORE);
+                        r->seals++;
+                        r->gold += 8;
+                        r->inventory[TK_COPPER] += 3;
+                        if (r->seals == 2) r->inventory[TK_IRON] += 2;
+                        if (r->seals == 3) r->inventory[TK_CRYSTAL] += 2;
+                        announce(game, TextFormat("SEAL %u/3    +8 gold   +3 copper", r->seals));
+                        r->tonics++;
+                        gain_xp(game, 10u);
+                        if (r->seals == 3) warden_awaken(game);
+                    }
                     if (TILE_INFO[kind].drop != TK_AIR) pickup_spawn(game, TILE_INFO[kind].drop, tile_center_x, tile_center_y);
                     particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 10u, 6.0f);
                     tool->progress = 0.0f;
@@ -1652,6 +2180,87 @@ static void local_tool_update(GameState *game, const GameConfig *config, Vector2
     r->mine_x = tool.x;
     r->mine_y = tool.y;
     r->mine_progress = tool.progress;
+}
+
+static Vector2 enemy_center(const Enemy *enemy)
+{
+    return vector2_make(enemy->x + enemy->width*.5f, enemy->y + enemy->height*.5f);
+}
+
+static int stick_update(GameState *game, const GameConfig *config, Vector2 direction, float dt, Vector2 *target)
+{
+    Player *p = game->player;
+    Vector2 origin = player_center(p);
+    int32 previous = game->stick_enemy;
+    game->stick_enemy = -1;
+    float best = INFINITY;
+    for (uint32 i = 0; i < game->run->enemy_count; i++)
+    {
+        const Enemy *enemy = &game->enemies[i];
+        Vector2 center = enemy_center(enemy);
+        Vector2 to = Vector2Subtract(center, origin);
+        float forward = Vector2DotProduct(to, direction);
+        if (forward <= 0) continue;
+        /* Allow thumb jitter and the target's body, with a little extra leeway
+           on an existing lock so a hopping enemy doesn't cause rapid switches. */
+        int tracking = (int32)i == previous;
+        float side = fabsf(to.x*direction.y - to.y*direction.x);
+        float radius = .5f*(fabsf(direction.y)*enemy->width + fabsf(direction.x)*enemy->height);
+        float miss = fmaxf(0,side-radius);
+        if (miss > forward * (tracking ? .36f : .24f)) continue;
+        float distance = Vector2Length(to);
+        float score = distance + 4*miss - (tracking ? .7f : 0);
+        /* Keep the assist local: no blind shots off screen, in darkness or through terrain. */
+        if (score >= best || distance > 18.0f) continue;
+        Vector2 offset = Vector2Subtract(Vector2Scale(center,TILE_PIXELS),game->camera.target);
+        if (fabsf(offset.x)*game->camera.zoom >= game->camera.offset.x ||
+            fabsf(offset.y)*game->camera.zoom >= game->camera.offset.y) continue;
+        if (config->lighting && game->light_width > 0 && center.y >= 0)
+        {
+            int x = (int)floorf(center.x) - game->light_x0;
+            int y = (int)floorf(center.y) - game->light_y0;
+            if (x<0 || x>=game->light_width || y<0 || y>=game->light_height) continue;
+            const float *light = game->light[y][x];
+            if (light[0]+light[1]+light[2] <= .3f) continue;
+        }
+        if (player_ray_hit(game,to,1,NULL)) continue;
+        best = score;
+        game->stick_enemy = (int32)i;
+    }
+    if (game->stick_enemy >= 0)
+    {
+        *target = enemy_center(&game->enemies[game->stick_enemy]);
+        Vector2 to = Vector2Subtract(*target,origin);
+        uint32 weapon = game->run->weapon;
+        if (weapon == BLADE && Vector2Length(to) > fminf(4,config->reach)) weapon = BOW;
+        game->stick_weapon = weapon;
+        game->combat_direction = direction;
+        game->mine_delay = .30f;
+        if (to.x != 0) p->facing_left = to.x < 0;
+        if (!network_active(game)) weapon_fire(game,config,atan2f(to.y,to.x),weapon);
+        return 0;
+    }
+    /* Do not mine on a momentary loss of lock. Turning or centering is immediate. */
+    if (Vector2DotProduct(game->combat_direction,direction) < .90f) game->mine_delay = 0;
+    game->mine_delay = fmaxf(0,game->mine_delay-dt);
+    int mining = game->mine_delay == 0 && mine_target(game,direction,config->reach,target);
+    if (!network_active(game)) local_tool_update(game,config,mining ? *target : origin,mining ? TOOL_MINE_ONLY : TOOL_IDLE,0,dt);
+    return mining;
+}
+
+static void dig_down(GameState *game, const GameConfig *config, float dt)
+{
+    /* Both feet must clear a tile seam before the player can fall. */
+    Player *p = game->player;
+    int32 y = (int32)(p->y+p->height+.05f), x = (int32)p->x;
+    if (!world_tile_is_solid(game,x,y)) x = (int32)(p->x+p->width-.01f);
+    /* The drill brakes at an unopened shrine. Manual mining is always allowed. */
+    for (uint32 i=1;i<=2;i++)
+    {
+        Vector2 a = shrine(game,i);
+        if (y == (int)a.y+1 && abs(x-(int)a.x) <= (i==1?6:13) && world_tile_get(game,(int)a.x,(int)a.y)==TK_CACHE) return;
+    }
+    local_tool_update(game,config,vector2_make(x+.5f,y+.5f),1,0,dt);
 }
 
 static void pickup_array_update(GameState *game, const GameConfig *config, float dt)
@@ -1680,13 +2289,16 @@ static void pickup_array_update(GameState *game, const GameConfig *config, float
             uint8 item = pickup->item;
             if (item == ITEM_HEART)
             {
-                player_heal(player, 3, config->max_health);
+                sound_play(&game->sound, FX_HEAL);
+                player_heal(player, 3, health_limit(game->run, config));
             }
             else
             {
                 game->run->inventory[item]++;
                 game->run->gold += TILE_INFO[item].value;
-                if (item == TK_CRYSTAL) player_heal(player, 1, config->max_health);
+                if (TILE_INFO[item].value) sound_play(&game->sound, FX_ORE);
+                if (TILE_INFO[item].value) gain_xp(game, 2u + (uint32)(item - TK_COPPER));
+                if (item == TK_CRYSTAL) player_heal(player, 1, health_limit(game->run, config));
             }
             remove = 1;
         }
@@ -2065,6 +2677,20 @@ static Color art_base_pixel(uint32 row, uint32 variant, int32 px, int32 py)
             else if (px == 4) c = color_scale(c, 1.15f);
         } break;
 
+        case TK_CACHE:
+        {
+            if (py < 4 || (py == 4 && (px<2 || px>13))) return BLANK;
+            c = color_make(47,24,44,255);
+            if (px>0 && px<15 && py>4 && py<15)
+            {
+                c = color_make(143,58,43,255);
+                if (py < 8) c = color_make(206,93,42,255);
+                if (px==2 || px==13 || py==8 || py==5 || py==14) c = GOLD;
+                if (py==9) c = color_make(57,30,40,255);
+                if (px>=6 && px<=9 && py>=7 && py<=11) c = color_make(255,230,123,255);
+                if (px>=7 && px<=8 && py>=8 && py<=10) c = color_make(13,69,69,255);
+            }
+        } break;
         case TK_LEAVES:
         {
             float clump = noise_value_2d((float)px * 0.45f, (float)py * 0.45f, seed);
@@ -2422,6 +3048,13 @@ static void world_draw(const GameState *game, int32 x0, int32 y0, int32 x1, int3
                     if (decor >= 0) DrawTextureRec(game->atlas, atlas_cell(ART_ROW_DECOR, (uint32)decor), position, WHITE);
                 } break;
 
+                case TK_CACHE:
+                {
+                    DrawTextureRec(game->atlas, atlas_cell(TK_CACHE,0), position, WHITE);
+                    Vector2 gem = vector2_make(position.x+8,position.y-6+sinf(time*3)*2);
+                    DrawRectanglePro(rectangle_make(gem.x,gem.y,6,6),vector2_make(3,3),45,GOLD);
+                    DrawRectanglePro(rectangle_make(gem.x,gem.y,3,3),vector2_make(1.5f,1.5f),45,WHITE);
+                } break;
                 case TK_PORTAL: break;    /* drawn once as a whole */
 
                 case TK_TORCH:
@@ -2463,6 +3096,7 @@ static void world_draw(const GameState *game, int32 x0, int32 y0, int32 x1, int3
 }
 
 static const Color HEART_COLOR = { 232, 52, 72, 255 };
+static const Color TARGET_RED = { 255, 87, 94, 255 };
 
 static void heart_draw(float x, float y, float size, Color color)
 {
@@ -2514,6 +3148,37 @@ static void enemy_array_draw(const GameState *game, float time)
 
         switch (enemy->kind)
         {
+            case EK_WISP:
+            case EK_WARDEN:
+            {
+                int boss = enemy->kind == EK_WARDEN;
+                Vector2 c = vector2_make(px + width/2, py+height/2);
+                float rad = width*.5f;
+                Color shell = color_make(39,23,65,255);
+                Color trim = boss ? color_make(255,202,99,255) : ORANGE;
+                Color fire = enemy->hurt_timer > 0 ? WHITE : ENEMY_INFO[enemy->kind].color;
+                for (int j=0; j<6; j++)
+                {
+                    float angle = time*1.6f + j*PI/3;
+                    Vector2 at = vector2_make(c.x+cosf(angle)*rad*1.26f,c.y+sinf(angle)*rad*1.26f);
+                    DrawRectanglePro(rectangle_make(at.x,at.y,rad*.36f,rad*.36f),vector2_make(rad*.18f,rad*.18f),45,trim);
+                }
+                DrawPoly(c, 8, rad*1.06f, 22.5f, shell);
+                DrawPoly(c, 8, rad*.95f, 22.5f, fire);
+                DrawPoly(c, 8, rad*.81f, 22.5f, shell);
+                for (int j=-1;j<=1;j++)
+                {
+                    float spike = rad*(j==0 ? 1.62f : 1.33f);
+                    DrawLineEx(vector2_make(c.x+j*rad*.55f,c.y-rad*.56f), vector2_make(c.x+j*rad*.87f,c.y-spike),rad*.21f,trim);
+                }
+                DrawEllipse((int)c.x, (int)c.y, rad*.74f, rad*.42f, fire);
+                DrawCircleV(vector2_make(c.x+look_x*rad*.28f,c.y+look_y*rad*.24f),rad*.26f,WHITE);
+                if (enemy->hop_timer < .52f)
+                {
+                    DrawCircleLinesV(c, rad*(1+enemy->hop_timer*2),GOLD);
+                    DrawLineEx(c,Vector2Scale(target,TILE_PIXELS),1.0f,ColorAlpha(ORANGE,.7f));
+                }
+            } break;
             case EK_SLIME:
             {
                 float squash = mrui_clampf(enemy->vy * 0.025f, -0.3f, 0.3f) + sinf(time * 4.0f + enemy->phase) * 0.04f;
@@ -2595,7 +3260,7 @@ static void player_draw(const GameState *game, const Player *player, const GameC
     uint32 i;
     int pass;
 
-    if (player->invulnerable_timer > 0.0f && fmodf(time * 20.0f, 2.0f) < 1.0f) return;    /* blink */
+    if (game->hurt_flash > 0 && player->invulnerable_timer > 0 && fmodf(time * 16, 2) < .6f) return;
 
     frame.feet_x = (player->x + player->width * 0.5f) * TILE_PIXELS;
     frame.feet_y = (player->y + player->height) * TILE_PIXELS;
@@ -2637,6 +3302,19 @@ static void player_draw(const GameState *game, const Player *player, const GameC
     sprite_part_draw(&frame, 2.0f, -25.0f, 2.0f, 2.5f, color_make(30, 24, 36, 255), 0);
     sprite_part_draw(&frame, 3.5f, -22.5f, 1.5f, 1.0f, color_make(236, 150, 140, 255), 0);
 
+    /* Brass miner's lamp, cap, satchel and travelling cloak. */
+    sprite_part_draw(&frame,-7,-31,13,4,outline,0);
+    sprite_part_draw(&frame,-6,-32,10,4,color_make(64,106,127,255),0);
+    sprite_part_draw(&frame,-6,-30,10,1,color_make(120,186,190,255),0);
+    sprite_part_draw(&frame,-6,-28,14,1,color_make(221,145,67,255),0);
+    sprite_part_draw(&frame,1,-32,5,5,outline,0);
+    sprite_part_draw(&frame,2,-31,3,3,GOLD,0);
+    sprite_part_draw(&frame,3,-31,2,2,WHITE,0);
+    sprite_part_draw(&frame,-7,-21,13,3,color_make(201,51,60,255),0);
+    sprite_part_draw(&frame,-7,-21,13,1,color_make(255,127,81,255),0);
+    sprite_part_draw(&frame,-9,-18,4,8,outline,0);
+    sprite_part_draw(&frame,-8,-17,3,6,color_make(156,82,46,255),0);
+
     /* front arm and pickaxe: the arm swings while walking, follows the aim while working */
     arm_angle = 90.0f + stride * 30.0f * frame.facing;
     if (player->swing_timer > 0.0f)
@@ -2647,7 +3325,15 @@ static void player_draw(const GameState *game, const Player *player, const GameC
     {
         Vector2 shoulder = vector2_make(frame.feet_x + 1.0f * frame.facing, frame.feet_y - 18.5f * frame.scale_y);
         Vector2 hand = vector2_make(shoulder.x + cosf(arm_angle * DEG2RAD) * 8.0f, shoulder.y + sinf(arm_angle * DEG2RAD) * 8.0f);
-        if (player->swing_timer > 0.0f)
+        if (game->slash_time > 0)
+        {
+            Vector2 tip = vector2_make(hand.x+cosf(arm_angle*DEG2RAD)*29,hand.y+sinf(arm_angle*DEG2RAD)*29);
+            DrawLineEx(hand,tip,5,outline);
+            DrawLineEx(hand,tip,3,game->run->gear & GEAR(EDGE) ? GOLD : SKYBLUE);
+            DrawLineEx(hand,tip,1,WHITE);
+            DrawCircleV(hand,3,GOLD);
+        }
+        else if (player->swing_timer > 0.0f)
         {
             float tool_angle = arm_angle * DEG2RAD;
             Vector2 head = vector2_make(hand.x + cosf(tool_angle) * 6.0f, hand.y + sinf(tool_angle) * 6.0f);
@@ -2745,6 +3431,11 @@ static void glow_pass_draw(const GameState *game, const GameConfig *config, int3
                 glow_draw(game, vector2_make(center.x, center.y - 3.0f), 46.0f * flicker, color_make(255, 150, 60, 70));
                 glow_draw(game, vector2_make(center.x, center.y - 3.0f), 12.0f * flicker, color_make(255, 220, 140, 170));
             }
+            else if (kind == TK_CACHE)
+            {
+                glow_draw(game, center, 48+6*sinf(time*3),color_make(255,158,24,96));
+                glow_draw(game, vector2_make(center.x,center.y-14+2*sinf(time*3)), 16, GOLD);
+            }
             else if (kind == TK_CRYSTAL)
             {
                 glow_draw(game, center, 20.0f + 3.0f * sinf(time * 2.0f + (float)x), color_make(220, 90, 255, 60));
@@ -2788,62 +3479,7 @@ static void glow_pass_draw(const GameState *game, const GameConfig *config, int3
 
 /* ---- sky ---- */
 
-static void sky_draw(const GameState *game, const GameConfig *config, Camera2D camera, int screen_width, int screen_height, float time)
-{
-    Color sky = color_from_rgb(config->sky_color);
-    Color top = color_scale(sky, 0.62f), horizon = ColorLerp(color_scale(sky, 1.2f), color_make(255, 226, 190, 255), 0.35f);
-    float zoom = camera.zoom, horizon_world = 80.0f * TILE_PIXELS;
-    float horizon_y = (float)screen_height * 0.5f + (horizon_world - camera.target.y) * zoom * 0.35f;
-    Vector2 sun;
-    int32 layer, cloud;
-    float x;
-
-    DrawRectangleGradientV(0, 0, screen_width, (int)fmaxf(horizon_y, 1.0f), top, horizon);
-    DrawRectangle(0, (int)horizon_y, screen_width, screen_height, horizon);
-
-    /* sun with a warm halo */
-    sun = vector2_make((float)screen_width * 0.6f - camera.target.x * zoom * 0.01f, horizon_y - (float)screen_height * 0.3f);
-    BeginBlendMode(BLEND_ADDITIVE);
-    glow_draw(game, sun, 260.0f, color_make(255, 200, 140, 60));
-    glow_draw(game, sun, 90.0f, color_make(255, 230, 180, 120));
-    EndBlendMode();
-    DrawCircleV(sun, 26.0f, color_make(255, 248, 228, 255));
-
-    /* clouds: far ones small and slow, near ones big and quicker */
-    for (cloud = 0; cloud < 9; cloud++)
-    {
-        float depth = 0.15f + 0.1f * (float)(cloud % 3);
-        float scale = (1.2f + (float)(hash_tile(cloud, 0, 31u) % 100u) / 60.0f) * (0.6f + depth * 2.0f);
-        float span = (float)screen_width + 300.0f * scale;
-        float base = (float)(hash_tile(cloud, 1, 31u) % 4000u);
-        float cloud_x = fmodf(base + time * (6.0f + 10.0f * depth) - camera.target.x * zoom * depth, span);
-        float cloud_y = horizon_y - (float)screen_height * (0.25f + 0.35f * (float)(hash_tile(cloud, 2, 31u) % 100u) / 100.0f);
-        if (cloud_x < 0.0f) cloud_x += span;
-        DrawTexturePro(game->cloud_texture, rectangle_make(0.0f, 0.0f, 128.0f, 64.0f),
-                       rectangle_make(cloud_x - 150.0f * scale, cloud_y, 128.0f * scale * 1.6f, 64.0f * scale * 1.2f),
-                       vector2_make(0.0f, 0.0f), 0.0f, ColorAlpha(ColorLerp(WHITE, sky, 0.25f - depth * 0.5f), 0.65f + depth));
-    }
-
-    /* three mountain ridges, fading into the sky with distance */
-    for (layer = 0; layer < 3; layer++)
-    {
-        float parallax = 0.12f + 0.14f * (float)layer;
-        float base_y = (float)screen_height * 0.5f + (horizon_world - camera.target.y) * zoom * parallax + 30.0f * (float)layer;
-        float amplitude = (110.0f - 25.0f * (float)layer) * (0.6f + zoom * 0.2f);
-        Color ridge = ColorLerp(horizon, color_make(44 + layer * 6, 66 + layer * 10, 84 - layer * 10, 255), 0.35f + 0.22f * (float)layer);
-        Color crest = color_scale(ridge, 1.12f);
-        for (x = 0.0f; x < (float)screen_width; x += 3.0f)
-        {
-            float sample = (x - (float)screen_width * 0.5f) / zoom + camera.target.x * parallax;
-            float height = noise_fbm_2d(sample * (0.004f + 0.002f * (float)layer), (float)layer * 10.0f, 777u + (uint32)layer, 4u);
-            float peak = base_y - height * amplitude * 2.2f + amplitude * 0.4f;
-            DrawRectangleRec(rectangle_make(x, peak, 3.0f, (float)screen_height - peak), ridge);
-            DrawRectangleRec(rectangle_make(x, peak, 3.0f, 2.0f), crest);
-        }
-    }
-}
-
-/* ---- minimap ---- */
+#include "sky.h"
 
 static void minimap_update(GameState *game, const GameConfig *config)
 {
@@ -2889,8 +3525,7 @@ static void minimap_draw(const GameState *game, int screen_width, float time)
     DrawRectangleRoundedLinesEx(frame, 0.08f, 6, 1.5f, color_make(120, 140, 170, 150));
     DrawCircleLinesV(portal, 3.0f + pulse * 3.0f, color_make(200, 130, 255, (int32)(255.0f * (1.0f - pulse * 0.5f))));
     DrawCircleV(portal, 2.0f, color_make(220, 160, 255, 255));
-#if !defined(__EMSCRIPTEN__)
-    if (game->net.stream)
+    if (network_active(game))
     {
         uint32 i;
         for (i = 0; i < DELVE_PLAYERS; i++)
@@ -2900,7 +3535,6 @@ static void minimap_draw(const GameState *game, int screen_width, float time)
                 DrawCircleV(vector2_make(left + g->body.x*scale_x,top + g->body.y*scale_y),2,MRUI_COL_CYAN);
         }
     }
-#endif
     DrawCircleV(vector2_make(left + player.x * scale_x, top + player.y * scale_y), 2.5f, WHITE);
     DrawCircleLinesV(vector2_make(left + player.x * scale_x, top + player.y * scale_y), 4.0f, ColorAlpha(WHITE, pulse));
     text_shadow_draw(TextFormat("portal %dm", (int32)sqrtf(dx * dx + dy * dy)), (int)left, (int)(top + map_height + 8.0f), 10, color_make(210, 170, 255, 255));
@@ -2911,32 +3545,54 @@ static void minimap_draw(const GameState *game, int screen_width, float time)
    so what you see is exactly what you can press. Sizes follow the short
    side of the screen, so phones and tablets in either orientation work. */
 
-#define TB_LEFT    1u
-#define TB_RIGHT   2u
+#define TB_MOVE    1u
+#define TB_RISE    2u
 #define TB_JUMP    4u
 #define TB_PLACE   8u
+#define TB_WEAPON 256u
+#define TB_DRINK  512u
+#define TB_DASH   1024u
+#define TB_FORGE  2048u
+#define TB_MINE   4096u
+
+static Rectangle action_button(int i,int w,int h)
+{
+    float width = fminf(72, (float)w/4-6);
+    float y = w >= 680 ? h-55 : 74;
+    return rectangle_make(w*.5f+(i-2)*(width+4)+2,y,width,44);
+}
+
 #define TB_SLOT0  16u        /* TB_SLOT0 << slot */
 
 typedef struct {
     float   scale;
-    Vector2 left, right, jump, place;
-    float   radius, jump_radius, place_radius;
+    Vector2 move, jump, place, mine;
+    float   radius, jump_radius, place_radius, stick_radius;
 } TouchLayout;
 
 static TouchLayout touch_layout_make(int screen_width, int screen_height)
 {
     TouchLayout layout;
-    float margin, gap;
+    float margin;
     layout.scale = mrui_clampf(fminf((float)screen_width, (float)screen_height) / 420.0f, 0.75f, 1.6f);
+    /* Keep a clear gap between the right thumb and the center hotbar. */
+    if (screen_width >= 680) layout.scale = fminf(layout.scale, (screen_width*.5f-156)/245);
+    else if (screen_width >= 500) layout.scale = fminf(layout.scale, screen_width/694.0f);
+    float s = layout.scale;
     margin = 20.0f * layout.scale;
-    gap = 16.0f * layout.scale;
     layout.radius = 40.0f * layout.scale;
-    layout.jump_radius = layout.radius * 1.2f;
+    layout.jump_radius = layout.radius * 1.05f;
     layout.place_radius = layout.radius * 0.75f;
-    layout.left = vector2_make(margin + layout.radius, (float)screen_height - margin - layout.radius);
-    layout.right = vector2_make(layout.left.x + layout.radius * 2.0f + gap, layout.left.y);
+    layout.stick_radius = 61*s;
+    layout.move = vector2_make((screen_width<500 ? 90 : 100)*s,screen_height-90*s);
     layout.jump = vector2_make((float)screen_width - margin - layout.jump_radius, (float)screen_height - margin - layout.jump_radius);
-    layout.place = vector2_make(layout.jump.x - layout.jump_radius - gap - layout.place_radius, (float)screen_height - margin - layout.place_radius);
+    layout.mine = vector2_make(screen_width-178*s,screen_height-90*s);
+    layout.place = vector2_make(60*s,screen_height-208*s);
+    if (screen_width < 500)
+    {
+        layout.mine.x = screen_width-90*s;
+        layout.jump.y = screen_height-208*s;
+    }
     return layout;
 }
 
@@ -2947,9 +3603,16 @@ static Rectangle hotbar_slot_rect(uint32 slot, int screen_width, int screen_heig
     if (touch_mode)
     {
         TouchLayout layout = touch_layout_make(screen_width, screen_height);
-        slot_size = 44.0f * layout.scale;
+        slot_size = fmaxf(44,44.0f * layout.scale);
         gap = 8.0f * layout.scale;
-        y = layout.jump.y - layout.jump_radius - gap * 2.0f - slot_size;
+        if (screen_width>=500 && screen_width<680)
+        {
+            float middle = (layout.move.x+layout.mine.x)*.5f;
+            x = middle - ((slot_size+gap)*HOTBAR_COUNT-gap)*.5f;
+            return rectangle_make(x+slot*(slot_size+gap),screen_height-slot_size-12,slot_size,slot_size);
+        }
+        /* Leave the tiles directly below the player's feet tappable. */
+        y = screen_width >= 680 ? screen_height - slot_size - 60 : 124;
     }
     else
     {
@@ -2964,10 +3627,35 @@ typedef struct {
     uint32  pressed;         /* TB_* that went down this frame */
     int     aiming;          /* a touch on the world, not on a button */
     Vector2 aim;             /* its screen position */
+    Vector2 move;            /* horizontal speed and vertical thumb travel */
+    Vector2 dig;             /* unit direction; zero in the stick's dead zone */
     int     any_new_touch;
 } TouchInput;
 
-static TouchInput touch_input_read(GameState *game, int screen_width, int screen_height)
+static void move_stick_read(TouchInput *input, Vector2 delta, float radius, uint32 previous)
+{
+    /* Clamp outside drags radially onto the stick rim so the stick keeps the
+       finger's relative direction instead of saturating both axes to 45 deg.
+       Re-arm only after lowering the thumb, so jitter cannot trigger Sky boots. */
+    float x = delta.x/radius, y = delta.y/radius;
+    float len = sqrtf(x*x + y*y);
+    if (len > 1.0f) { x /= len; y /= len; }
+    input->move.x = signf(x)*mrui_clampf((fabsf(x)-.16f)/.56f,0,1);
+    input->move.y = signf(y)*mrui_clampf((fabsf(y)-.18f)/.60f,0,1);
+    input->held |= TB_MOVE;
+    if (y < ((previous & TB_RISE) ? -.32f : -.65f)) input->held |= TB_RISE;
+}
+
+static Vector2 mine_direction(Vector2 delta, float radius)
+{
+    if (Vector2Length(delta) < radius*.23f) return vector2_make(0,0);
+    /* Make straight shafts and tunnels forgiving without losing diagonal aim. */
+    if (fabsf(delta.x) < fabsf(delta.y)*.20f) delta.x = 0;
+    if (fabsf(delta.y) < fabsf(delta.x)*.20f) delta.y = 0;
+    return Vector2Normalize(delta);
+}
+
+static TouchInput touch_input_read(GameState *game, int screen_width, int screen_height, int tap, Vector2 tap_at)
 {
     TouchInput input;
     TouchLayout layout = touch_layout_make(screen_width, screen_height);
@@ -2976,19 +3664,101 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
     input.held = 0u;
     input.aiming = 0;
     input.aim = vector2_make(0.0f, 0.0f);
-    for (i = 0; i < count; i++)
+    input.move = vector2_make(0,0);
+    input.dig = vector2_make(0,0);
+    int between_frames = tap && !count;
+    /* Latch quick secondary button taps even with a movement thumb held. */
+    Vector2 second = vector2_make(0,0);
+    int extra = 0;
+    uint32 quick = 0;
+#if defined(__EMSCRIPTEN__)
+    extra = EM_ASM_INT({
+        var p = Module.delveSecond;
+        if (!p) return 0;
+        Module.delveSecond = null;
+        HEAPF32[$0 >> 2] = p[0]; HEAPF32[($0 >> 2)+1] = p[1];
+        return 1;
+    }, &second);
+#endif
+#if !defined(__EMSCRIPTEN__)
+    /* Remember where each active native touch started so dragging past a stick keeps it owned. */
+    static struct { int id; uint8 active; Vector2 start; } native_fingers[8];
+    for (i = 0; i < (int32)ARRAY_COUNT(native_fingers); i++)
     {
-        Vector2 touch = GetTouchPosition(i);
+        if (!native_fingers[i].active) continue;
+        int still_down = 0;
+        for (int32 k = 0; k < count; k++)
+            if (GetTouchPointId(k) == native_fingers[i].id) { still_down = 1; break; }
+        if (!still_down) native_fingers[i].active = 0;
+    }
+#endif
+    for (i = 0; i < count + between_frames + extra; i++)
+    {
+        int button_only = i >= count + between_frames;
+        Vector2 touch = button_only ? second : between_frames ? tap_at : GetTouchPosition(i);
+        Vector2 start = touch;
+#if defined(__EMSCRIPTEN__)
+        if (i < count)
+        {
+            int live = EM_ASM_INT({
+                var p = Module.delveFingers.get($0 | 0);
+                if (!p) return 0;
+                var sx = p.w > 0 ? $3 / p.w : 1;
+                var sy = p.h > 0 ? $4 / p.h : 1;
+                HEAPF32[$1 >> 2] = p.sx * sx;
+                HEAPF32[($1 >> 2)+1] = p.sy * sy;
+                HEAPF32[$2 >> 2] = p.x * sx;
+                HEAPF32[($2 >> 2)+1] = p.y * sy;
+                return 1;
+            }, GetTouchPointId(i), &start, &touch, screen_width, screen_height);
+            if (!live) continue; /* cancelled touch, or a stale point after blur */
+        }
+#else
+        if (i < count)
+        {
+            int id = GetTouchPointId(i), found = -1, free_slot = -1;
+            for (int32 k = 0; k < (int32)ARRAY_COUNT(native_fingers); k++)
+            {
+                if (native_fingers[k].active && native_fingers[k].id == id) { found = k; break; }
+                if (!native_fingers[k].active && free_slot < 0) free_slot = k;
+            }
+            if (found >= 0) start = native_fingers[found].start;
+            else if (free_slot >= 0)
+            {
+                native_fingers[free_slot].id = id;
+                native_fingers[free_slot].active = 1;
+                native_fingers[free_slot].start = touch;
+            }
+        }
+#endif
+        /* Each contact owns its starting control until release. */
+        if (Vector2Distance(start,layout.move) <= layout.stick_radius*1.14f)
+        {
+            if (button_only) continue;
+            if (!(input.held & TB_MOVE) && !between_frames)
+                move_stick_read(&input,Vector2Subtract(touch,layout.move),layout.stick_radius,game->touch_held);
+            input.held |= TB_MOVE;
+            continue;
+        }
+        if (Vector2Distance(start,layout.mine) <= layout.stick_radius*1.04f)
+        {
+            if (button_only) continue;
+            if (!(input.held & TB_MINE) && !between_frames)
+                input.dig = mine_direction(Vector2Subtract(touch,layout.mine),layout.stick_radius);
+            input.held |= TB_MINE;
+            continue;
+        }
         uint32 hit = 0u;
         /* buttons are a little larger than they look, so thumbs don't slip off */
-        if (Vector2Distance(touch, layout.left) < layout.radius * 1.25f) hit = TB_LEFT;
-        else if (Vector2Distance(touch, layout.right) < layout.radius * 1.25f) hit = TB_RIGHT;
-        else if (Vector2Distance(touch, layout.jump) < layout.jump_radius * 1.2f) hit = TB_JUMP;
-        else if (Vector2Distance(touch, layout.place) < layout.place_radius * 1.25f) hit = TB_PLACE;
+        if (Vector2Distance(start, layout.jump) < layout.jump_radius * 1.2f) hit = TB_JUMP;
+        else if (Vector2Distance(start, layout.place) < layout.place_radius * 1.25f) hit = TB_PLACE;
         for (slot = 0; slot < HOTBAR_COUNT && hit == 0u; slot++)
         {
-            if (CheckCollisionPointRec(touch, hotbar_slot_rect(slot, screen_width, screen_height, 1))) hit = TB_SLOT0 << slot;
+            if (CheckCollisionPointRec(start, hotbar_slot_rect(slot, screen_width, screen_height, 1))) hit = TB_SLOT0 << slot;
         }
+        for (int j=0; j<4 && !hit; j++)
+            if (CheckCollisionPointRec(start,action_button(j,screen_width,screen_height))) hit = TB_WEAPON << j;
+        if (button_only) { quick = hit; continue; }
         input.held |= hit;
         if (hit == 0u && !input.aiming)
         {
@@ -2996,10 +3766,10 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
             input.aim = touch;
         }
     }
-    input.pressed = input.held & ~game->touch_held;
-    input.any_new_touch = (count > 0) && (game->touch_held == 0u) && !game->touch_held_world;
-    game->touch_held = input.held;
-    game->touch_held_world = (uint8)input.aiming;
+    input.pressed = (input.held & ~game->touch_held) | (quick & ~input.held);
+    input.any_new_touch = tap || ((input.held || input.aiming) && !game->touch_held && !game->touch_held_world);
+    game->touch_held = between_frames ? 0u : input.held;
+    game->touch_held_world = (uint8)(!between_frames && input.aiming);
     return input;
 }
 
@@ -3010,170 +3780,90 @@ static void touch_button_draw(Vector2 center, float radius, int held, int lit)
     DrawRing(center, radius - 2.0f, radius, 0.0f, 360.0f, 40, held ? color_make(255, 220, 150, 230) : color_make(200, 210, 230, 120));
 }
 
-static void touch_controls_draw(const GameState *game, int screen_width, int screen_height)
+static void touch_stick_draw(Vector2 center, float radius, Vector2 direction, int movement, const char *label, Color accent)
+{
+    int active = Vector2LengthSqr(direction) > 0;
+    Color arrow = color_make(236,240,248,220);
+    if (Vector2LengthSqr(direction)>1) direction=Vector2Normalize(direction);
+    Color brass = color_make(248,188,86,255);
+    Color ink = color_make(13,23,42,active ? 210 : 146);
+    Vector2 knob = Vector2Add(center, Vector2Scale(direction,radius*.61f));
+    DrawCircleV(center,radius,ink);
+    DrawRing(center,radius-2,radius,0,360,48,active ? accent : ColorAlpha(brass,.8f));
+    for (int i=0; i<8; i++)
+    {
+        if (movement && i!=0 && i!=4 && i!=6) continue;
+        Vector2 axis = vector2_make(cosf(i*PI/4),sinf(i*PI/4));
+        Vector2 side = vector2_make(-axis.y,axis.x);
+        Vector2 tip = Vector2Add(center,Vector2Scale(axis,radius*.84f));
+        Vector2 back = Vector2Add(center,Vector2Scale(axis,radius*.74f));
+        if (i%2) DrawCircleV(tip,1.7f,ColorAlpha(arrow,.55f));
+        else for (int j=-1;j<=1;j+=2)
+            DrawLineEx(tip,Vector2Add(back,Vector2Scale(side,j*radius*.10f)),2,arrow);
+    }
+    if (movement && !active) mrui_draw_centered_text("JUMP",center.x,center.y-radius*.59f,10,arrow);
+    if (active) DrawLineEx(center,knob,5,accent);
+    DrawCircleV(knob,radius*.43f,active ? accent : brass);
+    DrawCircleV(knob,radius*.43f-2,color_make(25,41,62,255));
+    mrui_draw_centered_text(label,knob.x,knob.y, radius>61 ? 14 : 10,active ? accent : brass);
+}
+static void touch_controls_draw(const GameState *game, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
 {
     TouchLayout layout = touch_layout_make(screen_width, screen_height);
     float r = layout.radius * 0.38f;
     Color arrow = color_make(236, 240, 248, 220);
-    touch_button_draw(layout.left, layout.radius, (game->touch_held & TB_LEFT) != 0u, 0);
-    touch_button_draw(layout.right, layout.radius, (game->touch_held & TB_RIGHT) != 0u, 0);
-    touch_button_draw(layout.jump, layout.jump_radius, (game->touch_held & TB_JUMP) != 0u, 0);
+    touch_button_draw(layout.jump, layout.jump_radius, (game->touch_held & (TB_JUMP | TB_RISE)) != 0u, 0);
     touch_button_draw(layout.place, layout.place_radius, (game->touch_held & TB_PLACE) != 0u, game->run->touch_place);
-    /* arrows: counter-clockwise triangles */
-    DrawTriangle(vector2_make(layout.left.x - r, layout.left.y), vector2_make(layout.left.x + r * 0.7f, layout.left.y + r),
-                 vector2_make(layout.left.x + r * 0.7f, layout.left.y - r), arrow);
-    DrawTriangle(vector2_make(layout.right.x + r, layout.right.y), vector2_make(layout.right.x - r * 0.7f, layout.right.y - r),
-                 vector2_make(layout.right.x - r * 0.7f, layout.right.y + r), arrow);
+    for (int i=0; i<4; i++)
+    {
+        Rectangle box=action_button(i,screen_width,screen_height);
+        const char *label=i==0 ? WEAPON_NAMES[game->run->weapon] : i==1 ? TextFormat("Heal %u",game->run->tonics) : i==2 ? "Dash" : "Forge";
+        int pressed = game->touch_held & (TB_WEAPON << i);
+        int cooling = i==2 && game->dash_cooldown>0;
+        int empty = i==1 && !game->run->tonics;
+        DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
+        Color tint = empty || cooling ? color_make(154,174,192,255) : i==3 ? GOLD : WHITE;
+        mrui_draw_centered_text(label,box.x+box.width*.5f,box.y+box.height*.5f,box.width<70?10:12,tint);
+        if (cooling) DrawRectangle(box.x+4,box.y+box.height-6,(box.width-8)*(1-game->dash_cooldown/1.15f),3,SKYBLUE);
+    }
     DrawTriangle(vector2_make(layout.jump.x, layout.jump.y - r * 1.1f), vector2_make(layout.jump.x - r * 1.1f, layout.jump.y + r * 0.7f),
                  vector2_make(layout.jump.x + r * 1.1f, layout.jump.y + r * 0.7f), arrow);
     /* place: a block with a plus */
     item_icon_draw(game, HOTBAR_ITEMS[game->run->hotbar_index], layout.place.x - r * 0.9f, layout.place.y - r * 0.9f, r * 1.8f, game->run->touch_place ? 1.0f : 0.45f);
-    mrui_draw_centered_text(game->run->touch_place ? "PLACE" : "MINE", layout.place.x, layout.place.y + layout.place_radius + 9.0f * layout.scale,
-                            (int)(10.0f * layout.scale), color_make(220, 226, 240, 200));
+    mrui_draw_centered_text(game->run->touch_place ? "PLACING" : "PLACE", layout.place.x, layout.place.y + layout.place_radius + 9.0f * layout.scale,
+                            10, game->run->touch_place ? GOLD : WHITE);
+
+    const char *motion = (game->touch_held & TB_RISE) ? "JUMP" :
+        fabsf(move.x)>.85f ? "RUN" : move.x!=0 ? "WALK" : "MOVE";
+    touch_stick_draw(layout.move,layout.stick_radius,move,1,motion,color_make(102,202,255,255));
+    int fighting = game->stick_enemy >= 0;
+    const char *label = mining ? "MINE" : "AIM";
+    if (fighting) label = game->stick_weapon == BOW ? "BOW" : game->stick_weapon == PRISM ? "ROD" : "HIT";
+    Color accent = fighting ? TARGET_RED : color_make(103,240,199,255);
+    touch_stick_draw(layout.mine,layout.stick_radius,direction,0,label,accent);
 }
+
 
 /* ---- HUD ---- */
 
 static const char *const HELP_LINES[] = {
-    "A/D move   SPACE jump   LMB mine / attack   SHIFT+LMB place   1-4 hotbar",
-    "Find the purple portal deep below to descend. Death ends the run.",
-    "WHEEL zoom   F5 regenerate floor   H hide help",
-    "Ctrl+Right-Click on the player, an enemy, the ground or the sky: live tuning pod",
-    "Right-Click: command pie (save / load / reset)   Tab: every tunable",
-    "Alt+drag the lantern ring: light radius   Alt+drag up from the player: jump apex",
-    "Ores give gold, crystals heal, slimes and bats drop hearts and torches",
-    "Score = gold + 100 per floor + 5 per kill",
+    "Break three golden seals to summon the Warden and bring the gate up.",
+    "A / D   Walk      SPACE   Jump      X   Dash through a volley",
+    "LMB   Mine or attack      S   Dig down      SHIFT + LMB   Place 1-4",
+    "Q   Swap weapon     F   Fire toward cursor     E   Drink tonic",
+    "C   Forge with gold & ore     M   Map     Wheel   Zoom",
+    "Hunt creatures and gather ore for XP, hearts and attack power.",
+    "Tab   All settings     Ctrl + RMB   Tune target     RMB   Commands",
+    "Alt + drag player or lantern    /    F5 regenerates the floor",
+    "V   Mute    /    Ctrl + RMB on hearts for music and effects",
 };
 #define HELP_LINE_COUNT ((uint32)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0])))
-
-static const char *const TOUCH_HELP_LINES[] = {
-    "Arrows move, big button jumps",
-    "Touch the world to mine or attack",
-    "MINE/PLACE button switches mode; tap the hotbar to pick a block",
-    "Find the purple portal deep below. Touch to hide this.",
-};
 
 static const char *const FLOOR_NAMES[] = {
     "The Shallows", "Rootdeep", "The Hollow", "Glimmer Veins", "The Undercroft", "Ember Halls", "The Abyss",
 };
 
-static void hud_draw(const GameState *game, const GameConfig *config, int screen_width, int screen_height, float time)
-{
-    int32 i;
-    uint32 slot;
-    float y;
-    const Player *player = game->player;
-    Color panel = color_make(12, 16, 24, 170), text = color_make(236, 240, 248, 255);
-    int32 depth = (int32)(player->y + player->height) - game->surface_y[clamp_int32((int32)player->x, 0, WORLD_WIDTH - 1)];
-    int low_health = player->health * 10 <= config->max_health * 3;
-    const char *floor_name = FLOOR_NAMES[(game->run->floor - 1u) % (uint32)ARRAY_COUNT(FLOOR_NAMES)];
-    int compact = screen_width < 640;
-
-    /* hearts, pulsing when low; smaller on narrow (portrait phone) screens */
-    for (i = 0; i < config->max_health; i++)
-    {
-        float base = compact ? 14.0f : 20.0f, step = compact ? 17.0f : 24.0f;
-        float size = base * ((i < player->health && low_health) ? 1.0f + 0.12f * fmaxf(0.0f, sinf(time * 8.0f)) : 1.0f);
-        heart_draw(16.0f + (float)(i % 15) * step - (size - base) * 0.5f, 14.0f + (float)(i / 15) * step - (size - base) * 0.5f, size,
-                   (i < player->health) ? HEART_COLOR : color_make(60, 40, 50, 170));
-    }
-
-    /* run info */
-    y = (config->max_health > 15) ? (compact ? 52.0f : 66.0f) : (compact ? 36.0f : 42.0f);
-    DrawCircleV(vector2_make(24.0f, y + 8.0f), 7.0f, color_make(150, 110, 20, 255));
-    DrawCircleV(vector2_make(24.0f, y + 8.0f), 5.5f, color_make(250, 206, 70, 255));
-    DrawCircleV(vector2_make(22.5f, y + 6.5f), 1.8f, color_make(255, 245, 200, 255));
-    text_shadow_draw(TextFormat("%u", game->run->gold), 38, (int)y + 1, 16, color_make(255, 222, 120, 255));
-    if (compact)
-    {
-        text_shadow_draw(TextFormat("FLOOR %u  %s", game->run->floor, floor_name), 16, (int)y + 22, 12, text);
-        text_shadow_draw(TextFormat("%dm   %u kills", depth > 0 ? depth : 0, game->run->kills), 16, (int)y + 38, 12, text);
-        y += 40.0f;
-    }
-    else
-    {
-        text_shadow_draw(TextFormat("FLOOR %u  %s   %dm   %u kills", game->run->floor, floor_name, depth > 0 ? depth : 0, game->run->kills),
-                         110, (int)y + 1, 16, text);
-    }
-
-    /* hotbar */
-    for (slot = 0; slot < HOTBAR_COUNT; slot++)
-    {
-        Rectangle box = hotbar_slot_rect(slot, screen_width, screen_height, game->touch_mode);
-        uint8 item = HOTBAR_ITEMS[slot];
-        int selected = (slot == game->run->hotbar_index);
-        float icon = box.width * 0.58f;
-        if (selected) box.y -= 4.0f;
-        DrawRectangleRounded(box, 0.25f, 6, selected ? color_make(34, 30, 24, 220) : panel);
-        DrawRectangleRounded(rectangle_make(box.x + 2.0f, box.y + 2.0f, box.width - 4.0f, box.height * 0.4f), 0.4f, 6, color_make(255, 255, 255, 14));
-        DrawRectangleRoundedLinesEx(box, 0.25f, 6, selected ? 2.0f : 1.0f, selected ? MRUI_COL_AMBER : color_make(110, 126, 150, 120));
-        item_icon_draw(game, item, box.x + (box.width - icon) * 0.5f, box.y + box.height * 0.17f, icon, game->run->inventory[item] > 0u ? 1.0f : 0.3f);
-        text_shadow_draw(TextFormat("%u", slot + 1u), (int)box.x + 5, (int)box.y + 3, 10, color_make(160, 172, 196, 255));
-        text_shadow_draw(TextFormat("%u", game->run->inventory[item]), (int)(box.x + box.width) - 6 - MeasureText(TextFormat("%u", game->run->inventory[item]), 12),
-                         (int)(box.y + box.height) - 15, 12, text);
-    }
-
-    /* ore tally, each in its own color */
-    {
-        uint8 ore;
-        int tally_x = 16, tally_y = game->touch_mode ? (int)y + 24 : screen_height - 54;
-        for (ore = TK_COPPER; ore <= TK_CRYSTAL; ore++)
-        {
-            const char *label = TextFormat("%s %u", TILE_INFO[ore].name, game->run->inventory[ore]);
-            item_icon_draw(game, ore, (float)tally_x, (float)tally_y, 14.0f, 1.0f);
-            text_shadow_draw(label, tally_x + 18, tally_y + 1, 12, color_scale(TILE_INFO[ore].color, 1.15f));
-            tally_x += MeasureText(label, 12) + 34;
-        }
-    }
-
-    minimap_draw(game, screen_width, time);
-
-    if (game->run->show_help)
-    {
-        uint32 line, line_count = game->touch_mode ? (uint32)ARRAY_COUNT(TOUCH_HELP_LINES) : HELP_LINE_COUNT;
-        const char *const *lines = game->touch_mode ? TOUCH_HELP_LINES : HELP_LINES;
-        float help_top = game->touch_mode ? y + 46.0f : ((config->max_health > 15) ? 96.0f : 72.0f);
-        float help_width = game->touch_mode ? fminf(440.0f, (float)screen_width - 24.0f) : 600.0f;
-        DrawRectangleRounded(rectangle_make(12.0f, help_top, help_width, 18.0f + (float)line_count * 17.0f), 0.08f, 6, panel);
-        for (line = 0; line < line_count; line++)
-        {
-            const char *label = lines[line];
-#if !defined(__EMSCRIPTEN__)
-            if (game->net.stream)
-            {
-                if (line == 1) label = "Share loot and descend together. Death returns you to the entrance.";
-                if (line == 2) label = "WHEEL zoom   H hide help   Host controls floor regeneration";
-                if (line == 3) label = "Ctrl+Right-Click another miner or the network status to tune multiplayer";
-                if (line == 5 && game->net.local) label = "The host controls movement and world settings. View settings are local.";
-            }
-#endif
-            text_shadow_draw(label, 24, (int)help_top + 10 + (int)line * 17, 12, color_make(210, 220, 235, 255));
-        }
-    }
-    if (game->touch_mode && game->run->mode == GM_PLAYING) touch_controls_draw(game, screen_width, screen_height);
-
-    if (game->run->portal_flash > 0.0f)
-    {
-        DrawRectangle(0, 0, screen_width, screen_height, color_make(150, 80, 255, (int32)(game->run->portal_flash * game->run->portal_flash * 220.0f)));
-        mrui_draw_centered_text(TextFormat("FLOOR %u", game->run->floor), (float)screen_width * 0.5f, (float)screen_height * 0.36f,
-                                44, ColorAlpha(WHITE, fminf(1.0f, game->run->portal_flash * 2.0f)));
-        mrui_draw_centered_text(floor_name, (float)screen_width * 0.5f, (float)screen_height * 0.36f + 40.0f,
-                                22, ColorAlpha(color_make(230, 200, 255, 255), fminf(1.0f, game->run->portal_flash * 2.0f)));
-    }
-
-    if (game->run->mode == GM_DEAD)
-    {
-        DrawRectangleGradientV(0, 0, screen_width, screen_height, color_make(30, 0, 8, 120), color_make(10, 0, 4, 230));
-        mrui_draw_centered_text("YOU DIED", (float)screen_width * 0.5f + 2.0f, (float)screen_height * 0.36f + 3.0f, 60, color_make(0, 0, 0, 160));
-        mrui_draw_centered_text("YOU DIED", (float)screen_width * 0.5f, (float)screen_height * 0.36f, 60, color_make(236, 64, 76, 255));
-        mrui_draw_centered_text(TextFormat("%s, floor %u   gold %u   kills %u   %.0fs", floor_name, game->run->floor, game->run->gold, game->run->kills, game->run->run_time),
-                                (float)screen_width * 0.5f, (float)screen_height * 0.47f, 20, color_make(230, 230, 240, 255));
-        mrui_draw_centered_text(TextFormat("SCORE %u   BEST %u", game_score(game), game->run->best_score),
-                                (float)screen_width * 0.5f, (float)screen_height * 0.53f, 28, color_make(255, 204, 96, 255));
-        mrui_draw_centered_text(game->touch_mode ? "tap for a new run" : "press R for a new run", (float)screen_width * 0.5f, (float)screen_height * 0.61f, 18,
-                                ColorAlpha(color_make(210, 210, 220, 255), 0.55f + 0.45f * sinf(time * 3.0f)));
-    }
-}
+#include "interface.h"
 
 /* ============================================================================
  * 8. Marshal UI glue
@@ -3184,19 +3874,18 @@ static const char *const GROUP_WORLD[]  = { "world_seed", "cave_density", "ore_d
 static const char *const GROUP_ENEMY[]  = { "difficulty", "enemy_spawn_rate", "enemy_speed", "enemy_cap" };
 static const char *const GROUP_VIEW[]   = { "light_radius", "lighting", "sky_color", "camera_zoom", "show_debug" };
 
-enum { GROUP_INDEX_PLAYER, GROUP_INDEX_WORLD, GROUP_INDEX_ENEMY, GROUP_INDEX_VIEW, GROUP_INDEX_NETWORK };
-#if !defined(__EMSCRIPTEN__)
+static const char *const GROUP_AUDIO[] = { "music_volume", "sfx_volume", "mute" };
+
+enum { GROUP_INDEX_PLAYER, GROUP_INDEX_WORLD, GROUP_INDEX_ENEMY, GROUP_INDEX_VIEW, GROUP_INDEX_NETWORK, GROUP_INDEX_AUDIO };
 static const char *const GROUP_NETWORK[] = { "predict_moves", "smooth_guests", "player_tags", "show_debug" };
-#endif
 
 static const MarshalUiContextGroup APP_GROUPS[] = {
     { "PLAYER", GROUP_PLAYER, ARRAY_COUNT(GROUP_PLAYER) },
     { "WORLD",  GROUP_WORLD,  ARRAY_COUNT(GROUP_WORLD) },
     { "ENEMY",  GROUP_ENEMY,  ARRAY_COUNT(GROUP_ENEMY) },
     { "VIEW",   GROUP_VIEW,   ARRAY_COUNT(GROUP_VIEW) },
-#if !defined(__EMSCRIPTEN__)
     { "NETWORK", GROUP_NETWORK, ARRAY_COUNT(GROUP_NETWORK) },
-#endif
+    { "AUDIO",  GROUP_AUDIO,  ARRAY_COUNT(GROUP_AUDIO) },
 };
 
 
@@ -3209,10 +3898,11 @@ static int app_hit_test(Vector2 mouse, void *user)
     int32 tile_x = (int32)floorf(x), tile_y = (int32)floorf(y);
     uint32 i;
 
-#if !defined(__EMSCRIPTEN__)
-    if (game->net.stream)
+    int compact = GetScreenWidth()<840 || GetScreenHeight()<540;
+    if (point_in_box(mouse.x,mouse.y,compact?8:18,compact?8:18,compact?172:256,compact?60:83)) return GROUP_INDEX_AUDIO;
+    if (network_active(game))
     {
-        if (point_in_box(mouse.x,mouse.y,10,GetScreenHeight()-83,330,25)) return GROUP_INDEX_NETWORK;
+        if (point_in_box(mouse.x,mouse.y,compact?8:18,compact?69:103,128,20)) return GROUP_INDEX_NETWORK;
         for (i = 0; i < DELVE_PLAYERS; i++)
         {
             const Guest *g = &game->net.frame.guests[i];
@@ -3221,7 +3911,6 @@ static int app_hit_test(Vector2 mouse, void *user)
         }
         if (game->net.local) return GROUP_INDEX_VIEW;
     }
-#endif
     if (point_in_box(x, y, game->player->x - 0.3f, game->player->y - 0.3f, game->player->width + 0.6f, game->player->height + 0.6f))
         return GROUP_INDEX_PLAYER;
     for (i = 0; i < game->run->enemy_count; i++)
@@ -3396,6 +4085,13 @@ static const SaveField SAVE_RUN_FIELDS[] = {
     { "clean_exit",    MARSHAL_TYPE_UINT8,  1u,         RUN_AT(clean_exit) },
     { "frame_open",    MARSHAL_TYPE_UINT8,  1u,         RUN_AT(frame_open) },
     { "reserved",      MARSHAL_TYPE_UINT8,  3u,         RUN_AT(reserved) },
+    { "level",            MARSHAL_TYPE_UINT32, 1u,         RUN_AT(level) },
+    { "xp",               MARSHAL_TYPE_UINT32, 1u,         RUN_AT(xp) },
+    { "seals",            MARSHAL_TYPE_UINT32, 1u,         RUN_AT(seals) },
+    { "weapon",           MARSHAL_TYPE_UINT32, 1u,         RUN_AT(weapon) },
+    { "gear",             MARSHAL_TYPE_UINT32, 1u,         RUN_AT(gear) },
+    { "tonics",           MARSHAL_TYPE_UINT32, 1u,         RUN_AT(tonics) },
+    { "wardens",          MARSHAL_TYPE_UINT32, 1u,         RUN_AT(wardens) },
 };
 
 static const SaveField SAVE_PLAYER_FIELDS[] = {
@@ -3911,9 +4607,13 @@ static SaveSource game_save_load(GameState *game)
         if (game->enemies[i].kind >= EK_COUNT) game->enemies[i].kind = EK_SLIME;
     for (i = 0; i < game->run->pickup_count; i++)
         if (game->pickups[i].item >= ITEM_COUNT) game->pickups[i].item = TK_DIRT;
+    if (game->run->level == 0u || game->run->level > LEVEL_CAP) game->run->level = 1u;
+    if (game->run->xp >= level_cost(game->run)) game->run->xp = 0u;
+    if (game->run->weapon >= WEAPON_COUNT) game->run->weapon = BLADE;
     game->run->hotbar_index %= HOTBAR_COUNT;
     if (game->run->floor < 1u) game->run->floor = 1u;
     if (game->run->mode != GM_PLAYING) game->run->mode = GM_DEAD;
+    game->run->show_help = 0;
     game->run->portal_x = clamp_int32(game->run->portal_x, 0, WORLD_WIDTH - 2);
     game->run->portal_y = clamp_int32(game->run->portal_y, 0, WORLD_HEIGHT - 3);
     for (i = 0; i < SCARF_POINTS; i++)
@@ -3936,7 +4636,7 @@ static void run_create(GameState *game, const GameConfig *config)
     game->run->clean_exit = 0;
     save_frame_open(game);           /* run_start fills the run; the frame that called us closes it */
     game->run->best_score = 0u;
-    game->run->show_help = 1;
+    game->run->show_help = 0;
     run_start(game, config);
 }
 
@@ -3944,9 +4644,10 @@ static void run_create(GameState *game, const GameConfig *config)
  * 10. Hot-reload entry points
  * ============================================================================ */
 
-#if !defined(__EMSCRIPTEN__)
-#include "multiplayer.c"
+#if defined(__EMSCRIPTEN__)
+#include "browser_stream.h"
 #endif
+#include "multiplayer.c"
 
 static GameState *game_state_from_app(AppState *state)
 {
@@ -3964,6 +4665,13 @@ void app_init(AppState *state)
         if (!state->stream) { perror("Delve multiplayer"); return; }
         fprintf(stderr,"[net] %s %s:%u (UDP, up to %u players)\n",state->server ? "joining" : "hosting",
                 state->server ? state->server : "0.0.0.0",state->port,state->slots);
+    }
+#else
+    if (EM_ASM_INT({return Module.online ? 1 : 0;}))
+    {
+        state->stream = &browser_stream;
+        state->server = "mine";
+        EM_ASM({Module.connectMine($0,$1,$2);}, DELVE_SCHEMA, sizeof(NetFrame), DELVE_PLAYERS);
     }
 #endif
     mrui_init(&state->ui, state->server ? "delve_guest_config.marshal" : CONFIG_FILE);
@@ -3984,6 +4692,7 @@ void app_frame(AppState *state)
     float time;
     Camera2D view;
     TouchInput touch;
+    int stick_mining = 0;
 
 #if !defined(__EMSCRIPTEN__)
     if (state->stream && !ms_compatible(state->stream,DELVE_SCHEMA,sizeof(NetFrame),sizeof(Command)))
@@ -4002,13 +4711,14 @@ void app_frame(AppState *state)
         config_ensure_members(h);
         config = config_read(h);
         game_state_init(game, &config);
-#if !defined(__EMSCRIPTEN__)
+        sound_start(&game->sound);
         game->net.stream = state->stream;
-#endif
         SaveSource source = state->server ? SAVE_SOURCE_NONE : game_save_load(game);
         if (state->server)
         {
             if (!save_layout_create(game, 1)) abort();
+            game->title = 0;
+            game->run->weapon = BLADE;
             game->run->hotbar_index = 0;
             game->run->show_help = 0;
         }
@@ -4047,7 +4757,6 @@ void app_frame(AppState *state)
         mrui_set_status(&state->ui, "Saved run layout changed: new run");
     }
 
-#if !defined(__EMSCRIPTEN__)
     if (state->stream)
     {
         double now = GetTime();
@@ -4064,6 +4773,17 @@ void app_frame(AppState *state)
             EndDrawing();
             return;
         }
+#if defined(__EMSCRIPTEN__)
+        /* Expose confirmed state only after validation and application. */
+        EM_ASM({
+            var m = Module.mine;
+            m.id = $0; m.count = $1; m.seed = $2; m.seals = $3; m.gear = $4;
+            m.x = $5; m.y = $6; m.floor = $7; m.kills = $8; m.touch = $9;
+            document.getElementById('join').hidden = true;
+        }, game->net.frame.guests[game->net.local].id, game->net.count, game->run->run_seed,
+           game->run->seals, game->run->gear, game->net.frame.guests[game->net.local].body.x,
+           game->net.frame.guests[game->net.local].body.y, game->run->floor, game->run->kills, game->touch_mode);
+#endif
         if (now-game->net.rate_time >= 1)
         {
             MsStats stats = ms_stats(state->stream);
@@ -4073,7 +4793,6 @@ void app_frame(AppState *state)
             game->net.rate_time = now;
         }
     }
-#endif
     /* From here to save_frame_close the frame changes the run. */
     save_frame_open(game);
     state->sim_time += dt;
@@ -4085,16 +4804,27 @@ void app_frame(AppState *state)
     alt_down = !state->server && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT));
 
     /* ---- touch: the first touch switches to on-screen controls (browsers only; desktop raylib fakes touches from the mouse) ---- */
+    int web_press = 0;
+    Vector2 press_at = GetMousePosition();
 #if defined(__EMSCRIPTEN__)
+    web_press = EM_ASM_INT({ var press = Module.delvePress; Module.delvePress = 0; return press || 0; });
+    if (web_press)
+    {
+        press_at.x = EM_ASM_INT({return Module.delveX;});
+        press_at.y = EM_ASM_INT({return Module.delveY;});
+        game->touch_mode = web_press == 2;
+    }
     if (GetTouchPointCount() > 0) game->touch_mode = 1;
 #endif
-    if (game->touch_mode) touch = touch_input_read(game, screen_width, screen_height);
+    if (game->touch_mode) touch = touch_input_read(game, screen_width, screen_height, web_press == 2, press_at);
     else
     {
         touch.held = 0u;
         touch.pressed = 0u;
         touch.aiming = 0;
         touch.aim = vector2_make(0.0f, 0.0f);
+        touch.move = vector2_make(0,0);
+        touch.dig = vector2_make(0,0);
         touch.any_new_touch = 0;
     }
 
@@ -4115,14 +4845,47 @@ void app_frame(AppState *state)
     mouse_tiles = vector2_make(mouse_world.x / TILE_PIXELS, mouse_world.y / TILE_PIXELS);
 
     /* ---- keys ---- */
-    if (!ui_typing)
+    int clicked = game->touch_mode ? touch.any_new_touch : web_press || IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    int was_modal = game->title || game->forge_open || game->run->show_help;
+    if (game->title)
+    {
+        if (clicked || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))
+        {
+            game->title = 0;
+            if (game->run->mode == GM_DEAD) run_start(game,&config);
+            sound_play(&game->sound, FX_PORTAL);
+            state->ui.status_timer = 0;
+        }
+    }
+    else if (!ui_busy && !ui_typing && game->run->mode == GM_PLAYING)
+    {
+        if (IsKeyPressed(KEY_ESCAPE)) game->forge_open = game->run->show_help = 0;
+        else if (IsKeyPressed(KEY_C) || (!game->forge_open && (touch.pressed & TB_FORGE)))
+        {
+            game->notice_time = 0;
+            game->forge_open = !game->forge_open;
+            game->run->show_help = 0;
+        }
+        else if (game->forge_open)
+            forge_input(game,screen_width,screen_height,clicked ? press_at : mouse,clicked);
+        else if (IsKeyPressed(KEY_H) || (game->run->show_help && clicked)) game->run->show_help = !game->run->show_help;
+        else if (IsKeyPressed(KEY_M)) game->show_map = !game->show_map;
+    }
+    int paused = was_modal || game->title || game->forge_open || game->run->show_help;
+    if (paused) game->wait_release = 1;
+    else if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !touch.aiming && !(touch.held & TB_MINE)) game->wait_release = 0;
+    if (!ui_typing && !paused && !ui_busy)
     {
         uint32 slot;
         for (slot = 0; slot < HOTBAR_COUNT; slot++)
         {
             if (IsKeyPressed(KEY_ONE + (int)slot)) game->run->hotbar_index = slot;
         }
-        if (IsKeyPressed(KEY_H)) game->run->show_help = (uint8)!game->run->show_help;
+        if (IsKeyPressed(KEY_V))
+        {
+            marshal_boolean_root_set(h,"mute",!config.mute);
+            announce(game,config.mute ? "Sound on" : "Muted");
+        }
         if (!state->server && IsKeyPressed(KEY_F5))
         {
             floor_enter(game, &config);
@@ -4130,7 +4893,7 @@ void app_frame(AppState *state)
         }
         if (game->run->mode == GM_DEAD && IsKeyPressed(KEY_R)) run_start(game, &config);
     }
-    if (game->touch_mode)
+    if (game->touch_mode && !paused)
     {
         uint32 slot;
         for (slot = 0; slot < HOTBAR_COUNT; slot++)
@@ -4138,7 +4901,6 @@ void app_frame(AppState *state)
             if (touch.pressed & (TB_SLOT0 << slot)) game->run->hotbar_index = slot;
         }
         if (touch.pressed & TB_PLACE) game->run->touch_place = (uint8)!game->run->touch_place;
-        if (touch.any_new_touch && game->run->show_help) game->run->show_help = 0;
         if (touch.any_new_touch && game->run->mode == GM_DEAD) run_start(game, &config);
     }
 
@@ -4152,36 +4914,90 @@ void app_frame(AppState *state)
         if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) input.move_x += 1.0f;
         input.jump_pressed = IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_W) || IsKeyPressed(KEY_UP);
         input.jump_held = IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_W) || IsKeyDown(KEY_UP);
-        if (touch.held & TB_LEFT) input.move_x -= 1.0f;
-        if (touch.held & TB_RIGHT) input.move_x += 1.0f;
-        if (touch.pressed & TB_JUMP) input.jump_pressed = 1;
-        if (touch.held & TB_JUMP) input.jump_held = 1;
+        if (touch.held & TB_MOVE) input.move_x = touch.move.x;
+        if (touch.pressed & (TB_JUMP | TB_RISE)) input.jump_pressed = 1;
+        if (touch.held & (TB_JUMP | TB_RISE)) input.jump_held = 1;
     }
+    if (!state->stream && game->impact_time > 0) { game->impact_time -= dt; dt *= .3f; }
+    game->notice_time -= dt;
+    if (paused) dt = 0;
+    game->slash_time -= dt;
+    if (!(touch.held & TB_MINE) || paused || ui_busy || alt_down || game->wait_release ||
+        game->drag_mode != DM_NONE || game->run->mode != GM_PLAYING || IsKeyDown(KEY_F) || IsKeyDown(KEY_S))
+        stick_clear(game);
+    if (state->stream)
     {
-        int use = game->touch_mode ? touch.aiming :
-                  !ui_busy && !alt_down && game->drag_mode == DM_NONE && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        int active = !paused && !ui_busy && !alt_down && !game->wait_release;
+        int use = active && (game->touch_mode ? touch.aiming : IsMouseButtonDown(MOUSE_BUTTON_LEFT));
         int place = game->touch_mode ? game->run->touch_place : IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-#if !defined(__EMSCRIPTEN__)
-        if (state->stream) network_step(game,&config,input,mouse_tiles,use,place,fminf(GetFrameTime(),0.1f));
-        else
-#endif
+        if (active)
         {
-            if (game->run->mode == GM_PLAYING)
+            if (IsKeyPressed(KEY_X) || (touch.pressed & TB_DASH)) game->net.pending_actions |= ACT_DASH;
+            if (IsKeyPressed(KEY_E) || (touch.pressed & TB_DRINK)) game->net.pending_actions |= ACT_DRINK;
+            if (IsKeyPressed(KEY_Q) || (touch.pressed & TB_WEAPON))
             {
-                game->run->run_time += dt;
-                player_update(game,game->player,&config,input,dt);
-                local_tool_update(game,&config,mouse_tiles,use,place,dt);
-                if (player_touches_portal(game,game->player))
-                {
-                    game->run->floor++;
-                    player_heal(game->player,3,config.max_health);
-                    floor_enter(game,&config);
-                    game->run->portal_flash = 1.0f;
-                }
+                RunState *r = game->run;
+                r->weapon = (r->weapon+1) % (r->gear & GEAR(ROD) ? 3 : 2);
+                announce(game,WEAPON_NAMES[r->weapon]);
             }
-            enemy_array_update(game,&config,dt);
-            pickup_array_update(game,&config,dt);
+            if (IsKeyDown(KEY_F)) use = NET_FIRE;
+            else if (IsKeyDown(KEY_S)) use = NET_DIG_DOWN;
+            else if (touch.held & TB_MINE)
+            {
+                place = 0;
+                stick_mining = stick_update(game,&config,touch.dig,dt,&mouse_tiles);
+                use = stick_mining ? TOOL_MINE_ONLY : game->stick_enemy < 0 ? TOOL_IDLE :
+                      game->stick_weapon == BOW ? NET_BOW : NET_FIRE;
+            }
         }
+        if (paused) input = (PlayerInput){0};
+        network_step(game,&config,input,mouse_tiles,use,place,fminf(GetFrameTime(),0.1f));
+    }
+    else if (!paused && game->run->mode == GM_PLAYING)
+    {
+        game->run->run_time += dt;
+        RunState *r = game->run;
+        if (!ui_busy && !alt_down)
+        {
+            if (IsKeyPressed(KEY_X) || (touch.pressed & TB_DASH)) dash(game,input.move_x == 0 ? 0 : signf(input.move_x));
+            if (IsKeyPressed(KEY_Q) || (touch.pressed & TB_WEAPON))
+            {
+                r->weapon = (r->weapon+1) % (r->gear & GEAR(ROD) ? 3 : 2);
+                announce(game, WEAPON_NAMES[r->weapon]);
+            }
+            if (IsKeyPressed(KEY_E) || (touch.pressed & TB_DRINK)) drink(game,&config);
+        }
+        player_update(game, game->player, &config, input, dt);
+        if (!ui_busy && !alt_down && !game->wait_release && game->drag_mode == DM_NONE)
+        {
+            Vector2 origin = player_center(game->player);
+            int aim = game->touch_mode ? touch.aiming : IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+            int place = game->touch_mode ? r->touch_place : IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            if (IsKeyDown(KEY_F)) weapon_fire(game,&config,atan2f(mouse_tiles.y-origin.y,mouse_tiles.x-origin.x),r->weapon);
+            else if (IsKeyDown(KEY_S))
+            {
+                dig_down(game,&config,dt);
+            }
+            else if (touch.held & TB_MINE)
+            {
+                stick_mining = stick_update(game,&config,touch.dig,dt,&mouse_tiles);
+            }
+            else local_tool_update(game, &config, mouse_tiles, aim, place, dt);
+        }
+        bolts_update(game, dt);
+        if (game->run->mode == GM_PLAYING && player_touches_portal(game,game->player))
+        {
+            sound_play(&game->sound, FX_PORTAL);
+            game->run->floor++;
+            player_heal(game->player, 3, health_limit(game->run, &config));
+            floor_enter(game, &config);
+            game->run->portal_flash = 1.0f;
+        }
+    }
+    if (!state->stream && !paused && game->run->mode == GM_PLAYING)
+    {
+        enemy_array_update(game, &config, dt);
+        pickup_array_update(game, &config, dt);
     }
     particle_array_update(game, dt);
     scarf_update(game, dt, time);
@@ -4189,9 +5005,20 @@ void app_frame(AppState *state)
     game->hurt_flash = fmaxf(0.0f, game->hurt_flash - dt * 2.0f);
     game->run->portal_flash = fmaxf(0.0f, game->run->portal_flash - dt * 0.8f);
 
-    if (!ui_busy && !game->touch_mode) direct_manipulation_update(game, h, &config, mouse_tiles, alt_down);
+    if (!state->server && !paused && !ui_busy && !game->touch_mode) direct_manipulation_update(game, h, &config, mouse_tiles, alt_down);
     else game->drag_mode = DM_NONE;
     save_frame_close(game);
+
+    float depth = game->player->y - game->surface_y[clamp_int32((int)game->player->x,0,WORLD_WIDTH-1)];
+    float danger = game->run->seals == 3 ? 1 : 0;
+    for (uint32 i=0; i<game->run->enemy_count; i++)
+    {
+        Enemy *e = &game->enemies[i];
+        float distance = Vector2Distance(player_center(game->player),vector2_make(e->x,e->y));
+        danger = fmaxf(danger, .75f-distance*.06f);
+    }
+    sound_update(&game->sound, config.mute ? 0 : mrui_clampf(config.music_volume,0,1),
+                 config.mute ? 0 : mrui_clampf(config.sfx_volume,0,1), mrui_clampf(depth/30,0,1), paused ? 0 : danger);
 
     /* ---- autosave config ---- */
     game->save_timer += dt;
@@ -4216,7 +5043,7 @@ void app_frame(AppState *state)
     view_y1 = clamp_int32((int32)ceilf(bottom_right.y / TILE_PIXELS) + 1, 0, WORLD_HEIGHT - 1);
 
     light_map_compute(game, &config, view_x0, view_y0, view_x1, view_y1);
-    ambient_update(game, view_x0, view_y0, view_x1, view_y1, dt);
+    if (!paused) ambient_update(game, view_x0, view_y0, view_x1, view_y1, dt);
 
     /* ---- GPU art: baked on first use and after every reload ---- */
     if (!game->art_ready || game->art_reload != state->reload_count)
@@ -4268,15 +5095,11 @@ void app_frame(AppState *state)
     world_draw(game, view_x0, view_y0, view_x1, view_y1, time);
     pickup_array_draw(game, time);
     enemy_array_draw(game, time);
-#if !defined(__EMSCRIPTEN__)
     if (state->stream) network_draw_players(game,&config,time);
-#endif
     if (game->run->mode == GM_PLAYING)
     {
         uint32 slot = 0;
-#if !defined(__EMSCRIPTEN__)
         slot = game->net.local;
-#endif
         player_draw(game,game->player,&config,time,slot);
     }
     particle_array_draw(game, 0);
@@ -4295,8 +5118,60 @@ void app_frame(AppState *state)
     glow_pass_draw(game, &config, view_x0, view_y0, view_x1, view_y1, time);
     EndBlendMode();
 
-    /* cursor tile: white within reach, red beyond */
-    if (!ui_busy && game->run->mode == GM_PLAYING && (!game->touch_mode || touch.aiming))
+    if (game->slash_time > 0)
+    {
+        Vector2 c = Vector2Scale(player_center(game->player),TILE_PIXELS);
+        float a = game->player->swing_angle * RAD2DEG;
+        float radius = 62 - game->slash_time*90;
+        DrawRing(c, radius-8*game->slash_time*5,radius,a-69,a+69,24,ColorAlpha(GOLD,game->slash_time*3));
+        DrawRing(c, radius-1,radius+1,a-53,a+53,24,ColorAlpha(WHITE,game->slash_time*4));
+    }
+    for (uint32 i=0; i<game->bolt_count; i++)
+    {
+        Bolt *b = &game->bolts[i];
+        Vector2 at = Vector2Scale(b->at,TILE_PIXELS);
+        Vector2 tail = Vector2Subtract(at,Vector2Scale(b->velocity,.52f));
+        Color col = b->kind==HOSTILE ? color_make(255,67,46,255) : b->kind==PRISM ? VIOLET : GOLD;
+        glow_draw(game,at,26,ColorAlpha(col,.65f));
+        DrawLineEx(at,tail,2,col);
+        DrawCircleV(at,b->kind==HOSTILE ? 4 : 2.5f,col);
+        DrawCircleV(at,1.6f,WHITE);
+    }
+
+    /* Keep the stick's aim visible even when the ray only reaches empty air. */
+    if (!paused && !ui_busy && game->run->mode == GM_PLAYING && (touch.held & TB_MINE) &&
+        !game->wait_release && Vector2LengthSqr(touch.dig) > 0)
+    {
+        Vector2 origin = player_center(game->player);
+        Vector2 direction = touch.dig;
+        float distance = stick_mining ? Vector2Distance(origin,mouse_tiles)-.6f : config.reach;
+        Color tint = stick_mining ? MINT : IVORY;
+        if (game->stick_enemy >= 0 && (uint32)game->stick_enemy < game->run->enemy_count)
+        {
+            const Enemy *foe = &game->enemies[game->stick_enemy];
+            Vector2 to = Vector2Subtract(enemy_center(foe),origin);
+            direction = Vector2Normalize(to);
+            distance = Vector2Length(to)-foe->width*.5f-.25f;
+            tint = TARGET_RED;
+        }
+        for (float d = .85f; d < distance; d += .45f)
+        {
+            Vector2 point = Vector2Scale(Vector2Add(origin,Vector2Scale(direction,d)),TILE_PIXELS);
+            DrawCircleV(point,1.3f,INK);
+            DrawCircleV(point,.85f,tint);
+        }
+        if (stick_mining)
+        {
+            float x = floorf(mouse_tiles.x)*TILE_PIXELS, y = floorf(mouse_tiles.y)*TILE_PIXELS;
+            Rectangle tile = rectangle_make(x,y,TILE_PIXELS,TILE_PIXELS);
+            DrawRectangleRec(tile,ColorAlpha(MINT,.13f));
+            DrawRectangleLinesEx(rectangle_make(x-1,y-1,TILE_PIXELS+2,TILE_PIXELS+2),3,INK);
+            DrawRectangleLinesEx(tile,1.6f,MINT);
+            DrawRectangleRec(rectangle_make(x,y+TILE_PIXELS+1,TILE_PIXELS,2),INK);
+            DrawRectangleRec(rectangle_make(x,y+TILE_PIXELS+1,TILE_PIXELS*game->run->mine_progress,2),BRASS);
+        }
+    }
+    else if (!paused && !ui_busy && game->run->mode == GM_PLAYING && (!game->touch_mode || touch.aiming))
     {
         int in_reach = Vector2Distance(mouse_tiles, player_center(game->player)) <= config.reach;
         Rectangle cursor = rectangle_make(floorf(mouse_tiles.x) * TILE_PIXELS, floorf(mouse_tiles.y) * TILE_PIXELS, TILE_PIXELS, TILE_PIXELS);
@@ -4304,7 +5179,7 @@ void app_frame(AppState *state)
         DrawRectangleRounded(cursor, 0.25f, 4, in_reach ? color_make(255, 255, 255, (int32)(24.0f * pulse)) : color_make(255, 80, 80, 16));
         DrawRectangleRoundedLinesEx(cursor, 0.25f, 4, 1.0f, in_reach ? color_make(255, 255, 255, (int32)(200.0f * pulse)) : color_make(255, 80, 80, 90));
     }
-    if (game->run->mode == GM_PLAYING) manipulation_handles_draw(game, &config, mouse_tiles, alt_down && !ui_busy);
+    if (!paused && game->run->mode == GM_PLAYING) manipulation_handles_draw(game, &config, mouse_tiles, alt_down && !ui_busy);
     if (config.show_debug) debug_draw(game);
     EndMode2D();
 
@@ -4314,21 +5189,25 @@ void app_frame(AppState *state)
         DrawRectangleGradientV(0, 0, screen_width, screen_height, color_make(255, 30, 40, (int32)(game->hurt_flash * 50.0f)),
                                color_make(255, 30, 40, (int32)(game->hurt_flash * 110.0f)));
 
-    hud_draw(game, &config, screen_width, screen_height, time);
-#if !defined(__EMSCRIPTEN__)
-    if (state->stream)
+    int tuning = !game->touch_mode && !paused && (ui_busy || state->ui.status_timer > 0 || state->ui.show_schema_hud ||
+                  IsKeyPressed(KEY_TAB) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
+    if (game->stick_enemy >= 0 && (uint32)game->stick_enemy < game->run->enemy_count && game->run->mode == GM_PLAYING)
+        combat_marker_draw(&game->enemies[game->stick_enemy],view);
+    if (!tuning) hud_draw(game, &config, screen_width, screen_height, time, touch.dig, touch.move, stick_mining);
+    if (state->stream && !tuning && !game->forge_open && !game->run->show_help)
     {
-        text_shadow_draw(TextFormat("%s P%u   %u online   %.1f KB/s %s",
-                         state->server ? "GUEST" : "HOST",game->net.local+1,game->net.count,
-                         game->net.rate,state->server ? "in" : "out"),16,screen_height-76,14,MRUI_COL_CYAN);
+        int compact = screen_width < 840 || screen_height < 540;
+        int x = compact ? 8 : 18, y = compact ? 69 : 103;
+        if (game->touch_mode && screen_width < 680) y = screen_width < 500 ? 172 : 119;
+        plaque(x,y,128,20,BORDER);
+        mrui_draw_centered_text(TextFormat("P%u   /   %u ONLINE",game->net.local+!!game->net.frame.guests[0].id,game->net.count),x+64,y+10,12,MINT);
     }
-#endif
     if (config.show_debug)
         DrawText(TextFormat("%d fps   save %.2f ms, %u KB every %.1f s", GetFPS(), game->save_milliseconds, (uint32)(game->save_size / 1024u), config.save_interval),
                  12, screen_height - 22, 10, RAYWHITE);
 
     /* The tuning UI needs a mouse and keyboard: touch screens get the plain game. */
-    if (!game->touch_mode)
+    if (tuning)
         mrui_update_and_draw(&state->config, &state->ui, config_create_default, app_hit_test, game,
                              APP_GROUPS, ARRAY_COUNT(APP_GROUPS), screen_width, screen_height);
 
@@ -4338,7 +5217,11 @@ void app_frame(AppState *state)
 void app_shutdown(AppState *state)
 {
     GameState *game = game_state_from_app(state);
-    if (!state->server && game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState)) game_save_write(game, state, 1);
+    if (game->magic == GAME_MAGIC && game->layout_size == (uint32)sizeof(GameState))
+    {
+        sound_stop(&game->sound);
+        if (!state->server) game_save_write(game, state, 1);
+    }
     if (state->config != NULL)
     {
         if (!state->server) config_autosave(state->config, &state->ui);

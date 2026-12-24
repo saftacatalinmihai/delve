@@ -1,9 +1,10 @@
-/* Desktop co-op, included by game.c. Simulate all players on the host. The
+/* LAN and web co-op, included by game.c. Simulate all players on the host. The
    client runs only collision/movement against its last confirmed terrain. */
 static PlayerInput command_movement(Command cmd, uint32 processed)
 {
     PlayerInput input;
     input.move_x = (float)!!cmd.right - (float)!!cmd.left;
+    if (cmd.speed) input.move_x *= cmd.speed / 255.0f;
     input.jump_pressed = cmd.jump > processed && cmd.jump <= cmd.sequence;
     input.jump_held = !!cmd.held;
     return input;
@@ -13,19 +14,29 @@ static void guest_spawn(GameState *game, uint32 slot, const GameConfig *config)
 {
     Guest *g = &game->net.frame.guests[slot];
     player_reset_at_spawn(game, &g->body, slot);
-    g->body.health = config->max_health;
+    g->body.health = health_limit(game->run,config);
+    g->jumped = 0;
+    g->dash_time = g->dash_cooldown = g->slash_time = 0;
     g->tool.x = g->tool.y = -1;
     g->tool.progress = 0;
 }
 
-static void network_publish(GameState *game, const GameConfig *config)
+static void network_capture_frame(GameState *game, const GameConfig *config)
 {
     Multiplayer *net = &game->net;
     NetFrame *f = &net->frame;
     RunState *r = game->run;
-    f->guests[0].id = 1;
+    f->guests[0].id = !net->dedicated;
     f->guests[0].body = *game->player;
     f->guests[0].tool = (Tool){r->mine_x,r->mine_y,r->mine_progress,r->hotbar_index};
+    f->level = r->level;
+    f->xp = r->xp;
+    f->gear = r->gear;
+    f->seals = r->seals;
+    f->tonics = r->tonics;
+    f->wardens = r->wardens;
+    f->bolt_count = game->bolt_count;
+    memcpy(f->bolts,game->bolts,f->bolt_count*sizeof(Bolt));
     f->seed = r->run_seed;
     f->floor = r->floor;
     f->gold = r->gold;
@@ -46,25 +57,100 @@ static void network_publish(GameState *game, const GameConfig *config)
     memcpy(f->pickups,game->pickups,r->pickup_count*sizeof(Pickup));
     memcpy(f->surface_y,game->surface_y,sizeof f->surface_y);
     memcpy(f->tiles,game->tiles,sizeof f->tiles);
-    ms_publish(net->stream,f);
 }
 
-static void network_host_tick(GameState *game, const GameConfig *config, Command local)
+static void network_publish(GameState *game, const GameConfig *config)
+{
+    network_capture_frame(game,config);
+    if (game->net.stream) ms_publish(game->net.stream,&game->net.frame);
+}
+
+/* The same authoritative tool and combat code runs for every miner. */
+static void network_control(GameState *game, const GameConfig *config, Command cmd, uint32 processed)
+{
+    PlayerInput move = command_movement(cmd,processed);
+    if (cmd.action_tick > processed && cmd.action_tick <= cmd.sequence)
+    {
+        if (cmd.actions & ACT_DASH) dash(game,move.move_x ? signf(move.move_x) : 0);
+        if (cmd.actions & ACT_DRINK) drink(game,config);
+        if (cmd.recipe && cmd.recipe <= RECIPE_COUNT) forge(game,cmd.recipe-1);
+    }
+    game->slash_time = fmaxf(0,game->slash_time-NET_DT);
+    player_update(game,game->player,config,move,NET_DT);
+    if (cmd.use == NET_DIG_DOWN) dig_down(game,config,NET_DT);
+    else if (cmd.use == NET_FIRE || cmd.use == NET_BOW)
+    {
+        Vector2 v = Vector2Subtract(cmd.aim,player_center(game->player));
+        weapon_fire(game,config,atan2f(v.y,v.x),cmd.use == NET_BOW ? BOW : game->run->weapon);
+    }
+    else local_tool_update(game,config,cmd.aim,cmd.use,cmd.place,NET_DT);
+}
+
+/* Swap only the active miner's transient fields. The world, enemies, loot and
+   Marshal inventory remain shared. Restore the host before updating the world. */
+static void network_guest_tick(GameState *game, Guest *g, const GameConfig *config, Command cmd)
+{
+    RunState *r = game->run;
+    Player *host = game->player;
+    Tool saved = {r->mine_x,r->mine_y,r->mine_progress,r->hotbar_index};
+    uint32 weapon = r->weapon;
+    float dash_time = game->dash_time, cooldown = game->dash_cooldown, slash = game->slash_time;
+    uint8 jumped = game->jumped;
+    game->player = &g->body;
+    game->jumped = g->jumped;
+    game->dash_time = g->dash_time;
+    game->dash_cooldown = g->dash_cooldown;
+    game->slash_time = g->slash_time;
+    r->weapon = cmd.weapon <= ((r->gear & GEAR(ROD)) ? PRISM : BOW) ? cmd.weapon : BLADE;
+    r->hotbar_index = cmd.slot % HOTBAR_COUNT;
+    r->mine_x = g->tool.x;
+    r->mine_y = g->tool.y;
+    r->mine_progress = g->tool.progress;
+    network_control(game,config,cmd,g->processed);
+    g->tool = (Tool){r->mine_x,r->mine_y,r->mine_progress,r->hotbar_index};
+    g->jumped = game->jumped;
+    g->dash_time = game->dash_time;
+    g->dash_cooldown = game->dash_cooldown;
+    g->slash_time = game->slash_time;
+    r->mine_x = saved.x;
+    r->mine_y = saved.y;
+    r->mine_progress = saved.progress;
+    r->hotbar_index = saved.slot;
+    r->weapon = weapon;
+    game->player = host;
+    game->jumped = jumped;
+    game->dash_time = dash_time;
+    game->dash_cooldown = cooldown;
+    game->slash_time = slash;
+}
+
+typedef uint32 (*NetworkInputFn)(const void *context, uint32 slot, Command *out);
+
+static uint32 network_stream_input(const void *context, uint32 slot, Command *out)
+{
+    return ms_input((const MsStream *)context,slot,out);
+}
+
+static void network_host_step(GameState *game, const GameConfig *config, Command local,
+                              uint32 max_slots, NetworkInputFn input_fn, const void *input_ctx)
 {
     Multiplayer *net = &game->net;
     RunState *run = game->run;
-    uint32 slot;
+    uint32 slot, limit = max_slots <= DELVE_PLAYERS ? max_slots : DELVE_PLAYERS;
     int descend;
-    net->count = 1;
+    net->count = !net->dedicated;
     run->run_time += NET_DT;
-    player_update(game,game->player,config,command_movement(local,local.sequence-1),NET_DT);
-    local_tool_update(game,config,local.aim,local.use,local.place,NET_DT);
-    descend = player_touches_portal(game,game->player);
-    for (slot = 1; slot < DELVE_PLAYERS; slot++)
+    descend = 0;
+    if (!net->dedicated)
+    {
+        network_control(game,config,local,local.sequence-1);
+        descend = player_touches_portal(game,game->player);
+    }
+    for (slot = 1; slot < limit; slot++)
     {
         Guest *g = &net->frame.guests[slot];
-        Command cmd;
-        uint32 session = ms_input(net->stream,slot,&cmd);
+        Command cmd = {0};
+        uint32 session = input_fn ? input_fn(input_ctx,slot,&cmd) : 0;
         if (net->sessions[slot] != session)
         {
             net->sessions[slot] = session;
@@ -83,9 +169,7 @@ static void network_host_tick(GameState *game, const GameConfig *config, Command
             cmd.aim = player_center(&g->body);
             cmd.use = 0;
         }
-        g->tool.slot = cmd.slot % HOTBAR_COUNT;
-        player_update(game,&g->body,config,command_movement(cmd,g->processed),NET_DT);
-        tool_update(game,&g->body,&g->tool,config,cmd.aim,cmd.use,cmd.place,NET_DT);
+        network_guest_tick(game,g,config,cmd);
         if (cmd.sequence > g->processed) g->processed = cmd.sequence;
         if (player_touches_portal(game,&g->body)) descend = 1;
     }
@@ -96,6 +180,7 @@ static void network_host_tick(GameState *game, const GameConfig *config, Command
         floor_enter(game,config);
         run->portal_flash = 1;
     }
+    bolts_update(game,NET_DT);
     enemy_array_update(game,config,NET_DT);
     pickup_array_update(game,config,NET_DT);
     if (game->player->health <= 0)
@@ -104,11 +189,16 @@ static void network_host_tick(GameState *game, const GameConfig *config, Command
         game->player->health = config->max_health;
         run->mine_progress = 0;
     }
-    for (slot = 1; slot < DELVE_PLAYERS; slot++)
+    for (slot = 1; slot < limit; slot++)
     {
         Guest *g = &net->frame.guests[slot];
         if (g->id && g->body.health <= 0) guest_spawn(game,slot,config);
     }
+}
+
+static void network_host_tick(GameState *game, const GameConfig *config, Command local)
+{
+    network_host_step(game,config,local,DELVE_PLAYERS,network_stream_input,game->net.stream);
     network_publish(game,config);
 }
 
@@ -118,7 +208,7 @@ static int frame_valid(const NetFrame *f)
 {
     uint32 i;
     const uint8 *tiles = (const uint8 *)f->tiles;
-    if (!f->floor || !f->guests[0].id || f->enemy_count > ENEMY_MAX || f->pickup_count > PICKUP_MAX ||
+    if (!f->floor || !f->level || f->level > LEVEL_CAP || f->bolt_count > ARRAY_COUNT(f->bolts) || f->enemy_count > ENEMY_MAX || f->pickup_count > PICKUP_MAX ||
         f->portal_x < 0 || f->portal_x > WORLD_WIDTH-2 || f->portal_y < 0 || f->portal_y > WORLD_HEIGHT-3 ||
         f->max_health < 1 || f->max_health > 1000 ||
         !(f->gravity >= 1 && f->gravity <= 10000) || !(f->move_speed >= 0 && f->move_speed <= 500) ||
@@ -161,6 +251,9 @@ static int network_receive(GameState *game, GameConfig *config)
     {
         net->applied = net->sequence = net->jump = 0;
         net->jump_pressed = 0;
+        net->pending_actions = net->pending_recipe = 0;
+        net->action_tick = 0;
+        net->accumulator = 0;
         return 0;
     }
     self = &f->guests[stats.slot];
@@ -181,6 +274,22 @@ static int network_receive(GameState *game, GameConfig *config)
     net->frame.epoch = f->epoch;
     net->count = 0;
     for (i = 0; i < DELVE_PLAYERS; i++) if (f->guests[i].id) net->count++;
+    if (!reset && f->seals > r->seals) sound_play(&game->sound,FX_ORE);
+    if (!reset && f->gear != r->gear) sound_play(&game->sound,FX_FORGE);
+    if (!reset && f->level > r->level) sound_play(&game->sound,FX_LEVEL);
+    if (!reset && f->tonics < r->tonics) sound_play(&game->sound,FX_HEAL);
+    r->level = f->level;
+    r->xp = f->xp;
+    r->seals = f->seals;
+    r->gear = f->gear;
+    r->tonics = f->tonics;
+    r->wardens = f->wardens;
+    game->jumped = self->jumped;
+    game->dash_time = self->dash_time;
+    game->dash_cooldown = self->dash_cooldown;
+    game->slash_time = self->slash_time;
+    game->bolt_count = f->bolt_count;
+    memcpy(game->bolts,f->bolts,f->bolt_count*sizeof(Bolt));
     r->run_seed = f->seed;
     r->floor = f->floor;
     r->gold = f->gold;
@@ -207,7 +316,10 @@ static int network_receive(GameState *game, GameConfig *config)
         game->particle_count = 0;
         r->portal_flash = 1;
     }
-    if (game->player->health > self->body.health) game->hurt_flash = 1;
+    if (!reset && game->player->health > self->body.health) { game->hurt_flash = 1; sound_play(&game->sound,FX_HURT); }
+    if (!reset && self->body.attack_cooldown > game->player->attack_cooldown)
+        sound_play(&game->sound,self->slash_time > 0 ? FX_SLASH : r->weapon == PRISM ? FX_MAGIC : FX_BOW);
+    else if (!reset && self->body.swing_timer > game->player->swing_timer) sound_play(&game->sound,FX_MINE);
     *game->player = self->body;
     if (!reset && self->processed <= net->sequence && net->sequence-self->processed < INPUT_HISTORY)
         for (i = self->processed; i < net->sequence; i++)
@@ -221,7 +333,11 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
     Multiplayer *net = &game->net;
     net->jump_pressed |= input.jump_pressed;
     net->accumulator += dt;
+#if defined(__EMSCRIPTEN__)
+    net->blend = fminf(1,net->blend+dt*20); /* gateway publishes at 20 Hz */
+#else
     net->blend = fminf(1,net->blend+dt/NET_DT);
+#endif
     while (net->accumulator >= NET_DT)
     {
         Command cmd = {0};
@@ -234,7 +350,19 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         cmd.left = input.move_x < 0;
         cmd.right = input.move_x > 0;
         cmd.held = !!input.jump_held;
-        cmd.use = !!use;
+        cmd.speed = (uint8)(fabsf(input.move_x)*255);
+        cmd.use = (uint8)use;
+        cmd.weapon = (uint8)game->run->weapon;
+        if (net->pending_actions || net->pending_recipe)
+        {
+            net->action_tick = cmd.sequence;
+            net->actions = net->pending_actions;
+            net->recipe = net->pending_recipe;
+            net->pending_actions = net->pending_recipe = 0;
+        }
+        cmd.action_tick = net->action_tick;
+        cmd.actions = net->actions;
+        cmd.recipe = net->recipe;
         cmd.place = !!place;
         cmd.slot = (uint8)game->run->hotbar_index;
         if (net->local)
@@ -243,7 +371,9 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
             ms_send(net->stream,&cmd);
             network_predict(game,config,cmd);
         }
+#if !defined(__EMSCRIPTEN__)
         else network_host_tick(game,config,cmd);
+#endif
     }
 }
 
@@ -267,7 +397,7 @@ static void network_draw_players(const GameState *game, const GameConfig *config
         player_draw(game,&p,config,time,i);
         if (config->player_tags)
         {
-            const char *label = TextFormat("P%u",i+1);
+            const char *label = TextFormat("P%u",i+!!net->frame.guests[0].id);
             text_shadow_draw(label,(int)((p.x+p.width*0.5f)*TILE_PIXELS)-MeasureText(label,10)/2,
                              (int)(p.y*TILE_PIXELS)-14,10,RAYWHITE);
         }

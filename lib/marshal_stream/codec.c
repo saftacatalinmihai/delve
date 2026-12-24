@@ -29,7 +29,7 @@ uint32_t ms_pack(ZSTD_CCtx *ctx, uint8_t *dst, uint32_t capacity, const void *fr
         }
         if (i >= size)
         {
-            if (at < 448) return at;
+            if (!ctx || at < 448) return at;
             compressed = ZSTD_compressCCtx(ctx,packed,at-1,dst+1,at-1,1);
             if (ZSTD_isError(compressed) || compressed >= at-1) return at;
             dst[0] = ZSTD_BLOCKS;
@@ -37,7 +37,8 @@ uint32_t ms_pack(ZSTD_CCtx *ctx, uint8_t *dst, uint32_t capacity, const void *fr
             return (uint32_t)compressed+1;
         }
     }
-    compressed = ZSTD_compressCCtx(ctx,dst+1, capacity-1, a, size, 1);
+    /* A null encoder selects plain keyframes / blocks for ordered WebSockets. */
+    compressed = ctx ? ZSTD_compressCCtx(ctx,dst+1, capacity-1, a, size, 1) : size;
     if (!ZSTD_isError(compressed) && compressed < size)
     {
         dst[0] = ZSTD_FRAME;

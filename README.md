@@ -1,12 +1,27 @@
-# Delve
+# Delve · Echoes Below
 
 A roguelike 2D mining platformer in the spirit of Terraria, written in plain C on
 raylib, with every tunable stored in a live [Marshal](vendor/marshal) schema and
 edited in-game through the Seduce-style radial UI (`marshal_raylib_ui.h`).
 
-Each run is a new procedural world. Dig down through dirt, stone and caves,
-collect ore, fight slimes and bats in the dark, and find the purple portal near
-the bottom to descend to a harder floor. In solo play, death ends the run.
+Each run is a new procedural world. Break three sun chests to wake the Hollow
+Warden. Its eye flashes before a fan of bolts; watch for the faster second phase.
+Kill it to pull the violet gate up to you, or find the original exit deep below.
+The gate leads to a harder floor. Death ends solo runs; co-op players respawn.
+
+**First descent:** hold the left mouse button on the glowing chest to your right.
+Open the field forge with C, make a copper drill, then hold S. Follow the mint
+arrow to each remaining chest. Auto-dig stops on the floor of unopened shrines;
+walk closer or mine manually if the next chest is out of reach. Gather ore for
+the forge, hunt slimes, bats and fire wisps, and earn XP from ore, chests and
+enemies. A level adds one heart, and even levels also raise weapon damage.
+Level 20 is the cap. Gear, consumables, gold and levels travel between floors.
+
+The field forge has seven recipes: speed up mining, temper the Dawnblade,
+add a second arrow, unlock the homing Prism rod, double-jump with Sky boots,
+brew a healing tonic or craft a torch kit. The forge and field notes pause play.
+The original stereo score changes with depth and danger. All music and 17 sound
+effects are synthesized, so the game needs no external audio assets.
 
 ## Build and run
 
@@ -35,7 +50,9 @@ limit, including the host. It defaults to 32 and accepts 2 through 384.
 For another computer, replace `127.0.0.1` with the host's LAN IPv4 address.
 The host listens on all IPv4 interfaces. Use a trusted network where the chosen
 UDP port is reachable. The protocol has no authentication or encryption.
-Browser and phone builds remain single-player.
+Browser and phone guests use the [WebSocket gateway](server/README.md), not raw UDP.
+Use the **same revision** for the gateway and native hosts: the Echoes co-op
+schema also replicates XP, gear, projectiles, dash, and shared shrine progress.
 
 - The host continues its normal Marshal run. All players share inventory, gold,
   kills and floor progress. Each miner has independent movement, health, hotbar
@@ -126,14 +143,30 @@ The Makefile puts that `emcc` on its own PATH.
 ```sh
 make web-deps  # once: clone and install the pinned Emscripten and raylib
 make web     # build/web/index.html + .js + .wasm
-make serve   # also serves it on port 8080
+make online  # standalone build/Delve.html + Linux build/room.so (see server/README.md)
+make serve   # static files only on port 8080; use /?solo for local saves
 ```
 
-On a phone on the same Wi-Fi, open `http://<this computer's IP>:8080`. On an
+Opening the game over HTTP(S) automatically joins `/play/delve/room` on the
+same host. Running a static file server alone does not provide a multiplayer room.
+For solo play on the same Wi-Fi, use `http://<this computer's IP>:8080/?solo`. On an
 iPhone, Share > Add to Home Screen runs it full screen like an app. Landscape plays
-best. The first touch switches to on-screen controls: arrows to move, a big jump
-button, touch the world to mine or attack, a MINE/PLACE toggle, and a tappable
-hotbar. The live tuning UI (mouse and keyboard only) is hidden on touch screens,
+best. Drag **MOVE** a little to walk, farther to run. Push up or diagonally up to jump,
+or use the separate jump button. Lower the stick before jumping again. Use
+**AIM** with your right thumb while moving. The bar under Dash shows its cooldown.
+On a new run, point left at the slime, then right at the sun chest. No need to
+lift your thumb between them.
+
+- **Red brackets** show the enemy you're attacking. Hold to strike repeatedly.
+  The Dawnblade uses your bow beyond melee range, then switches back up close.
+  Select the bow or Prism rod to keep using it at any distance in range.
+- **Mint outline** marks the nearest block or chest. Hold to keep digging. A
+  wall blocks attacks, and there's a short pause before digging after a fight.
+- **Release or center** the stick to stop. Turn it to change targets immediately.
+  Direct taps still work. Toggle **PLACE** above MOVE to build with a
+  hotbar item by tapping the world; the stick stays available for mining and combat.
+
+The live tuning UI (mouse and keyboard only) is hidden on touch screens,
 and settings aren't kept between visits in the browser.
 
 ## Controls
@@ -142,7 +175,12 @@ and settings aren't kept between visits in the browser.
 | --- | --- |
 | A / D, arrows | move (walks up one-tile steps) |
 | Space / W | jump (hold for higher) |
-| LMB | mine the tile under the cursor, or hit the enemy under it |
+| LMB | mine, open a chest, or attack a targeted foe (auto-bow at range with blade selected) |
+| S | dig down under your feet |
+| F / Q | hold to attack toward the cursor / switch weapon |
+| X / E | dash with brief invulnerability / drink a rose tonic |
+| C | field forge: click, or select with Up/Down and press Enter; C closes |
+| M / V | toggle map / mute sound |
 | Shift + LMB | place the selected hotbar block |
 | 1 to 4 | hotbar: torch, dirt, stone, plank |
 | Mouse wheel | zoom (written to `camera_zoom`) |
@@ -154,7 +192,7 @@ and settings aren't kept between visits in the browser.
 
 | Input | Action |
 | --- | --- |
-| Ctrl + Right-Click | radial pod for what is under the cursor: **PLAYER**, **ENEMY**, **WORLD** (ground) or **VIEW** (sky) |
+| Ctrl + Right-Click | radial pod for **PLAYER**, **ENEMY**, **WORLD** (ground), **VIEW** (sky), or **AUDIO** (hearts) |
 | Right-Click | command pie: save, load, reset, schema, toggle UI |
 | Tab | every tunable at once |
 | Alt + drag the lantern ring | set `light_radius` directly |
@@ -166,7 +204,8 @@ The config autosaves every 5 seconds (atomically: `.tmp` then rename) to
 ## Saved run: close and reopen
 
 The run lives in Marshal, and on desktop the Marshal data is the save file
-itself. `build/delve_save.marshal` is mapped into memory (`mmap`, read-write,
+itself. Echoes Below uses a separate version 4 save, leaving the original
+`delve_save.marshal` and its snapshot untouched. `build/delve_echoes.marshal` is mapped into memory (`mmap`, read-write,
 shared), and `GameState` holds pointers into it (`run`, `player`, `enemies`,
 `pickups`, `tiles`, `explored`, `surface_y`). Every write the game makes lands in
 the file's pages in the kernel, which writes them to disk on its own. Nothing is
@@ -176,7 +215,7 @@ nothing. On start the file is mapped again and the run continues.
 - **Snapshot fallback:** a mapped file has no atomic swap. If the machine goes
   down while the kernel is writing pages back, the file can mix old and new pages.
   So every `save_interval` (a tunable, default 1 s) the game hands a copy of the
-  save to a thread in the host, and the thread writes `delve_save.snapshot.marshal`
+  save to a thread in the host, and the thread writes `delve_echoes.snapshot.marshal`
   safely:
   - It writes to `.tmp`, runs `fsync`, renames, then runs `fsync` on the folder.
   - It stores a checksum of the data in the copy.
@@ -232,7 +271,8 @@ nothing. On start the file is mapped again and the run continues.
 - **Starting over:** a save with a different `SAVE_VERSION`, world size or layout,
   or a corrupt file, starts a new run. Its file is replaced (written to `.tmp`,
   renamed, then mapped). Delete the file to start over yourself.
-- **Browsers:** they cannot map files and have no snapshot thread. The same
+- **Browser co-op:** guests never mount the solo save. The built-in room runs in memory by default, or persists its Marshal v4 world across restarts when started with `--save` (two-generation atomic snapshots with fail-closed recovery; see [server/README.md](server/README.md)). Connecting to a native host uses that host's run.
+- **Solo browsers:** they cannot map files and have no snapshot thread. The same
   Marshal data lives in `save_buffer`, and every `save_interval` seconds it is
   written whole to an IndexedDB-backed file. It is also pushed when the page is hidden.
   Reloading the page, or reopening it on a phone, continues the run. Where
@@ -249,6 +289,9 @@ src/game.c          core game logic, helpers, config, data,
 src/multiplayer.*   co-op session, simulation and prediction
 lib/marshal_stream/ standalone UDP replication and delta codec
 tests/multiplayer.c headless tests and capacity measurements
+src/interface.h     title, HUD, objective tracker and field forge
+src/sky.h           procedural parallax scenery and per-floor palettes
+src/sound.h         score, voice mixer and effects (desktop polling, Web Audio pull)
 vendor/marshal/     Marshal + marshal_raylib_ui.h, copied from ~/Workspace/unravel (088431c)
 ```
 
@@ -301,6 +344,17 @@ Also, the `struct_size` that `marshal_struct_member_lookup_by_name` returns is
 not the struct's size, so `save_bind` checks allocation sizes instead.
 
 ## Testing hook
+
+After `make`, compile the gameplay test **in its own directory**: it creates
+and replaces a test run alongside the executable. With raylib 6.2 installed:
+
+```sh
+mkdir -p build/qa
+gcc -std=c99 -O1 -g -fsanitize=address,undefined -Isrc -Ilib/marshal_stream -isystem vendor/marshal tests/gameplay.c build/obj/[fm]*.o build/libmarshal_stream.a -lzstd -lraylib -lm -o build/qa/test
+build/qa/test
+gcc -std=c99 -O2 tests/audio.c -lraylib -lm -o build/qa/audio
+build/qa/audio   # offline checks; add --device to exercise streaming
+```
 
 `DELVE_AUTOSHOT=shot.png ./build/delve` makes the host save one screenshot after
 180 frames and print the frame time, which makes it easy to check rendering from a script.

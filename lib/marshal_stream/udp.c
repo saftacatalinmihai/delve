@@ -76,6 +76,10 @@ MsStream *ms_open(const char *address, uint16_t port, uint32_t schema,
     {
         s->encoder = ZSTD_createCCtx();
         if (!s->encoder) { errno = ENOMEM; goto fail; }
+#ifdef MS_LOOPBACK_HOST
+        /* Web gateway build: never expose the LAN protocol to the Internet. */
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#endif
         local.sin_port = htons(port);
         s->stats.count = 1;
     }
