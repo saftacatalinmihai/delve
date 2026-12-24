@@ -1,16 +1,15 @@
-"""Reproducible regression tests for predictable entry, burst admission, stalled-send
-watchdog isolation, and browser UX feedback (full, busy, per-IP, stale tab, restart).
+"""Reproducible regression tests for predictable entry, burst admission, silent
+clients, hostile requests, and browser UX feedback (full, busy, per-IP, stale tab, restart).
 
 Run with:
   LD_LIBRARY_PATH=build/sdk/src UV_CACHE_DIR=/home/mihai/.cache/uv \\
     uv run --offline --with playwright --with aiohttp python tests/entry_test.py
 Or split:
-  --no-browser   (runs server burst/watchdog/rate-limit tests using build/room-env)
+  --no-browser   (runs the server burst/watchdog/rate-limit tests)
   --browser-only (runs Playwright browser tests)
 """
 import argparse
 import asyncio
-import ctypes as c
 import http.client
 import json
 import multiprocessing as mp
@@ -25,8 +24,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ROOM_PY = ROOT / 'build/room-env/bin/python'
-PLAY_PY = ROOT / 'server/play.py'
+SERVER = ROOT / 'build/delve-server'
 SDK_LIB = str(ROOT / 'build/sdk/src')
 
 
@@ -78,30 +76,24 @@ def wait_healthz(listener, proc, timeout=8.0, headers=None):
     raise RuntimeError(f'Gateway on :{port} not healthy: {last_err}')
 
 
-def run_gateway_child():
-    import runpy
-    from unittest.mock import patch
-    from aiohttp import web
+def server_schema():
+    return int(subprocess.run([str(SERVER), '--schema'], env=env_with_sdk(), capture_output=True, text=True, check=True).stdout)
 
-    # Run the real CLI, changing only how aiohttp receives its socket. In
-    # particular, let the gateway set the listen backlog and shutdown timeout.
-    fd = int(sys.argv[2])
-    del sys.argv[1:3]
-    run_app = web.run_app
 
-    def run_bound(app, *, host, port, **kwargs):
-        if (host, port) != listener.getsockname():
-            raise RuntimeError('Gateway address does not match the reserved socket')
-        return run_app(app, sock=listener, **kwargs)
-
-    with socket.socket(fileno=fd) as listener, patch.object(web, 'run_app', run_bound):
-        runpy.run_path(str(PLAY_PY), run_name='__main__')
+def first_message_slot(data, schema):
+    """The slot in a newcomer's key (see wire.h): kind, private size, private part, schema and world."""
+    if len(data) < 14 or data[0] != 1 or struct.unpack_from('<I', data, 2 + data[1])[0] != schema:
+        return 0
+    at = 4 if data[2] & 128 else 3
+    while data[at] & 128:
+        at += 1
+    return struct.unpack_from('<H', data, at + 5)[0] if data[2] & 1 else 0
 
 
 def start_gw(listener, extra_args):
     port = listener.getsockname()[1]
     fd = listener.fileno()
-    cmd = [str(ROOM_PY), '-B', __file__, '--gateway-fd', str(fd),
+    cmd = [str(SERVER), '--listen-fd', str(fd),
            '--bind', '127.0.0.1', '--port', str(port), '--peaceful'] + extra_args
     proc = subprocess.Popen(cmd, env=env_with_sdk(), pass_fds=(fd,), stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
@@ -149,15 +141,12 @@ def _burst_worker_entry(cfg, q):
                 try:
                     ws = await session.ws_connect(ws_url, protocols=[f'delve-{schema}'], origin=origin)
                     msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
-                    if msg.type != WSMsgType.BINARY or len(msg.data) < 22:
+                    slot = first_message_slot(msg.data, schema) if msg.type == WSMsgType.BINARY else 0
+                    if not slot:
                         errors.append((i, f'bad first msg {msg.type}'))
                     else:
-                        ver, slot, flags, tick, _ep = struct.unpack_from('<IHHII', msg.data, 0)
-                        if ver != schema or not slot or not tick:
-                            errors.append((i, f'bad hdr {(ver, slot, flags, tick)}'))
-                        else:
-                            join_ms.append((t() - t0) * 1000.0)
-                            slots.append(slot)
+                        join_ms.append((t() - t0) * 1000.0)
+                        slots.append(slot)
                     await asyncio.sleep(0.5)
                     await ws.close()
                 except Exception as exc:
@@ -179,9 +168,7 @@ def _stop_burst_worker(p):
 
 def test_burst_no_listen_overflow():
     """200 simultaneous clients across 4 workers must incur 0 TCP listen overflows and low p95 join."""
-    lib = c.CDLL(str(ROOT / 'build/room.so'))
-    lib.room_schema.restype = c.c_uint32
-    schema = int(lib.room_schema())
+    schema = server_schema()
     with tempfile.TemporaryDirectory(prefix='delve_entry_burst_') as tmp, ExitStack() as ports:
         listener, port = reserve_port(ports)
         stats_path = Path(tmp) / 'stats.json'
@@ -228,112 +215,146 @@ def test_burst_no_listen_overflow():
         print(f'1. 200-client simultaneous burst OK: p50/95/99={p50:.1f}/{p95:.1f}/{p99:.1f}ms ListenOvf={ovf} SynRetr={synr}')
 
 
-def test_stalled_send_watchdog():
-    """A stalled slow receiver whose send buffer fills must be dropped by the 4s send watchdog
-    without affecting healthy clients."""
+def test_silent_clients_are_dropped():
+    """A connection that stops answering, and one that never finishes asking, must go away
+    without anybody else noticing."""
     from aiohttp import ClientSession, TCPConnector, WSMsgType
 
-    lib = c.CDLL(str(ROOT / 'build/room.so'))
-    lib.room_schema.restype = c.c_uint32
-    schema = int(lib.room_schema())
+    schema = server_schema()
     with tempfile.TemporaryDirectory(prefix='delve_entry_stall_') as tmp, ExitStack() as ports:
         listener, port = reserve_port(ports)
         stats_path = Path(tmp) / 'stats.json'
-        # wire-flags=0 (full-world uncompressed) with 180 active guests firing bolts produces ~65 KiB/s
-        # per client, filling Linux's 256 KiB SO_SNDBUF + 64 KiB write buffer in ~5s so the 4s send
-        # watchdog reliably triggers within ~10s.
         gw = start_gw(listener, [
-            '--limit', '200', '--wire-flags', '0',
-            '--max-per-ip', '0', '--ws-rate', '0', '--global-ws-rate', '0', '--http-rate', '0',
+            '--limit', '64', '--max-per-ip', '0', '--ws-rate', '0', '--global-ws-rate', '0', '--http-rate', '0',
             '--stats', str(stats_path),
         ])
 
         async def run():
             ws_url = f'ws://127.0.0.1:{port}/play/delve/room'
             origin = f'http://127.0.0.1:{port}'
+            half = socket.create_connection(('127.0.0.1', port))
+            half.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n')
             async with ClientSession(connector=TCPConnector(limit=0)) as session:
                 stalled = await session.ws_connect(ws_url, protocols=[f'delve-{schema}'], origin=origin)
-                m0 = await asyncio.wait_for(stalled.receive(), timeout=3.0)
-                assert m0.type == WSMsgType.BINARY
-                tr = stalled._conn.transport
-                sock = tr.get_extra_info('socket')
-                if sock is not None:
-                    try:
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                    except OSError:
-                        pass
-                tr.pause_reading()
+                assert (await asyncio.wait_for(stalled.receive(), timeout=3.0)).type == WSMsgType.BINARY
+                stalled._conn.transport.pause_reading()
+                healthy = await asyncio.gather(*(
+                    session.ws_connect(ws_url, protocols=[f'delve-{schema}'], origin=origin) for _ in range(30)))
+                gaps, frames = [0.0] * 30, [0] * 30
 
-                # Connect 180 healthy clients (some firing bolts so frames carry guests + bolts)
-                n_healthy = 180
-                healthy_ws = await asyncio.gather(*(
-                    session.ws_connect(ws_url, protocols=[f'delve-{schema}'], origin=origin)
-                    for _ in range(n_healthy)
-                ))
-                healthy_frames = [0] * n_healthy
-                stop_ev = asyncio.Event()
+                async def drain(i, ws):
+                    last = time.monotonic()
+                    async for msg in ws:
+                        now = time.monotonic()
+                        gaps[i] = max(gaps[i], now - last)
+                        last = now
+                        frames[i] += 1
 
-                async def drain_one(idx, ws):
-                    seq = 0
-                    async def spam_fire():
-                        nonlocal seq
-                        while not stop_ev.is_set():
-                            seq += 1
-                            cmd = struct.pack('<IIff8BI4B', seq, 0, 405.0 + (idx % 10), 80.0, 0, 1, 0, 3, 0, 0, 255, 0, 0, 0, 0, 0, 0)
-                            await ws.send_bytes(cmd)
-                            await asyncio.sleep(0.05)
-                    sender = asyncio.create_task(spam_fire()) if idx < 24 else None
-                    try:
-                        async for msg in ws:
-                            if msg.type != WSMsgType.BINARY:
-                                break
-                            healthy_frames[idx] += 1
-                            if stop_ev.is_set():
-                                break
-                    finally:
-                        if sender:
-                            sender.cancel()
-                            await asyncio.gather(sender, return_exceptions=True)
-
-                tasks = [asyncio.create_task(drain_one(i, ws)) for i, ws in enumerate(healthy_ws)]
+                tasks = [asyncio.create_task(drain(i, ws)) for i, ws in enumerate(healthy)]
                 t0 = time.monotonic()
-                dropped = False
-                while time.monotonic() - t0 < 22.0:
+                dropped = 0
+                while time.monotonic() - t0 < 24 and not dropped:
                     await asyncio.sleep(0.25)
                     async with session.get(f'http://127.0.0.1:{port}/healthz') as resp:
-                        h = await resp.json()
-                    if h['players'] == n_healthy:
-                        dropped = True
-                        break
-                stop_ev.set()
-                for tsk in tasks:
-                    tsk.cancel()
+                        if (await resp.json())['players'] == 30:
+                            dropped = time.monotonic() - t0
+                assert all(not t.done() for t in tasks), 'a healthy, silent spectator was dropped'
+                for t in tasks:
+                    t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-                await asyncio.gather(*(ws.close() for ws in healthy_ws), return_exceptions=True)
-                try:
-                    await stalled.close()
-                except Exception:
-                    pass
-                return dropped, min(healthy_frames), time.monotonic() - t0
+                await asyncio.gather(*(ws.close() for ws in healthy), return_exceptions=True)
+                half.settimeout(1)
+                assert half.recv(100) == b'', 'half a request held its connection'
+                half.close()
+                return dropped, max(gaps), min(frames)
 
         try:
-            dropped, min_healthy_frames, elapsed = asyncio.run(run())
+            dropped, gap, frames = asyncio.run(run())
         finally:
-            stop_gw(gw)
+            code, err = stop_gw(gw)
         srv = json.loads(stats_path.read_text())
+        assert code == 0, err
         assert dropped, f'Stalled receiver was never dropped! srv={srv}'
-        assert srv['send_timeouts'] >= 1, f'Expected send_timeouts >= 1, got {srv}'
-        assert min_healthy_frames >= 30, f'Healthy client starved: min frames={min_healthy_frames}'
-        print(f'2. Stalled-send watchdog OK: dropped stalled client in {elapsed:.1f}s (send_timeouts={srv["send_timeouts"]}, min_healthy_frames={min_healthy_frames})')
+        assert srv['send_timeouts'] == 1, srv
+        assert frames >= 19 * dropped and gap < 0.4, f'Healthy clients suffered: {frames} frames, {gap:.3f}s gap'
+        print(f'2. Silent client dropped after {dropped:.1f}s; 30 others kept 20 updates/s (longest gap {gap * 1000:.0f} ms)')
+
+
+def test_hostile_requests():
+    """The server parses HTTP and WebSocket frames itself: nonsense must cost only its sender."""
+    schema = server_schema()
+    with ExitStack() as ports:
+        listener, port = reserve_port(ports)
+        gw = start_gw(listener, ['--limit', '4', '--max-per-ip', '0', '--ws-rate', '0', '--global-ws-rate', '0', '--http-rate', '0'])
+
+        def talk(data, wait=1.5, then=b''):
+            with socket.create_connection(('127.0.0.1', port)) as s:
+                s.settimeout(wait)
+                got = b''
+                try:
+                    s.sendall(data)
+                    if then:
+                        got = s.recv(65536)
+                        s.sendall(then)
+                    while chunk := s.recv(65536):
+                        got += chunk
+                except (TimeoutError, ConnectionError):
+                    pass
+                return got
+
+        def ask(protocol=f'delve-{schema}', origin=f'http://127.0.0.1:{port}', key='dGhlIHNhbXBsZSBub25jZQ==', extra=''):
+            return (f'GET /play/delve/room HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n'
+                    f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {protocol}\r\n'
+                    f'Origin: {origin}\r\n{extra}\r\n').encode()
+
+        def frame(op, data, first=0x80):
+            return bytes([first | op, 0x80 | len(data), 1, 2, 3, 4]) + bytes(b ^ (1, 2, 3, 4)[i % 4] for i, b in enumerate(data))
+
+        def status(data):
+            return data[9:12]
+
+        try:
+            assert status(talk(b'POST / HTTP/1.1\r\n\r\n')) == b'405'
+            assert status(talk(b'GET /../../etc/passwd HTTP/1.1\r\n\r\n')) == b'404'
+            assert status(talk(b'GET /\r\n\r\n')) == b'400'
+            assert status(talk(b'\r\n\r\n')) == b'405'
+            assert status(talk(b'GET / HTTP/1.1\r\nX: ' + b'a' * 9000)) == b'431'
+            assert b'Content-Length' in talk(b'HEAD / HTTP/1.1\r\n\r\n') and not talk(b'HEAD / HTTP/1.1\r\n\r\n').split(b'\r\n\r\n', 1)[1]
+            assert status(talk(ask(origin='https://evil.example'))) == b'403'
+            assert status(talk(ask(protocol='delve-1'))) == b'400'
+            assert status(talk(ask(key='short'))) == b'400'
+            good = talk(ask(), wait=0.4)
+            assert good.startswith(b'HTTP/1.1 101') and b'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=' in good
+            # Each of these may cost the sender its connection, and nobody else theirs.
+            for bad in (frame(2, b'\xff' * 40), frame(2, b''), frame(2, b'\x00'), b'\x82\x05hello', b'\x82\xfe\x7f\xff' + b'x' * 200,
+                        frame(2, b'\x00\x01', first=0x00), frame(1, b'text'), frame(3, b'x'), frame(2, b'\x01\x01\xff'), frame(2, b'\x02' + b'\xff' * 9)):
+                reply = talk(ask(), wait=1.0, then=bad)
+                assert reply.startswith(b'HTTP/1.1 101') and (b'\x88' in reply), (bad[:12], reply[-40:])
+            assert talk(ask() + b'x' * 200) == b''        # no browser talks that much before it is let in
+            # A frame split into single bytes, a ping, and a polite goodbye.
+            with socket.create_connection(('127.0.0.1', port)) as s:
+                s.settimeout(3)
+                s.sendall(ask())
+                for b in frame(2, b'\x00\x01') + frame(9, b'hi') + frame(8, b'\x03\xe8'):
+                    s.sendall(bytes([b]))
+                    time.sleep(0.002)
+                got = b''
+                while chunk := s.recv(65536):
+                    got += chunk
+                assert b'\x8a\x02hi' in got and b'\x88\x02\x03\xe8' in got[-8:]
+            h = wait_healthz(listener, gw)
+            assert h['ok'] and h['players'] == 0, h
+        finally:
+            code, err = stop_gw(gw)
+        assert code == 0, err
+    print('2b. Malformed HTTP, upgrades and frames refused; server unharmed')
 
 
 def test_rate_limit_and_healthz_ip_full():
     """Verify per-IP cap, global rate-limit burst, and caller-scoped ip_full on /healthz."""
     from aiohttp import ClientSession, TCPConnector, WSServerHandshakeError
 
-    lib = c.CDLL(str(ROOT / 'build/room.so'))
-    lib.room_schema.restype = c.c_uint32
-    schema = int(lib.room_schema())
+    schema = server_schema()
     args = [
         '--limit', '16', '--trust-cf-ip',
         '--max-per-ip', '2',
@@ -598,7 +619,8 @@ def main():
 
     if not args.browser_only:
         test_burst_no_listen_overflow()
-        test_stalled_send_watchdog()
+        test_silent_clients_are_dropped()
+        test_hostile_requests()
         test_rate_limit_and_healthz_ip_full()
     if not args.no_browser:
         test_browser_feedback_and_stale_recovery()
@@ -606,7 +628,4 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['--gateway-fd']:
-        run_gateway_child()
-    else:
-        main()
+    main()

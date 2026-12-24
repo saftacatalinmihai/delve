@@ -200,7 +200,7 @@
       ws.onmessage = e => {
         if (ws !== m.ws || stopped) return;
         const bytes = new Uint8Array(e.data);
-        if (bytes.length < 22 || bytes.length > maxPacket) return ws.close();
+        if (bytes.length < 2 || bytes.length > maxPacket) return ws.close();
         Module.delveRxBuf().set(bytes);
         if (!Module._delve_web_rx(bytes.length)) return ws.close();
         if (m.bytes === 0) {

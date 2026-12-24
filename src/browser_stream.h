@@ -1,84 +1,92 @@
 /* Browser adapter for the client side of Marshal Stream.
-   web/shell.html copies incoming binary WebSocket packets into browser_rx_buf
-   and invokes delve_web_rx() synchronously inside ws.onmessage, so ordered
-   spatial terrain chunks and snapshots fold immediately even if rendering is
-   throttled or backgrounded. */
-#include "web_wire.h"
+   web/shell.html copies each binary WebSocket message into browser_inbox and
+   calls delve_web_rx() inside ws.onmessage, so the shared mine (wire.h) keeps
+   step even while rendering is throttled or in the background. The game sees
+   it once per frame, as the same NetFrame a native host would send. */
+#include "wire.h"
 
 struct MsStream { MsStats stats; NetFrame latest; };
 static MsStream browser_stream;
-static uint8 browser_rx_buf[WW_PACKET_MAX];
-static NetFrame browser_incoming;
-static uint32 browser_rx_tick;
-static uint32 browser_rx_slot;
-static uint32 browser_rx_count;
-static uint64 browser_rx_bytes;
+static uint8 browser_inbox[WIRE_MESSAGE_MAX];
+static WireState browser_mine;
+static WireSelf browser_self;
+static Guest browser_own;
+static uint32 browser_ready;            /* a key has arrived */
+static uint32 browser_dug;              /* the rock in latest */
+static uint64 browser_bytes;
+static Command browser_sent;
+static uint32 browser_quiet;            /* ticks since the last command */
 
-EMSCRIPTEN_KEEPALIVE uint8 *delve_web_rx_buf(void)
-{
-    return browser_rx_buf;
-}
+EMSCRIPTEN_KEEPALIVE uint8 *delve_web_rx_buf(void) { return browser_inbox; }
 
 EMSCRIPTEN_KEEPALIVE void delve_web_reset(void)
 {
-    browser_rx_tick = 0u;
-    browser_rx_slot = 0u;
-    browser_rx_count = 0u;
-    memset(&browser_incoming, 0, sizeof browser_incoming);
+    browser_ready = 0;
+    memset(&browser_own, 0, sizeof browser_own);
+    memset(&browser_sent, 0, sizeof browser_sent);
+    browser_quiet = 0;
 }
 
 EMSCRIPTEN_KEEPALIVE int delve_web_rx(uint32 length)
 {
-    uint32 slot = 0u, tick = 0u, count = 0u;
-    uint16 flags = 0u;
-    int has_baseline = (browser_rx_tick != 0u);
-    if (length == 0u || length > WW_PACKET_MAX) return 0;
-    if (!ww_decode_packet(&browser_incoming, &slot, &tick, &count, &flags,
-                          has_baseline, browser_rx_buf, length))
-        return 0;
-    if (has_baseline && !(flags & WW_FLAG_RESET) && slot != browser_rx_slot)
-        return 0;
-    if (has_baseline && tick <= browser_rx_tick)
-        return 0;
-    browser_rx_tick = tick;
-    browser_rx_slot = slot;
-    browser_rx_count = count;
-    browser_rx_bytes += length;
+    uint32 kind;
+    if (!length || length > sizeof browser_inbox || (!browser_ready && browser_inbox[0] != WIRE_KEY)) return 0;
+    kind = wire_receive(&browser_mine, &browser_self, &browser_own, browser_inbox, length);
+    if (!kind) return 0;
+    if (kind == WIRE_KEY)
+    {
+        browser_ready = 1;
+        browser_dug = browser_mine.dug - 1u;
+    }
+    browser_bytes += length;
     return 1;
 }
 
-EMSCRIPTEN_KEEPALIVE uint32 delve_web_tick(void) { return browser_rx_tick; }
-EMSCRIPTEN_KEEPALIVE uint32 delve_web_slot(void) { return browser_rx_slot; }
+EMSCRIPTEN_KEEPALIVE uint32 delve_web_tick(void) { return browser_ready ? browser_mine.tick : 0u; }
+EMSCRIPTEN_KEEPALIVE uint32 delve_web_slot(void) { return browser_ready && browser_own.id ? browser_self.slot : 0u; }
 
 void ms_poll(MsStream *s, double now)
 {
     (void)now;
-    if (!browser_rx_tick)
+    if (!delve_web_slot())
     {
         s->stats.tick = 0u;
         s->stats.slot = 0u;
         s->stats.count = 0u;
         return;
     }
-    if (browser_rx_tick != s->stats.tick)
+    if (browser_mine.tick != s->stats.tick)
     {
-        memcpy(&s->latest, &browser_incoming, sizeof s->latest);
-        s->stats.tick = browser_rx_tick;
+        s->stats.count = wire_frame(&s->latest, &browser_mine, browser_self.slot);
+        s->latest.guests[browser_self.slot] = browser_own;
+        if (browser_dug != browser_mine.dug)
+        {
+            browser_dug = browser_mine.dug;
+            memcpy(s->latest.surface_y, browser_mine.surface_y, sizeof s->latest.surface_y);
+            memcpy(s->latest.tiles, browser_mine.tiles, sizeof s->latest.tiles);
+        }
+        s->stats.tick = browser_mine.tick;
+        s->stats.slot = browser_self.slot;
         s->stats.snapshots++;
     }
-    s->stats.slot = browser_rx_slot;
-    s->stats.count = browser_rx_count;
-    s->stats.received_bytes = browser_rx_bytes;
+    s->stats.received_bytes = browser_bytes;
 }
 
 MsStats ms_stats(const MsStream *s) { return s->stats; }
 const void *ms_latest(const MsStream *s) { return s->stats.tick ? &s->latest : NULL; }
 
+/* Called for every tick. Most have nothing new to say. */
 void ms_send(MsStream *s, const void *input)
 {
-    if (!s->stats.tick) return;
-    EM_ASM({
-        var ws = Module.mine.ws;
-        if (ws && ws.readyState === 1 && ws.bufferedAmount < 2048) ws.send(HEAPU8.subarray($0,$0+$1));
-    }, input, sizeof(Command));
+    const Command *command = (const Command *)input;
+    uint8 bytes[WIRE_COMMAND_MAX];
+    uint32 length;
+    if (!s->stats.tick || command->sequence < browser_sent.sequence) return;
+    if (!wire_command_due(&browser_sent, command, browser_quiet)) { browser_quiet++; return; }
+    /* A command describes the difference from the previous one, so it must not be
+       written unless it is certain to go out. */
+    if (!EM_ASM_INT({ var ws = Module.mine.ws; return ws && ws.readyState === 1 && ws.bufferedAmount < 2048 ? 1 : 0; })) return;
+    length = wire_command_write(bytes, &browser_sent, command);
+    browser_quiet = 0;
+    EM_ASM({ Module.mine.ws.send(HEAPU8.slice($0, $0 + $1)); }, bytes, length);
 }

@@ -16,7 +16,8 @@ OBJ      := $(BUILD)/obj
 VENDOR_CFLAGS := -g -O1 -w -I$(VENDOR)
 # Our code: warnings on; vendor headers via -isystem so their warnings stay quiet.
 WARN_CFLAGS   := -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -isystem $(VENDOR) -Isrc -Ilib/marshal_stream
-GAME_CFLAGS   := -std=c99 $(WARN_CFLAGS)
+# Server and browser predict every miner with the same floats: never fuse a multiply and an add.
+GAME_CFLAGS   := -std=c99 -ffp-contract=off $(WARN_CFLAGS)
 HOST_CFLAGS   := -std=gnu99 $(WARN_CFLAGS) -Wno-sign-compare    # POSIX: dlopen, getpid, unlink
 
 HOST     := $(BUILD)/delve
@@ -48,7 +49,7 @@ $(OBJ)/host.o: $(STREAM)/marshal_stream.h src/host.c src/game_hot_api.h $(VENDOR
 	$(CC) $(HOST_CFLAGS) -c src/host.c -o $@
 
 # Write to .tmp then rename, so the host never dlopens a half-written file.
-$(GAME_SO): $(STREAM)/marshal_stream.h src/multiplayer.h src/multiplayer.c src/game.c src/interface.h src/sky.h src/sound.h src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
+$(GAME_SO): $(STREAM)/marshal_stream.h src/multiplayer.h src/multiplayer.c src/motion.h src/game.c src/interface.h src/sky.h src/sound.h src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -fPIC -shared src/game.c -o $(GAME_SO).tmp -lm && mv $(GAME_SO).tmp $(GAME_SO)
 
 $(OBJ)/%.o: $(VENDOR)/%.c | $(OBJ)
@@ -79,14 +80,16 @@ EMSDK_VERSION := 7.0.5
 WEB           := $(BUILD)/web
 WEB_OBJ       := $(WEB)/obj
 WEB_RAYLIB    := $(WEB)/libraylib.web.a
-WEB_CFLAGS    := -I$(STREAM) -O2 -DPLATFORM_WEB -I$(RAYLIB_SRC)
+WEB_CFLAGS    := -I$(STREAM) -O2 -ffp-contract=off -DPLATFORM_WEB -I$(RAYLIB_SRC)
 WEB_MARSHAL_OBJS := $(patsubst $(VENDOR)/%.c,$(WEB_OBJ)/%.o,$(MARSHAL_SRCS))
 WEB_LDFLAGS   := -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sSTACK_SIZE=2097152 \
                  -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=ccall -lidbfs.js -sMINIFY_HTML=0 --shell-file web/shell.html
 
 web: $(WEB)/index.html
 
-$(WEB)/index.html: src/browser_stream.h src/web_wire.h src/multiplayer.c src/multiplayer.h $(STREAM)/marshal_stream.h src/web_main.c src/game.c src/game_hot_api.h src/interface.h src/sky.h src/sound.h $(VENDOR)/marshal_raylib_ui.h web/shell.html $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB)
+GAME_SRC := src/game.c src/game_hot_api.h src/motion.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(STREAM)/marshal_stream.h
+
+$(WEB)/index.html: src/browser_stream.h src/wire.h src/web_main.c $(GAME_SRC) $(VENDOR)/marshal_raylib_ui.h web/shell.html $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB)
 	$(EMCC) -std=gnu99 $(WEB_CFLAGS) -w -isystem $(VENDOR) -Isrc src/web_main.c src/game.c $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB) $(WEB_LDFLAGS) -o $@
 
 $(WEB_OBJ)/%.o: $(VENDOR)/%.c | $(WEB_OBJ)
@@ -109,10 +112,10 @@ serve: web
 	cd $(WEB) && python3 -m http.server 8080 --bind 0.0.0.0
 
 .PHONY: test bench
-$(BUILD)/multiplayer_test: tests/multiplayer.c src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(MARSHAL_OBJS) $(STREAM_LIB)
+$(BUILD)/multiplayer_test: tests/multiplayer.c $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) $< $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,--wrap=recvfrom -o $@ -lraylib -lm -lzstd
 
-$(BUILD)/room_test: tests/room_test.c server/room.c src/web_wire.h src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(MARSHAL_OBJS) $(STREAM_LIB)
+$(BUILD)/room_test: tests/room_test.c tests/crowd_script.h server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) $(STREAM_LIB) -o $@ -lraylib -lpthread -lm -lzstd
 
 test: $(BUILD)/multiplayer_test $(BUILD)/room_test
@@ -122,16 +125,29 @@ test: $(BUILD)/multiplayer_test $(BUILD)/room_test
 bench: $(BUILD)/multiplayer_test
 	for n in 2 8 16 32 64 128; do ./$(BUILD)/multiplayer_test $$n || exit 1; done
 
-# Compile the same authoritative simulation without a window or disk save.
-.PHONY: room online
+# The same authoritative simulation without a window: as the browser gateway
+# (server), and as a library for server/export_world.py (room).
+.PHONY: server room online
 ROOM_OBJS := $(patsubst $(VENDOR)/%.c,$(OBJ)/pic/%.o,$(MARSHAL_SRCS))
+ROOM_SRC  := server/room.c src/wire.h $(GAME_SRC) $(STREAM)/udp.c $(STREAM)/codec.c $(STREAM)/codec.h
 $(OBJ)/pic/%.o: $(VENDOR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(VENDOR_CFLAGS) -fPIC -c $< -o $@
+server: $(BUILD)/delve-server
+$(BUILD)/delve-server: server/server.c $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST server/server.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-rpath,'$$ORIGIN' -o $@.tmp -lraylib -lpthread -lm -lzstd -lz && mv $@.tmp $@
 room: $(BUILD)/room.so
-$(BUILD)/room.so: server/room.c src/web_wire.h src/game.c src/game_hot_api.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(STREAM)/udp.c $(STREAM)/codec.c $(STREAM)/marshal_stream.h $(STREAM)/codec.h $(ROOM_OBJS) | $(BUILD)
-	$(CC) $(GAME_CFLAGS) -fPIC -shared -DMS_LOOPBACK_HOST server/room.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-z,defs -o $@.tmp -lraylib -lpthread -lm -lzstd && mv $@.tmp $@
+$(BUILD)/room.so: $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -fPIC -shared -DMS_LOOPBACK_HOST server/room.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-z,defs -o $@.tmp -lraylib -lpthread -lm -lzstd && mv $@.tmp $@
 
-online: room $(BUILD)/Delve.html
+# What a crowd costs, without sockets: build/bench_wire MINERS crowd|spread human|walk|mine|fight|idle SECONDS
+$(BUILD)/bench_wire: tests/bench_wire.c tests/crowd_script.h $(ROOM_SRC) $(ROOM_OBJS)
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST tests/bench_wire.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
+
+# Scripted miners over real WebSockets, for a disposable local gateway: build/crowd PORT MINERS SECONDS
+$(BUILD)/crowd: tests/crowd.c tests/crowd_script.h $(ROOM_SRC) $(ROOM_OBJS)
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST tests/crowd.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
+
+online: server room $(BUILD)/Delve.html
 $(BUILD)/Delve.html: $(WEB)/index.html
 	$(EMCC) -std=gnu99 $(WEB_CFLAGS) -w -isystem $(VENDOR) -Isrc src/web_main.c src/game.c $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB) $(WEB_LDFLAGS) -sSINGLE_FILE=1 -o $@

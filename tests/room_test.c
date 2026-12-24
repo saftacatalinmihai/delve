@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "../server/room.c"
+#include "crowd_script.h"
 
 static int count_open_fds(int *sockets_out)
 {
@@ -34,573 +35,491 @@ static int count_open_fds(int *sockets_out)
     return total;
 }
 
-static int apply_web_packet(NetFrame *replica, uint32 *slot_out, uint32 *tick_out,
-                            uint16 *flags_out, uint32 *count_out, int has_baseline,
-                            const void *packet_bytes, int length)
+/* A browser without the browser: what wire_receive makes of the room's bytes. */
+typedef struct {
+    WireState mine;
+    WireSelf self;
+    Guest own;
+    NetFrame frame;                      /* as the game sees it */
+    uint32 serial, kind, count, bytes;
+} Client;
+
+static const uint8 *share_bytes;
+static uint32 share_length;
+static uint8 message[WIRE_MESSAGE_MAX];
+
+static void advance(double *now)
 {
-    uint32 slot = 0u, tick = 0u, count = 0u;
-    uint16 flags = 0u;
-    if (length <= 0 || length > (int)WW_PACKET_MAX) return 0;
-    if (!ww_decode_packet(replica, &slot, &tick, &count, &flags, has_baseline,
-                          (const uint8 *)packet_bytes, (uint32)length))
-        return 0;
-    assert(frame_valid(replica));
-    if (slot_out) *slot_out = slot;
-    if (tick_out) *tick_out = tick;
-    if (flags_out) *flags_out = flags;
-    if (count_out) *count_out = count;
-    return 1;
+    uint32 i;
+    for (i = 0; i < WIRE_TICKS; i++)
+    {
+        *now += 1.0 / 60;
+        room_tick(*now);
+        assert(room_share(&share_bytes, &share_length) == (i == WIRE_TICKS - 1u));
+    }
 }
 
-static void assert_aoi_tiles_match(const NetFrame *replica, const NetFrame *truth, uint32 slot)
+/* The parts that mean something; bodies past the count are leftovers. */
+static void assert_same_mine(const WireState *a, const WireState *b)
 {
-    int32 pcx = clamp_int32((int32)floorf(truth->guests[slot].body.x) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_COLS - 1);
-    int32 pcy = clamp_int32((int32)floorf(truth->guests[slot].body.y) >> (int32)WW_CHUNK_SHIFT, 0, (int32)WW_CHUNK_ROWS - 1);
-    int32 cx, cy;
-    for (cy = pcy - WW_AOI_RY; cy <= pcy + WW_AOI_RY; cy++)
+    uint32 class;
+    assert(!memcmp(a, b, offsetof(WireState, bodies)));
+    for (class = 0; class < 3u; class++)
     {
-        if (cy < 0 || cy >= (int32)WW_CHUNK_ROWS) continue;
-        for (cx = pcx - WW_AOI_RX; cx <= pcx + WW_AOI_RX; cx++)
+        assert(!memcmp(a->bodies + WIRE_BODY_FIRST[class], b->bodies + WIRE_BODY_FIRST[class], a->body_count[class] * sizeof(WireBody)));
+        assert(!memcmp(a->body_quiet + WIRE_BODY_FIRST[class], b->body_quiet + WIRE_BODY_FIRST[class], a->body_count[class]));
+    }
+    assert(!memcmp(&a->models, &b->models, sizeof a->models));
+    assert(!memcmp(a->tiles, b->tiles, sizeof a->tiles));
+}
+
+/* Hand the latest state to a client the way server.c does. Returns its miner's id. */
+static uint32 receive(Client *c, unsigned guest)
+{
+    const uint8 *bytes = share_bytes;
+    uint32 length = share_length;
+    int self;
+    c->kind = bytes && c->serial == room_world_serial() ? WIRE_SNAPSHOT : WIRE_KEY;
+    if (c->kind == WIRE_KEY)
+    {
+        bytes = room_key(&length);
+        assert(bytes);
+        room_self_reset(guest);
+        c->serial = room_world_serial();
+    }
+    self = room_self(guest, message + 2);
+    assert(self >= 0 && self <= (int)WIRE_SELF_MAX);
+    message[0] = (uint8)c->kind;
+    message[1] = (uint8)self;
+    memcpy(message + 2 + self, bytes, length);
+    c->bytes = 2u + (uint32)self + length;
+    assert(wire_receive(&c->mine, &c->self, &c->own, message, c->bytes) == c->kind);
+    assert_same_mine(&c->mine, &shared);
+    c->count = wire_frame(&c->frame, &c->mine, c->self.slot);
+    c->frame.guests[c->self.slot] = c->own;
+    memcpy(c->frame.tiles, c->mine.tiles, sizeof c->frame.tiles);
+    memcpy(c->frame.surface_y, c->mine.surface_y, sizeof c->frame.surface_y);
+    assert(frame_valid(&c->frame));
+    return c->own.id;
+}
+
+/* The client's own miner is exact, everybody else is within a pixel. */
+static void assert_miners(const Client *c, unsigned guest)
+{
+    const NetFrame *want = &room.net.frame;
+    const Guest *mine = &want->guests[guest + 1u];
+    uint32 i, count = 0;
+    assert(c->own.id == mine->id && c->self.slot == guest + 1u);
+    assert(!memcmp(&c->own.body.x, &mine->body.x, 4 * sizeof(float)));
+    assert(c->own.body.health == mine->body.health && c->own.body.on_ground == mine->body.on_ground);
+    assert(c->own.body.attack_cooldown == mine->body.attack_cooldown && c->own.dash_time == mine->dash_time);
+    for (i = 0; i < DELVE_PLAYERS; i++)
+    {
+        assert(!c->frame.guests[i].id == !want->guests[i].id);
+        if (!want->guests[i].id) continue;
+        count++;
+        assert(fabsf(c->frame.guests[i].body.x - want->guests[i].body.x) <= 1.0f/16);
+        assert(fabsf(c->frame.guests[i].body.y - want->guests[i].body.y) <= 1.0f/16);
+    }
+    assert(c->count == count);
+    assert(!memcmp(c->frame.tiles, room.tiles, sizeof c->frame.tiles));
+}
+
+static Client clients[5];
+
+static void test_coder(void)
+{
+    static uint8 bytes[1u << 16];
+    static uint32 values[4000];
+    static struct { WireModel bit[8], symbol[32], sign; WireNumber number, whole; } models;
+    WireCoder c;
+    uint32 pass, i, round, length = 0;
+    for (round = 0; round < 40u; round++)
+    {
+        uint32 rng = 99u + round;
+        for (i = 0; i < ARRAY_COUNT(values); i++)
         {
-            uint32 x0, y0, x1, y1, tx, ty;
-            if (cx < 0 || cx >= (int32)WW_CHUNK_COLS) continue;
-            x0 = (uint32)cx * WW_CHUNK_SIZE;
-            y0 = (uint32)cy * WW_CHUNK_SIZE;
-            x1 = x0 + WW_CHUNK_SIZE > WORLD_WIDTH ? WORLD_WIDTH : x0 + WW_CHUNK_SIZE;
-            y1 = y0 + WW_CHUNK_SIZE > WORLD_HEIGHT ? WORLD_HEIGHT : y0 + WW_CHUNK_SIZE;
-            for (ty = y0; ty < y1; ty++)
-                for (tx = x0; tx < x1; tx++)
-                    assert(replica->tiles[ty][tx] == truth->tiles[ty][tx]);
+            /* Skewed, so that long runs of near-certain bits reach the carry logic. */
+            uint32 v = rng_next(&rng);
+            values[i] = round % 4u == 0 ? 0u : v >> (rng_next(&rng) % 32u);
         }
-    }
-}
-
-static void test_wire_codec_and_fuzz(void)
-{
-    uint8 raw[4096], comp[4096], out[4096];
-    uint32 i, n, dec;
-    uint32 rng = 0x12345678u;
-
-    /* LZ4 round-trip on compressible, repetitive, and pseudo-random payloads. */
-    for (i = 0; i < 4096; i++) raw[i] = (uint8)((i / 17u) & 0xFFu);
-    n = ww_lz4_compress(comp, sizeof comp, raw, 4096);
-    assert(n > 0 && n < 4096);
-    dec = ww_lz4_decompress(out, 4096, comp, n);
-    assert(dec == 4096 && !memcmp(raw, out, 4096));
-
-    /* Truncated / corrupted LZ4 streams must never overrun dst or succeed falsely. */
-    for (i = 0; i < n; i++)
-    {
-        uint32 r = ww_lz4_decompress(out, 4096, comp, i);
-        assert(r == 0 || r < 4096);
-    }
-    /* Zip-bomb / huge match length / zero offset rejection. */
-    {
-        uint8 zero_off[] = { 0x10, 0xAA, 0x00, 0x00 };
-        uint8 bomb[] = { 0x1F, 0x41, 0x01, 0x00, 255, 255, 255, 255, 255, 255 };
-        assert(ww_lz4_decompress(out, 16, zero_off, sizeof zero_off) == 0);
-        assert(ww_lz4_decompress(out, 16, bomb, sizeof bomb) == 0);
-    }
-
-    /* Fuzz ww_decode_packet with mutated/random/truncated inputs: must never crash or pass invalid packets. */
-    {
-        static NetFrame scratch;
-        uint8 pkt[256];
-        uint32 s = 0, t = 0, cnt = 0;
-        uint16 fl = 0;
-        for (i = 0; i < 500; i++)
+        for (pass = 0; pass < 2u; pass++)
         {
-            uint32 plen = rng_next(&rng) % sizeof pkt;
-            uint32 j;
-            for (j = 0; j < plen; j++) pkt[j] = (uint8)rng_next(&rng);
-            if (plen >= 16)
+            wire_models_reset(&models, sizeof models);
+            if (pass) wire_decode_begin(&c, bytes, length);
+            else wire_encode_begin(&c, bytes, sizeof bytes);
+            for (i = 0; i < ARRAY_COUNT(values); i++)
             {
-                uint32 schema = DELVE_SCHEMA;
-                memcpy(pkt, &schema, 4);
+                uint32 v = values[i], put = pass ? 0u : ~0u;
+                switch (i % 5u)
+                {
+                    case 0: assert(wire_bit(&c, &models.bit[i & 7u], v & 1u & put) == (v & 1u)); break;
+                    case 1: assert(wire_symbol(&c, models.symbol, v & 31u & put, 5u) == (v & 31u)); break;
+                    case 2: assert(wire_uint(&c, &models.number, v & put) == v); break;
+                    case 3: assert(wire_int(&c, &models.whole, &models.sign, (int32)(v & put)) == (int32)v); break;
+                    default: assert(wire_raw(&c, v & 0xFFFFu & put, 16u) == (v & 0xFFFFu)); break;
+                }
             }
-            (void)ww_decode_packet(&scratch, &s, &t, &cnt, &fl, (i & 1) != 0, pkt, plen);
+            if (!pass) { length = wire_encode_end(&c); assert(!c.error); }
         }
     }
+    /* Too small a buffer is an error, not an overrun. */
+    wire_models_reset(&models, sizeof models);
+    memset(bytes, 0xAB, 64);
+    wire_encode_begin(&c, bytes, 16);
+    for (i = 0; i < 100u; i++) wire_raw(&c, i * 7919u & 0xFFFFu, 16u);
+    assert(wire_encode_end(&c) <= 16u && c.error && bytes[16] == 0xAB);
+}
+
+/* The game is the only judge of a direction's length: compare with the real one. */
+static void test_directions(void)
+{
+    uint32 i;
+    for (i = 0; i < 1024u; i++)
+    {
+        float x, y, a = (float)i * (WIRE_TURN / 1024.0f);
+        wire_direction(i, &x, &y);
+        assert(fabsf(x - cosf(a)) < 1e-4f && fabsf(y - sinf(a)) < 1e-4f);
+    }
+}
+
+static void test_commands(void)
+{
+    Command sent = {0}, got = {0}, c = {0};
+    uint8 bytes[WIRE_COMMAND_MAX + 8u];
+    uint32 rng = 5u, i, j, length, bad = 0;
+    for (i = 0; i < 20000u; i++)
+    {
+        uint32 v = rng_next(&rng);
+        c.sequence += 1u + (v & 7u);
+        if (v & 0x100u) c.left = !c.left;
+        if (v & 0x200u) c.right = !c.right;
+        if (v & 0x400u) c.held = !c.held;
+        if (v & 0x800u) c.place = !c.place;
+        if (v & 0x1000u) c.use = (uint8)(rng_next(&rng) % (NET_BOW + 1u));
+        if (v & 0x2000u) c.speed = (uint8)rng_next(&rng);
+        if (v & 0x4000u) c.aim = vector2_make((float)(rng_next(&rng) % 51200u) / 64.0f, (float)(rng_next(&rng) % 25600u) / 64.0f);
+        if (v & 0x8000u) { c.slot = (uint8)(rng_next(&rng) % HOTBAR_COUNT); c.weapon = (uint8)(rng_next(&rng) % WEAPON_COUNT); }
+        if (v & 0x10000u) c.jump = c.sequence - (v >> 30);
+        if (v & 0x20000u) { c.action_tick = c.sequence; c.actions = (uint8)(rng_next(&rng) & 3u); c.recipe = (uint8)(rng_next(&rng) % (RECIPE_COUNT + 1u)); }
+        length = wire_command_write(bytes, &sent, &c);
+        assert(length >= 2u && length <= WIRE_COMMAND_MAX);
+        for (j = 0; j < length; j++) { Command cut = got; assert(!wire_command_read(&cut, bytes, j)); }
+        { Command longer = got; bytes[length] = 0; assert(!wire_command_read(&longer, bytes, length + 1u)); }
+        assert(wire_command_read(&got, bytes, length));
+        assert(!memcmp(&got, &c, sizeof c));
+    }
+    /* Anything at all may arrive here from the Internet. */
+    for (i = 0; i < 200000u; i++)
+    {
+        Command any = got;
+        length = rng_next(&rng) % sizeof bytes;
+        for (j = 0; j < length; j++) bytes[j] = (uint8)rng_next(&rng);
+        bad += !wire_command_read(&any, bytes, length);
+    }
+    assert(bad > 100000u);
 }
 
 static void test_limits_and_no_udp(void)
 {
-    int fds0, socks0, fds1, socks1, fds2, socks2;
-    int handles[64];
+    int fds0, socks0, fds1, socks1;
     unsigned i;
+    double now = 1.0;
 
-    assert(room_max_limit() == DELVE_PLAYERS - 1u);
+    assert(room_max_limit() == DELVE_PLAYERS - 1u && room_max_limit() >= 1000u);
     assert(!room_set_limit(0));
     assert(!room_set_limit(DELVE_PLAYERS));
     assert(!room_set_limit(DELVE_PLAYERS + 100u));
     assert(room_set_limit(2));
     assert(room_start(NULL, 0, 1));
     assert(room_limit() == 2);
-
-    /* Full room enforcement and slot 0 reserved. */
-    {
-        int a = room_join();
-        int b = room_join();
-        int c = room_join();
-        assert(a >= 0 && b >= 0 && a != b);
-        assert(c == -1);
-        room_tick(1.0);
-        room_snapshot();
-        {
-            const void *pa = NULL, *pb = NULL;
-            NetFrame fa, fb;
-            uint32 sa = 0, sb = 0, ta = 0, tb = 0, ca = 0, cb = 0;
-            uint16 fla = 0, flb = 0;
-            int na = room_frame((unsigned)a, &pa);
-            assert(na > 0 && apply_web_packet(&fa, &sa, &ta, &fla, &ca, 0, pa, na));
-            int nb = room_frame((unsigned)b, &pb);
-            assert(nb > 0 && apply_web_packet(&fb, &sb, &tb, &flb, &cb, 0, pb, nb));
-            assert(sa >= 1 && sa <= 2 && sb >= 1 && sb <= 2 && sa != sb);
-            assert((fla & WW_FLAG_RESET) && (flb & WW_FLAG_RESET));
-            assert(ca == 2 && cb == 2);
-            assert(fa.guests[0].id == 0 && fb.guests[0].id == 0);
-            assert(fa.guests[sa].id != 0 && fa.guests[sb].id != 0);
-            assert(fa.guests[sa].id != fb.guests[sb].id);
-            /* Initial spatial join must be dramatically smaller than raw 377 KiB NetFrame. */
-            assert(na < 12000 && nb < 12000);
-        }
-        room_leave((unsigned)a);
-        room_leave((unsigned)b);
-    }
+    memset(clients, 0, sizeof clients);
+    assert(room_join() == 0 && room_join() == 1 && room_join() == -1);
+    advance(&now);
+    assert(!share_bytes);                                   /* nobody can follow yet: everyone needs a key */
+    assert(receive(&clients[0], 0) && receive(&clients[1], 1));
+    assert(clients[0].kind == WIRE_KEY && clients[1].kind == WIRE_KEY);
+    assert(clients[0].own.id != clients[1].own.id && clients[0].self.slot == 1 && clients[1].self.slot == 2);
+    assert(clients[0].count == 2 && clients[1].count == 2 && !clients[0].frame.guests[0].id);
+    assert(clients[0].bytes < 24000u);
+    assert_miners(&clients[0], 0);
     room_stop();
 
-    /* Zero sockets or file descriptors allocated in built-in mode even at 64 guests. */
+    /* A full mine needs no descriptor of its own. */
     fds0 = count_open_fds(&socks0);
-    assert(room_set_limit(64));
+    assert(room_set_limit(ROOM_MAX_GUESTS));
     assert(room_start(NULL, 0, 1));
+    for (i = 0; i < ROOM_MAX_GUESTS; i++) assert(room_join() == (int)i);
+    assert(room_join() == -1);
+    advance(&now);
     fds1 = count_open_fds(&socks1);
     assert(fds1 == fds0 && socks1 == socks0);
-    for (i = 0; i < 64; i++)
+    room_stop();
+}
+
+/* What it is all for: a full mine in one place, and everybody sees everybody. */
+static void test_everyone_sees_everyone(void)
+{
+    static Script scripts[ROOM_MAX_GUESTS];
+    static Command commands[ROOM_MAX_GUESTS];
+    double now = 1.0;
+    uint32 step, i, t, snapshots = 0;
+    uint64 bytes = 0;
+    memset(clients, 0, sizeof clients);
+    assert(room_set_limit(ROOM_MAX_GUESTS));
+    assert(room_start(NULL, 0, 0));
+    for (i = 0; i < ROOM_MAX_GUESTS; i++) assert(room_join() == (int)i);
+    for (step = 0; step < 240u; step++)
     {
-        handles[i] = room_join();
-        assert(handles[i] >= 0);
+        for (t = 0; t < WIRE_TICKS; t++)
+        {
+            now += 1.0 / 60;
+            for (i = 0; i < ROOM_MAX_GUESTS; i++)
+            {
+                script_step(&scripts[i], &commands[i], &room.net.frame.guests[i + 1u].body, "human", step * WIRE_TICKS + t + 1u);
+                assert(room_command(i, &commands[i], now));
+            }
+            room_tick(now);
+            assert(room_share(&share_bytes, &share_length) == (t == WIRE_TICKS - 1u));
+        }
+        assert(receive(&clients[0], 0) && receive(&clients[1], ROOM_MAX_GUESTS - 1u));
+        assert_miners(&clients[0], 0);
+        assert_miners(&clients[1], ROOM_MAX_GUESTS - 1u);
+        assert(clients[0].count == ROOM_MAX_GUESTS);
+        if (clients[0].kind == WIRE_SNAPSHOT) { snapshots++; bytes += clients[0].bytes; }
     }
-    assert(room_join() == -1);
-    room_tick(2.0);
-    room_snapshot();
-    fds2 = count_open_fds(&socks2);
-    assert(fds2 == fds0 && socks2 == socks0);
-    for (i = 0; i < 64; i++) room_leave((unsigned)handles[i]);
+    assert(snapshots > 200u && bytes / snapshots < 1200u);
+    printf("%u miners in one place, all visible to all: %.0f bytes per update\n", ROOM_MAX_GUESTS, (double)bytes / snapshots);
     room_stop();
 }
 
 static void test_join_leave_reuse_and_sleep(void)
 {
-    int a, b, c;
-    const void *out = NULL;
-    int n;
-    NetFrame fa, fb, fc;
-    uint32 sa = 0, sb = 0, sc = 0, ta = 0, tb = 0, tc = 0, cnt = 0;
-    uint16 fl = 0;
+    Client *a = &clients[0], *b = &clients[1];
+    Command cmd = {0};
     RoomStats st;
     uint32 id_a;
-    Command cmd = {0};
-
+    double now = 2.0;
+    memset(clients, 0, sizeof clients);
     assert(room_set_limit(4));
     assert(room_start(NULL, 0, 1));
 
-    /* Room sleeps when empty. */
+    /* An empty mine stands still. */
     room_tick(1.0);
     room_tick(1.016);
     room_stats(&st);
-    assert(st.sim_tick == 0 && st.active_sessions == 0);
+    assert(st.sim_tick == 0 && st.active_sessions == 0 && !room_share(&share_bytes, &share_length));
 
-    a = room_join();
-    assert(a == 0);
-    room_tick(2.0);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&fa, &sa, &ta, &fl, &cnt, 0, out, n));
-    assert(sa == 1 && ta == 1 && (fl & WW_FLAG_RESET) && cnt == 1);
-    id_a = fa.guests[1].id;
-    assert(id_a >= 2 && fa.guests[0].id == 0);
-
-    /* Move guest A and advance processed sequence. */
+    assert(room_join() == 0);
+    advance(&now);
+    id_a = receive(a, 0);
+    assert(id_a && a->self.slot == 1 && a->count == 1 && a->own.processed == 0);
     cmd.sequence = 7;
     cmd.right = 1;
     cmd.speed = 255;
-    cmd.aim = (Vector2){ 10.0f, 10.0f };
-    assert(room_command((unsigned)a, &cmd, sizeof cmd, 2.01));
-    room_tick(2.02);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&fa, &sa, &ta, &fl, &cnt, 1, out, n));
-    assert(!(fl & WW_FLAG_RESET) && fa.guests[1].processed == 7 && fa.guests[1].id == id_a);
+    cmd.aim = vector2_make(10, 10);
+    assert(room_command(0, &cmd, now));
+    advance(&now);
+    /* The command arrived before the first of three ticks and applied to all of them. */
+    assert(receive(a, 0) == id_a && a->kind == WIRE_SNAPSHOT && a->own.processed == 9);
 
-    /* Leave and rejoin into the SAME slot BETWEEN ticks (no room_tick in between). */
-    room_leave((unsigned)a);
-    b = room_join();
-    assert(b == a);
+    /* Same slot, other player, between two ticks: never shown the predecessor. */
+    room_leave(0);
+    assert(room_join() == 0);
+    b->serial = 0;
+    assert(receive(b, 0) == 0);
+    advance(&now);
+    assert(receive(b, 0) && b->own.id != id_a && b->own.processed == 0 && b->count == 1);
+    assert_miners(b, 0);
 
-    /* Before the next room_tick, guest B MUST NOT receive guest A's snapshot! */
-    assert(room_frame((unsigned)b, &out) == 0);
-
-    /* Next tick spawns fresh guest B with new identity and processed == 0. */
-    room_tick(2.04);
-    room_snapshot();
-    n = room_frame((unsigned)b, &out);
-    assert(n > 0 && apply_web_packet(&fb, &sb, &tb, &fl, &cnt, 0, out, n));
-    assert(sb == 1 && (fl & WW_FLAG_RESET));
-    assert(fb.guests[1].id != 0 && fb.guests[1].id != id_a);
-    assert(fb.guests[1].processed == 0);
-
-    /* Leave slot 1, then leave slot 2 (last player), room sleeps, then join into slot 1:
-       slot 2 must be cleared on the next tick and count must be 1. */
-    c = room_join();
-    assert(c == 1);
-    room_tick(2.06);
-    room_leave((unsigned)b);
-    room_tick(2.08); /* clears slot 1 while slot 2 is active */
-    room_leave((unsigned)c);
-    room_tick(2.10); /* empty -> sleeps */
-    a = room_join();
-    assert(a == 0);
-    room_tick(2.12);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&fc, &sc, &tc, &fl, &cnt, 0, out, n));
-    assert(sc == 1 && fc.guests[1].id != 0 && fc.guests[2].id == 0 && cnt == 1);
-    assert(room.net.count == 1);
-
+    /* Slots emptied while others play, and while nobody does. */
+    assert(room_join() == 1);
+    advance(&now);
+    assert(receive(b, 0) && b->count == 2);
+    room_leave(0);
+    advance(&now);
+    room_leave(1);
+    room_tick(now += 0.02);
+    assert(room_join() == 0);
+    memset(a, 0, sizeof *a);
+    advance(&now);
+    assert(receive(a, 0) && a->count == 1 && !a->frame.guests[2].id && room.net.count == 1);
     room_stop();
 }
 
 static void test_command_validation_and_timeout(void)
 {
-    int a;
-    Command cmd, bad;
-    NetFrame f;
-    const void *out = NULL;
-    int n;
-    uint32 slot, tick, cnt;
-    uint16 fl;
-    float x_before, x_moving, vx_expired;
-
+    Command cmd = {0}, bad;
+    float x_before;
+    double now = 1.0;
+    int t;
     assert(room_set_limit(4));
     assert(room_start(NULL, 0, 1));
-    a = room_join();
-    assert(a == 0);
+    assert(room_join() == 0);
+    assert(!room_command(99, &cmd, now) && !room_command(1, &cmd, now));
+    bad = cmd; bad.aim.x = NAN; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.aim.y = INFINITY; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.use = NET_BOW + 1; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.weapon = WEAPON_COUNT; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.recipe = RECIPE_COUNT + 1; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.slot = HOTBAR_COUNT; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.actions = 4; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.sequence = 5; bad.jump = 6; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.sequence = 5; bad.action_tick = 6; assert(!room_command(0, &bad, now));
 
-    /* Invalid inputs rejected. */
-    memset(&cmd, 0, sizeof cmd);
-    assert(!room_command(99, &cmd, sizeof cmd, 1.0));
-    assert(!room_command(1, &cmd, sizeof cmd, 1.0)); /* inactive slot */
-    assert(!room_command((unsigned)a, NULL, sizeof cmd, 1.0));
-    assert(!room_command((unsigned)a, &cmd, sizeof cmd - 1, 1.0));
-    assert(!room_command((unsigned)a, &cmd, sizeof cmd + 1, 1.0));
-
-    bad = cmd; bad.aim.x = NAN; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.aim.y = INFINITY; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.use = NET_BOW + 1; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.weapon = WEAPON_COUNT; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.recipe = RECIPE_COUNT + 1; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.slot = HOTBAR_COUNT; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.actions = 4; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.sequence = 5; bad.jump = 6; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-    bad = cmd; bad.sequence = 5; bad.action_tick = 6; assert(!room_command((unsigned)a, &bad, sizeof bad, 1.0));
-
-    /* Spawn and settle on ground first. */
-    for (int t = 0; t < 20; t++) room_tick(1.0 + t / 60.0);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&f, &slot, &tick, &fl, &cnt, 0, out, n));
-    x_before = f.guests[1].body.x;
-
-    /* Valid command: move right + jump + dash edge triggers. */
-    cmd.sequence = 10;
-    cmd.jump = 10;
-    cmd.action_tick = 10;
+    for (t = 0; t < 20; t++) room_tick(now += 1.0 / 60);
+    x_before = room.net.frame.guests[1].body.x;
+    cmd.sequence = cmd.jump = cmd.action_tick = 10;
     cmd.actions = ACT_DASH;
-    cmd.right = 1;
-    cmd.held = 1;
+    cmd.right = cmd.held = 1;
     cmd.speed = 255;
-    cmd.aim = (Vector2){ x_before + 2.0f, f.guests[1].body.y };
-    assert(room_command((unsigned)a, &cmd, sizeof cmd, 2.00));
-
-    /* Decreasing sequence rejected. */
-    bad = cmd; bad.sequence = 9; bad.jump = 9; bad.action_tick = 9;
-    assert(!room_command((unsigned)a, &bad, sizeof bad, 2.01));
-
-    /* Tick within 0.25s: moves right, jumps, dashes once. */
+    cmd.aim = vector2_make(x_before + 2, room.net.frame.guests[1].body.y);
+    now = 2.0;
+    assert(room_command(0, &cmd, now));
+    bad = cmd; bad.sequence = bad.jump = bad.action_tick = 9;
+    assert(!room_command(0, &bad, now));
     room_tick(2.01);
-    assert(room.net.frame.guests[1].processed == 10);
-    assert(room.net.frame.guests[1].dash_time > 0.0f);
-    assert(room.net.frame.guests[1].body.vx > 0.0f);
-    for (int t = 1; t <= 10; t++) room_tick(2.01 + t / 60.0); /* up to 2.176 < 2.25 */
-    x_moving = room.net.frame.guests[1].body.x;
-    assert(x_moving > x_before + 0.5f);
+    assert(room.net.frame.guests[1].processed == 10 && room.net.frame.guests[1].dash_time > 0 && room.net.frame.guests[1].body.vx > 0);
+    for (t = 1; t <= 10; t++) room_tick(2.01 + t / 60.0);
+    assert(room.net.frame.guests[1].body.x > x_before + 0.5f);
 
-    /* Stale input expires at >= 0.25s (now >= 2.25): idle fed, guest slows down, processed stays 10. */
-    for (int t = 0; t < 30; t++) room_tick(2.26 + t / 60.0);
-    vx_expired = room.net.frame.guests[1].body.vx;
-    assert(fabsf(vx_expired) < 0.05f);
-    assert(room.net.frame.guests[1].processed == 10);
-
-    /* Subsequent command with higher sequence resumes control. */
+    /* A player who falls silent stops. */
+    for (t = 0; t < 30; t++) room_tick(2.0 + ROOM_INPUT_SECONDS + 0.01 + t / 60.0);
+    assert(fabsf(room.net.frame.guests[1].body.vx) < 0.05f && room.net.frame.guests[1].processed == 10);
     cmd.sequence = 11;
     cmd.left = 1;
     cmd.right = 0;
-    assert(room_command((unsigned)a, &cmd, sizeof cmd, 3.00));
-    room_tick(3.01);
-    assert(room.net.frame.guests[1].processed == 11);
-    assert(room.net.frame.guests[1].body.vx < 0.0f);
+    assert(room_command(0, &cmd, 3.5));
+    room_tick(3.51);
+    assert(room.net.frame.guests[1].processed == 11 && room.net.frame.guests[1].body.vx < 0);
 
-    /* Death in dedicated built-in mode must respawn guest, NOT set GM_DEAD. */
-    player_damage(&room, &room.net.frame.guests[1].body, 999, 0.0f);
+    player_damage(&room, &room.net.frame.guests[1].body, 999, 0);
     assert(room.run->mode == GM_PLAYING);
-    room_tick(3.02);
-    assert(room.net.frame.guests[1].body.health > 0);
-    assert(room.run->mode == GM_PLAYING);
-
+    room_tick(3.52);
+    assert(room.net.frame.guests[1].body.health > 0 && room.run->mode == GM_PLAYING);
     room_stop();
 }
 
-static void test_shared_encode_and_slow_clients(void)
+static void test_slow_clients_rock_and_floors(void)
 {
-    int clients[4];
-    NetFrame replicas[4];
-    const void *out = NULL;
-    int n;
-    uint32 slot, tick, cnt;
-    uint16 fl;
-    RoomStats st0, st1;
-    Command cmd = {0};
     double now = 1.0;
-
+    uint32 i, s, serial, epoch, id;
+    Command cmd = {0};
+    memset(clients, 0, sizeof clients);
     assert(room_set_limit(8));
     assert(room_start(NULL, 0, 1));
-    for (int i = 0; i < 4; i++)
-    {
-        clients[i] = room_join();
-        assert(clients[i] == i);
-    }
-
-    /* Initial snapshot: all 4 get compact spatial RESET frames, sharing ONE cell entity encode! */
-    room_tick(now);
-    room_snapshot();
-    room_stats(&st0);
-    for (int i = 0; i < 4; i++)
-    {
-        n = room_frame((unsigned)clients[i], &out);
-        assert(n > 0 && n < 12000);
-        assert(apply_web_packet(&replicas[i], &slot, &tick, &fl, &cnt, 0, out, n));
-        assert(slot == (uint32)(i + 1) && (fl & WW_FLAG_RESET) && cnt == 4);
-        assert_aoi_tiles_match(&replicas[i], &room.net.frame, slot);
-        assert(!memcmp(&replicas[i].guests[slot], &room.net.frame.guests[slot], sizeof(Guest)));
-    }
-    room_stats(&st1);
-    assert(st1.encode_calls == st0.encode_calls + 1);
-    assert(st1.cache_hits == st0.cache_hits + 3);
-
-    /* Advance with movement: all 4 in spawn cell share ONE entity encode and 3 cache hits! */
-    cmd.sequence = 1;
+    for (i = 0; i < 4u; i++) assert(room_join() == (int)i);
+    advance(&now);
+    for (i = 0; i < 4u; i++) assert(receive(&clients[i], i));
     cmd.right = 1;
     cmd.speed = 255;
-    assert(room_command((unsigned)clients[0], &cmd, sizeof cmd, now));
-    now += 0.05;
-    room_tick(now);
-    room_snapshot();
-    room_stats(&st0);
-    for (int i = 0; i < 4; i++)
+    for (s = 0; s < 80u; s++)
     {
-        n = room_frame((unsigned)clients[i], &out);
-        assert(n > 0 && n < 1024);
-        assert(apply_web_packet(&replicas[i], &slot, &tick, &fl, &cnt, 1, out, n));
-        assert(slot == (uint32)(i + 1) && !(fl & WW_FLAG_RESET) && cnt == 4);
-        assert(!memcmp(&replicas[i].guests[slot], &room.net.frame.guests[slot], sizeof(Guest)));
-        assert(fabsf(replicas[i].guests[1].body.x - room.net.frame.guests[1].body.x) <= 0.05f);
-    }
-    room_stats(&st1);
-    assert(st1.encode_calls == st0.encode_calls + 1);
-    assert(st1.cache_misses == st0.cache_misses + 1);
-    assert(st1.cache_hits == st0.cache_hits + 3);
-
-    /* Slow client (client 3) misses 10 snapshots with tile edits: recovers cleanly via 4-byte edits. */
-    for (int s = 0; s < 10; s++)
-    {
+        /* Rock changes under everyone, near and far, dug and placed. */
+        int32 x = (int32)(s * 131u % WORLD_WIDTH), y = 150 + (int32)(s * 37u % 200u);
+        uint8 was = room.tiles[y][x];
         cmd.sequence++;
-        assert(room_command((unsigned)clients[0], &cmd, sizeof cmd, now));
-        if (s == 3) world_tile_set(&room, WORLD_WIDTH / 2 + 2, room.surface_y[WORLD_WIDTH / 2] + 1, TK_AIR);
-        now += 0.05;
-        room_tick(now);
-        room_snapshot();
-        for (int i = 0; i < 3; i++)
+        assert(room_command(0, &cmd, now));
+        room.tiles[y][x] = was == TK_AIR ? TK_STONE : TK_AIR;
+        advance(&now);
+        for (i = 0; i < 3u; i++)
         {
-            n = room_frame((unsigned)clients[i], &out);
-            assert(n > 0 && apply_web_packet(&replicas[i], &slot, &tick, &fl, &cnt, 1, out, n));
-            assert(!(fl & WW_FLAG_RESET));
-            assert_aoi_tiles_match(&replicas[i], &room.net.frame, slot);
+            assert(receive(&clients[i], i) && clients[i].kind == WIRE_SNAPSHOT && clients[i].bytes < 200u);
+            assert_miners(&clients[i], i);
         }
     }
-    n = room_frame((unsigned)clients[3], &out);
-    assert(n > 0 && apply_web_packet(&replicas[3], &slot, &tick, &fl, &cnt, 1, out, n));
-    assert(slot == 4 && !(fl & WW_FLAG_RESET));
-    assert_aoi_tiles_match(&replicas[3], &room.net.frame, 4);
+    /* The fourth client missed all that. A key puts it level, and it can follow again. */
+    clients[3].serial = 0;
+    assert(receive(&clients[3], 3) && clients[3].kind == WIRE_KEY);
+    assert_miners(&clients[3], 3);
+    advance(&now);
+    assert(receive(&clients[3], 3) && clients[3].kind == WIRE_SNAPSHOT);
+    assert_miners(&clients[3], 3);
 
-    /* Slow client (client 3) misses 80 snapshots + >70 tile edits (> ROOM_TILE_DIFF_MAX):
-       recovers seamlessly via cached RLE chunk resync WITHOUT a full-world reset! */
-    room_stats(&st0);
-    for (int s = 0; s < 80; s++)
+    /* More digging at once than fits in a snapshot starts everyone over. */
+    serial = room_world_serial();
+    for (i = 0; i < WIRE_EDITS_MAX + 1u; i++) room.tiles[200 + i / WORLD_WIDTH][i % WORLD_WIDTH] ^= 1u;
+    advance(&now);
+    assert(!share_bytes && room_world_serial() != serial);
+    for (i = 0; i < 4u; i++) { assert(receive(&clients[i], i) && clients[i].kind == WIRE_KEY); assert_miners(&clients[i], i); }
+
+    /* So does the next floor. */
+    epoch = room.net.frame.epoch;
+    room.run->floor++;
+    floor_enter(&room, &rules);
+    advance(&now);
+    assert(!share_bytes);
+    for (i = 0; i < 4u; i++)
     {
-        int32 ex = WORLD_WIDTH / 2 - 4 + (s % 12);
-        int32 ey = room.surface_y[WORLD_WIDTH / 2] + 2 + (s / 12);
-        uint8 cur_t = world_tile_get(&room, ex, ey);
-        world_tile_set(&room, ex, ey, cur_t == TK_AIR ? TK_STONE : TK_AIR);
-        cmd.sequence++;
-        assert(room_command((unsigned)clients[0], &cmd, sizeof cmd, now));
-        now += 0.05;
-        room_tick(now);
-        room_snapshot();
-        for (int i = 0; i < 3; i++)
-        {
-            n = room_frame((unsigned)clients[i], &out);
-            assert(n > 0 && apply_web_packet(&replicas[i], &slot, &tick, &fl, &cnt, 1, out, n));
-            assert_aoi_tiles_match(&replicas[i], &room.net.frame, slot);
-        }
-    }
-    n = room_frame((unsigned)clients[3], &out);
-    assert(n > 0 && n < 2048);
-    assert(apply_web_packet(&replicas[3], &slot, &tick, &fl, &cnt, 1, out, n));
-    assert(slot == 4 && !(fl & WW_FLAG_RESET));
-    assert_aoi_tiles_match(&replicas[3], &room.net.frame, 4);
-    room_stats(&st1);
-    assert(st1.slow_resyncs > st0.slow_resyncs);
-
-    /* Floor transition: increments epoch -> WW_FLAG_RESET with compact spatial chunks, shared entity blob! */
-    {
-        uint32 old_epoch = room.net.frame.epoch;
-        room.run->floor++;
-        floor_enter(&room, &rules);
-        assert(room.net.frame.epoch == old_epoch + 1);
-        now += 0.05;
-        room_tick(now);
-        room_snapshot();
-        room_stats(&st0);
-        for (int i = 0; i < 4; i++)
-        {
-            n = room_frame((unsigned)clients[i], &out);
-            assert(n > 0 && n < 12000);
-            assert(apply_web_packet(&replicas[i], &slot, &tick, &fl, &cnt, 1, out, n));
-            assert(slot == (uint32)(i + 1) && (fl & WW_FLAG_RESET));
-            assert(replicas[i].epoch == old_epoch + 1);
-            assert_aoi_tiles_match(&replicas[i], &room.net.frame, slot);
-        }
-        room_stats(&st1);
-        assert(st1.encode_calls == st0.encode_calls + 1);
-        assert(st1.cache_hits == st0.cache_hits + 3);
+        assert(receive(&clients[i], i) && clients[i].kind == WIRE_KEY && clients[i].frame.epoch == epoch + 1u);
+        assert_miners(&clients[i], i);
     }
 
+    /* A miner moved by hand, hurt, and one that dies: things no button explains. */
+    room.net.frame.guests[2].body.x += 40.0f;
+    room.net.frame.guests[2].body.y = (float)room.surface_y[(int32)room.net.frame.guests[2].body.x] - 3.0f;
+    room.net.frame.guests[3].body.vy = -20.0f;
+    advance(&now);
+    for (i = 0; i < 4u; i++) { receive(&clients[i], i); assert_miners(&clients[i], i); }
+    id = clients[1].own.id;
+    player_damage(&room, &room.net.frame.guests[2].body, 999, 0);
+    advance(&now);
+    for (i = 0; i < 4u; i++) { receive(&clients[i], i); assert_miners(&clients[i], i); }
+    assert(clients[1].own.body.health > 0 && clients[1].own.id && id);
     room_stop();
 }
 
-static void test_spatial_aoi_chunks_and_return(void)
+/* Damaged messages may be refused or misunderstood, but never more than that. */
+static void test_damaged_messages(void)
 {
-    int a, b;
-    NetFrame ra, rb;
-    const void *out = NULL;
-    int n;
-    uint32 sa = 0, sb = 0, ta = 0, tb = 0, ca = 0, cb = 0;
-    uint16 fla = 0, flb = 0;
+    static Client whole;
+    static uint8 key[WIRE_MESSAGE_MAX], snapshot[WIRE_MESSAGE_MAX], bytes[WIRE_MESSAGE_MAX];
+    static Script scripts[40];
+    static Command commands[40];
+    static WireState before;
+    WireSelf self_before;
     double now = 1.0;
-    int32 spawn_x = WORLD_WIDTH / 2;
-    int32 spawn_y;
-
-    assert(room_set_limit(8));
-    assert(room_start(NULL, 0, 1));
-    a = room_join();
-    b = room_join();
-    assert(a == 0 && b == 1);
-
-    room_tick(now);
-    room_snapshot();
-    spawn_y = room.surface_y[spawn_x];
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&ra, &sa, &ta, &fla, &ca, 0, out, n));
-    n = room_frame((unsigned)b, &out);
-    assert(n > 0 && apply_web_packet(&rb, &sb, &tb, &flb, &cb, 0, out, n));
-    /* Initially both are at spawn: each sees the other, and count == 2. */
-    assert(ca == 2 && cb == 2);
-    assert(ra.guests[2].id != 0 && rb.guests[1].id != 0);
-
-    /* Move player A far away (>250 tiles west) while player B stays at spawn. */
-    room.net.frame.guests[1].body.x = 120.0f;
-    room.net.frame.guests[1].body.y = (float)(room.surface_y[120] - 2);
-    /* Spawn a regular enemy near B and a Hollow Warden near B (far from A). */
-    room.run->enemy_count = 2;
-    memset(&room.enemies[0], 0, sizeof(Enemy));
-    room.enemies[0].kind = EK_SLIME;
-    room.enemies[0].width = ENEMY_INFO[EK_SLIME].width;
-    room.enemies[0].height = ENEMY_INFO[EK_SLIME].height;
-    room.enemies[0].health = 6;
-    room.enemies[0].x = (float)spawn_x;
-    room.enemies[0].y = (float)(spawn_y - 1);
-    memset(&room.enemies[1], 0, sizeof(Enemy));
-    room.enemies[1].kind = EK_WARDEN;
-    room.enemies[1].width = ENEMY_INFO[EK_WARDEN].width;
-    room.enemies[1].height = ENEMY_INFO[EK_WARDEN].height;
-    room.enemies[1].health = 76;
-    room.enemies[1].x = (float)spawn_x;
-    room.enemies[1].y = (float)(spawn_y - 3);
-
-    now += 0.05;
-    room_tick(now);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&ra, &sa, &ta, &fla, &ca, 1, out, n));
-    n = room_frame((unsigned)b, &out);
-    assert(n > 0 && apply_web_packet(&rb, &sb, &tb, &flb, &cb, 1, out, n));
-
-    /* Spatial filtering: A and B no longer receive each other, yet total_players is STILL 2! */
-    assert(ca == 2 && cb == 2);
-    assert(ra.guests[2].id == 0);
-    assert(rb.guests[1].id == 0);
-    /* A does NOT receive the distant slime, but DOES receive the Hollow Warden boss worldwide! */
-    assert(ra.enemy_count == 1 && ra.enemies[0].kind == EK_WARDEN);
-    assert(rb.enemy_count == 2);
-    /* A received fresh terrain chunks around x=120! */
-    assert_aoi_tiles_match(&ra, &room.net.frame, 1);
-
-    /* While A is 280 tiles away, B digs a pit at spawn and opens shrine 0! */
-    world_tile_set(&room, spawn_x, spawn_y, TK_AIR);
-    world_tile_set(&room, spawn_x, spawn_y + 1, TK_AIR);
-    world_tile_set(&room, spawn_x + 1, spawn_y, TK_TORCH);
+    uint32 i, j, key_length, snapshot_length, rng = 77u, refused = 0, rounds = 6000u;
+    assert(room_set_limit(40));
+    assert(room_start(NULL, 0, 0));
+    for (i = 0; i < 40u; i++) assert(room_join() == (int)i);
+    memset(&whole, 0, sizeof whole);
+    for (j = 0; j < 100u; j++)
     {
-        Vector2 sh0 = shrine(&room, 0);
-        world_tile_set(&room, (int32)sh0.x, (int32)sh0.y, TK_AIR);
-        room.run->seals = 1;
+        for (i = 0; i < 40u; i++)
+        {
+            script_step(&scripts[i], &commands[i], &room.net.frame.guests[i + 1u].body, "human", j * 3u + 1u);
+            room_command(i, &commands[i], now);
+        }
+        before = whole.mine;
+        self_before = whole.self;
+        advance(&now);
+        assert(receive(&whole, 0));
     }
-    now += 0.05;
-    room_tick(now);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&ra, &sa, &ta, &fla, &ca, 1, out, n));
-    /* Even 280 tiles away, A immediately receives global progression & shrine tile update! */
-    assert(ra.seals == 1);
+    assert(whole.kind == WIRE_SNAPSHOT);
+    snapshot_length = whole.bytes;
+    memcpy(snapshot, message, snapshot_length);
+    whole.serial = 0;
+    assert(receive(&whole, 0) && whole.kind == WIRE_KEY);
+    key_length = whole.bytes;
+    memcpy(key, message, key_length);
+    for (i = 0; i < rounds; i++)
     {
-        Vector2 sh0 = shrine(&room, 0);
-        assert(ra.tiles[(int32)sh0.y][(int32)sh0.x] == TK_AIR);
+        int is_key = i % 4u == 0;
+        uint32 length = is_key ? key_length : snapshot_length, hits = 1u + rng_next(&rng) % 4u;
+        Guest own;
+        memcpy(bytes, is_key ? key : snapshot, length);
+        if (i % 3u == 0) length = rng_next(&rng) % length;
+        else for (j = 0; j < hits; j++) bytes[rng_next(&rng) % (i % 2u ? 40u : length)] = (uint8)rng_next(&rng);
+        whole.mine = before;
+        whole.self = self_before;
+        if (!wire_receive(&whole.mine, &whole.self, &own, bytes, length)) { refused++; continue; }
+        wire_frame(&whole.frame, &whole.mine, whole.self.slot);
+        whole.frame.guests[whole.self.slot] = own;
+        (void)frame_valid(&whole.frame);
     }
-
-    /* Now A returns back to spawn: A must receive the updated spawn chunk with B's pit & torch,
-       and see B again cleanly! */
-    room.net.frame.guests[1].body.x = (float)spawn_x;
-    room.net.frame.guests[1].body.y = (float)(spawn_y - 2);
-    now += 0.05;
-    room_tick(now);
-    room_snapshot();
-    n = room_frame((unsigned)a, &out);
-    assert(n > 0 && apply_web_packet(&ra, &sa, &ta, &fla, &ca, 1, out, n));
-    assert(ra.guests[2].id != 0);
-    assert(ra.tiles[spawn_y][spawn_x] == TK_AIR);
-    assert(ra.tiles[spawn_y + 1][spawn_x] == TK_AIR);
-    assert(ra.tiles[spawn_y][spawn_x + 1] == TK_TORCH);
-    assert_aoi_tiles_match(&ra, &room.net.frame, 1);
-
+    assert(refused > rounds / 2u);
+    assert(!wire_receive(&whole.mine, &whole.self, &whole.own, bytes, 0) && !wire_receive(&whole.mine, &whole.self, &whole.own, bytes, 1));
     room_stop();
 }
 
@@ -609,13 +528,12 @@ static void test_upstream_mode(void)
     static GameState native_host;
     MarshalHandleHeader *h = config_create_default();
     GameConfig cfg = config_read(h);
+    Client *c = &clients[0];
     uint16_t host_port;
-    int g, got = 0;
-    NetFrame replica;
-    uint32 slot = 0, tick = 0, cnt = 0;
-    uint16 fl = 0;
+    int got = 0, t, x, y;
 
     marshal_handle_free(h);
+    memset(clients, 0, sizeof clients);
     game_state_init(&native_host, &cfg);
     assert(save_layout_create(&native_host, 1));
     native_host.net.stream = ms_open(NULL, 0, DELVE_SCHEMA, sizeof(NetFrame), sizeof(Command), 4);
@@ -627,53 +545,26 @@ static void test_upstream_mode(void)
     assert(room_set_limit(2));
     assert(room_start("127.0.0.1", host_port, 0));
     assert(!room_export_frame());
-    g = room_join();
-    assert(g == 0);
-    for (int t = 1; t <= 30; t++)
+    assert(room_join() == 0);
+    for (t = 1; t <= 240; t++)
     {
         double now = t / 60.0;
-        const void *out = NULL;
-        int n;
         room_tick(now);
         ms_poll(native_host.net.stream, now);
-        network_host_tick(&native_host, &cfg, (Command){ .sequence = (uint32)t });
-        room_tick(now);
-        n = room_frame((unsigned)g, &out);
-        if (n > 0)
+        network_host_tick(&native_host, &cfg, (Command){ .sequence = (uint32)t, .right = t > 120, .speed = 255 });
+        if (t == 150)
         {
-            assert(apply_web_packet(&replica, &slot, &tick, &fl, &cnt, 0, out, n));
-            assert(slot >= 1 && replica.guests[slot].id != 0 && (fl & WW_FLAG_RESET));
-            got = 1;
-            break;
+            /* The native host digs where no browser is looking. */
+            x = 100; y = 300;
+            native_host.tiles[y][x] = native_host.tiles[y][x] == TK_DIRT ? TK_STONE : TK_DIRT;
         }
+        if (!room_share(&share_bytes, &share_length)) continue;
+        if (receive(c, 0)) got++;
     }
-    assert(got);
-    /* Edit a previously delivered tile while its owner is outside the AOI. */
-    int x = (int)replica.guests[slot].body.x, y = (int)replica.guests[slot].body.y;
-    uint8 original = replica.tiles[y][x];
-    native_host.tiles[y][x] = original == TK_DIRT ? TK_STONE : TK_DIRT;
-    for (int step = 0; step < 2; step++)
-    {
-        native_host.net.frame.guests[slot].body.x = step ? (float)x : 120.0f;
-        got = 0;
-        for (int t = 0; t < 30 && !got; t++)
-        {
-            double now = (32 + step * 30 + t) / 60.0;
-            const void *out = NULL;
-            ms_poll(native_host.net.stream, now);
-            network_publish(&native_host, &cfg);
-            room_tick(now);
-            int n = room_frame((unsigned)g, &out);
-            if (n > 0)
-            {
-                assert(apply_web_packet(&replica, &slot, &tick, &fl, &cnt, 1, out, n));
-                got = replica.guests[slot].body.x == native_host.net.frame.guests[slot].body.x;
-            }
-        }
-        assert(got);
-        assert(replica.tiles[y][x] == (step ? native_host.tiles[y][x] : original));
-    }
-    room_leave((unsigned)g);
+    assert(got > 50 && c->kind == WIRE_SNAPSHOT && c->count == 2 && c->frame.guests[0].id);
+    assert(c->frame.tiles[300][100] == native_host.tiles[300][100]);
+    assert(fabsf(c->frame.guests[0].body.x - native_host.player->x) < 0.5f);
+    room_leave(0);
     room_stop();
     ms_close(native_host.net.stream);
 }
@@ -721,11 +612,9 @@ static void test_persistence_and_recovery(void)
     uint32 saved_seed, saved_floor, saved_gold, saved_kills, saved_level, saved_xp;
     uint32 saved_seals, saved_gear, saved_tonics, saved_wardens, saved_inv[ITEM_COUNT];
     int32 saved_px, saved_py;
-    int g0, g1, n;
-    const void *out = NULL;
-    NetFrame replica;
-    uint32 slot = 0, tick = 0, cnt = 0;
-    uint16 fl = 0;
+    int g0, g1;
+    static NetFrame replica;
+    double now;
     RoomStats st;
     struct stat st_main, st_prev;
 
@@ -750,7 +639,6 @@ static void test_persistence_and_recovery(void)
     g1 = room_join();
     assert(g0 == 0 && g1 == 1);
     room_tick(1.0);
-    room_snapshot();
     {
         int32 cx = WORLD_WIDTH / 2;
         int32 cy = room.surface_y[cx];
@@ -811,12 +699,11 @@ static void test_persistence_and_recovery(void)
 
     g0 = room_join();
     assert(g0 == 0);
-    assert(room_set_session_full((unsigned)g0, 1));
-    room_tick(2.0);
-    room_snapshot();
-    n = room_frame((unsigned)g0, &out);
-    assert(n > 0 && apply_web_packet(&replica, &slot, &tick, &fl, &cnt, 0, out, n));
-    assert(slot == 1 && (fl & (WW_FLAG_RESET | WW_FLAG_FULL_WORLD)) == (WW_FLAG_RESET | WW_FLAG_FULL_WORLD));
+    memset(clients, 0, sizeof clients);
+    now = 2.0;
+    advance(&now);
+    assert(receive(&clients[0], 0) && clients[0].self.slot == 1 && clients[0].kind == WIRE_KEY);
+    replica = clients[0].frame;
     assert(replica.guests[0].id == 0 && replica.guests[1].id != 0 && replica.guests[2].id == 0);
     assert(room.net.count == 1);
     assert(replica.seed == saved_seed && replica.floor == saved_floor);
@@ -832,7 +719,7 @@ static void test_persistence_and_recovery(void)
     /* 4. Create a second distinct generation: state S1 in .prev (gold=saved_gold), state S2 in latest (gold+100). */
     assert(room_save_now()); /* latest = S1, prev = S1 */
     room.run->gold = saved_gold + 100u;
-    room_tick(2.05); /* < save_interval (0.2s), so only room_save_now() commits S2 */
+    room_tick(now + 0.02); /* < save_interval (0.2s), so only room_save_now() commits S2 */
     assert(room_save_now()); /* latest = S2 (gold+100), prev = S1 (saved_gold) */
     room_stop();
 
@@ -952,22 +839,27 @@ static void test_persistence_and_recovery(void)
 
     /* Restore default in-memory mode and clean up temp dir. */
     assert(room_set_save_path(NULL));
-    /* A checkerboard exceeds one web packet. Never mark a partial RESET full. */
+    /* The worst possible rock still fits in a key, and an export is exact. */
     assert(room_start(NULL, 0, 0));
     g0 = room_join();
-    assert(g0 == 0 && room_set_session_full((unsigned)g0, 1));
-    room_tick(1.0);
+    assert(g0 == 0);
+    memset(clients, 0, sizeof clients);
+    now = 1.0;
+    advance(&now);
+    {
+        uint32 noise = 4242u;
+        for (int y = 0; y < WORLD_HEIGHT; y++)
+            for (int x = 0; x < WORLD_WIDTH; x++)
+                room.tiles[y][x] = (uint8)(1u + rng_next(&noise) % (TK_COUNT - 1u));
+    }
+    advance(&now);
+    assert(!share_bytes && receive(&clients[0], 0) && clients[0].kind == WIRE_KEY);
     for (int y = 0; y < WORLD_HEIGHT; y++)
         for (int x = 0; x < WORLD_WIDTH; x++)
             room.tiles[y][x] = (x + y) % 2 ? TK_DIRT : TK_STONE;
     room.run->pickup_count = room.run->enemy_count = 1;
     room.pickups[0] = (Pickup){.x=32.123f, .y=42, .vx=-3.51f, .vy=2.75f, .age=1.34f, .item=TK_DIRT};
     room.enemies[0] = (Enemy){.x=41.345f, .y=43, .vx=2.5f, .health=4, .hop_timer=1.23f, .phase=0.73f, .on_ground=1};
-    room_snapshot();
-    n = room_frame((unsigned)g0, &out);
-    assert(n > 0 && apply_web_packet(&replica, &slot, &tick, &fl, &cnt, 0, out, n));
-    assert(memcmp(replica.tiles, room.tiles, sizeof replica.tiles));
-    assert(!(fl & WW_FLAG_FULL_WORLD));
     replica = *room_export_frame();
     assert(!memcmp(replica.tiles, room.tiles, sizeof replica.tiles));
     assert(!memcmp(replica.pickups, room.pickups, sizeof(Pickup)));
@@ -1002,14 +894,17 @@ static void test_persistence_and_recovery(void)
 
 int main(void)
 {
-    test_wire_codec_and_fuzz();
+    test_coder();
+    test_directions();
+    test_commands();
     test_limits_and_no_udp();
+    test_everyone_sees_everyone();
     test_join_leave_reuse_and_sleep();
     test_command_validation_and_timeout();
-    test_shared_encode_and_slow_clients();
-    test_spatial_aoi_chunks_and_return();
+    test_slow_clients_rock_and_floors();
+    test_damaged_messages();
     test_upstream_mode();
     test_persistence_and_recovery();
-    puts("direct room tests passed (codec/fuzz, limits, zero UDP, slot reuse, validation, timeout, shared encode, slow resync, spatial AOI & return, floor transition, upstream, persistence & recovery)");
+    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, slow clients, rock, floors, damaged messages, upstream, persistence & recovery)");
     return 0;
 }

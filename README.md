@@ -143,7 +143,7 @@ The Makefile puts that `emcc` on its own PATH.
 ```sh
 make web-deps  # once: clone and install the pinned Emscripten and raylib
 make web     # build/web/index.html + .js + .wasm
-make online  # standalone build/Delve.html + Linux build/room.so (see server/README.md)
+make online  # standalone build/Delve.html + Linux build/delve-server (see server/README.md)
 make serve   # static files only on port 8080; use /?solo for local saves
 ```
 

@@ -65,18 +65,31 @@ static void network_publish(GameState *game, const GameConfig *config)
     if (game->net.stream) ms_publish(game->net.stream,&game->net.frame);
 }
 
-/* The same authoritative tool and combat code runs for every miner. */
-static void network_control(GameState *game, const GameConfig *config, Command cmd, uint32 processed)
+/* Everyone moves, then everyone works. A tile dug in this tick opens under all
+   miners alike in the next one, whatever their slots, and the browser stream
+   can predict every miner's movement from the rock as it was. */
+static MotionInput network_move(GameState *game, const GameConfig *config, Command cmd, uint32 processed)
 {
     PlayerInput move = command_movement(cmd,processed);
+    MotionInput buttons = { move.move_x, (uint8)!!move.jump_pressed, (uint8)!!move.jump_held, 0, 0 };
     if (cmd.action_tick > processed && cmd.action_tick <= cmd.sequence)
     {
-        if (cmd.actions & ACT_DASH) dash(game,move.move_x ? signf(move.move_x) : 0);
+        if (cmd.actions & ACT_DASH)
+        {
+            buttons.dash = game->dash_cooldown <= 0;
+            dash(game,move.move_x ? signf(move.move_x) : 0);
+        }
         if (cmd.actions & ACT_DRINK) drink(game,config);
         if (cmd.recipe && cmd.recipe <= RECIPE_COUNT) forge(game,cmd.recipe-1);
     }
     game->slash_time = fmaxf(0,game->slash_time-NET_DT);
     player_update(game,game->player,config,move,NET_DT);
+    return buttons;
+}
+
+/* The same authoritative tool and combat code runs for every miner. */
+static void network_work(GameState *game, const GameConfig *config, Command cmd)
+{
     if (cmd.use == NET_DIG_DOWN) dig_down(game,config,NET_DT);
     else if (cmd.use == NET_FIRE || cmd.use == NET_BOW)
     {
@@ -88,7 +101,7 @@ static void network_control(GameState *game, const GameConfig *config, Command c
 
 /* Swap only the active miner's transient fields. The world, enemies, loot and
    Marshal inventory remain shared. Restore the host before updating the world. */
-static void network_guest_tick(GameState *game, Guest *g, const GameConfig *config, Command cmd)
+static void network_guest_tick(GameState *game, Guest *g, const GameConfig *config, Command cmd, int work)
 {
     RunState *r = game->run;
     Player *host = game->player;
@@ -106,7 +119,8 @@ static void network_guest_tick(GameState *game, Guest *g, const GameConfig *conf
     r->mine_x = g->tool.x;
     r->mine_y = g->tool.y;
     r->mine_progress = g->tool.progress;
-    network_control(game,config,cmd,g->processed);
+    if (work) network_work(game,config,cmd);
+    else game->net.motion[g - game->net.frame.guests] = network_move(game,config,cmd,g->processed);
     g->tool = (Tool){r->mine_x,r->mine_y,r->mine_progress,r->hotbar_index};
     g->jumped = game->jumped;
     g->dash_time = game->dash_time;
@@ -136,15 +150,15 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
 {
     Multiplayer *net = &game->net;
     RunState *run = game->run;
-    uint32 slot, limit = max_slots <= DELVE_PLAYERS ? max_slots : DELVE_PLAYERS;
+    uint32 slot, i, count = 0, limit = max_slots <= DELVE_PLAYERS ? max_slots : DELVE_PLAYERS;
+    uint16 active[DELVE_PLAYERS];
     int descend;
     net->count = !net->dedicated;
     run->run_time += NET_DT;
     descend = 0;
     if (!net->dedicated)
     {
-        network_control(game,config,local,local.sequence-1);
-        descend = player_touches_portal(game,game->player);
+        network_move(game,config,local,local.sequence-1);
     }
     for (slot = 1; slot < limit; slot++)
     {
@@ -162,15 +176,27 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
             }
         }
         if (!session) continue;
-        net->count++;
+        active[count++] = (uint16)slot;
         if (!isfinite(cmd.aim.x) || !isfinite(cmd.aim.y) ||
             cmd.aim.x < 0 || cmd.aim.x >= WORLD_WIDTH || cmd.aim.y < 0 || cmd.aim.y >= WORLD_HEIGHT)
         {
             cmd.aim = player_center(&g->body);
             cmd.use = 0;
         }
-        network_guest_tick(game,g,config,cmd);
+        net->commands[slot] = cmd;
+        network_guest_tick(game,g,config,cmd,0);
         if (cmd.sequence > g->processed) g->processed = cmd.sequence;
+    }
+    net->count += count;
+    if (!net->dedicated)
+    {
+        network_work(game,config,local);
+        descend = player_touches_portal(game,game->player);
+    }
+    for (i = 0; i < count; i++)
+    {
+        Guest *g = &net->frame.guests[active[i]];
+        network_guest_tick(game,g,config,net->commands[active[i]],1);
         if (player_touches_portal(game,&g->body)) descend = 1;
     }
     if (descend)
@@ -189,16 +215,13 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
         game->player->health = config->max_health;
         run->mine_progress = 0;
     }
-    for (slot = 1; slot < limit; slot++)
-    {
-        Guest *g = &net->frame.guests[slot];
-        if (g->id && g->body.health <= 0) guest_spawn(game,slot,config);
-    }
+    for (i = 0; i < count; i++)
+        if (net->frame.guests[active[i]].body.health <= 0) guest_spawn(game,active[i],config);
 }
 
 static void network_host_tick(GameState *game, const GameConfig *config, Command local)
 {
-    network_host_step(game,config,local,DELVE_PLAYERS,network_stream_input,game->net.stream);
+    network_host_step(game,config,local,MS_SLOTS,network_stream_input,game->net.stream);
     network_publish(game,config);
 }
 
@@ -378,29 +401,63 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
     }
 }
 
+/* Everyone in view is drawn, until they stand so deep that nothing of the ones
+   behind could show: more than CROWD_DEPTH within the same three pixels. Higher
+   slots are in front. Tags move up out of each other's way. */
+#define CROWD_CELL  5           /* per tile */
+#define CROWD_DEPTH 4
 static void network_draw_players(const GameState *game, const GameConfig *config, float time)
 {
+    static uint8 taken[(LIGHT_MAX_H + 4) * CROWD_CELL][(LIGHT_MAX_W + 4) * CROWD_CELL];
+    static uint16 seen[DELVE_PLAYERS];
+    static Vector2 at[DELVE_PLAYERS];
     const Multiplayer *net = &game->net;
-    uint32 i;
-    for (i = 0; i < DELVE_PLAYERS; i++)
+    uint32 i, count = 0;
+    memset(taken, 0, sizeof taken);
+    for (i = DELVE_PLAYERS; i-- > 0;)
     {
         const Guest *g = &net->frame.guests[i], *old = &net->previous[i];
-        Player p;
+        float x = g->body.x, y = g->body.y;
+        uint8 *cell;
         if (!g->id || i == net->local) continue;
-        p = g->body;
-        if (p.x < game->light_x0-2 || p.x > game->light_x0+game->light_width ||
-            p.y < game->light_y0-3 || p.y > game->light_y0+game->light_height) continue;
-        if (config->smooth_guests && net->local && old->id == g->id && fabsf(old->body.x-p.x)+fabsf(old->body.y-p.y) < 3)
+        if (x < game->light_x0-2 || x > game->light_x0+game->light_width ||
+            y < game->light_y0-3 || y > game->light_y0+game->light_height) continue;
+        if (config->smooth_guests && net->local && old->id == g->id && fabsf(old->body.x-x)+fabsf(old->body.y-y) < 3)
         {
-            p.x = old->body.x + (p.x-old->body.x)*net->blend;
-            p.y = old->body.y + (p.y-old->body.y)*net->blend;
+            x = old->body.x + (x-old->body.x)*net->blend;
+            y = old->body.y + (y-old->body.y)*net->blend;
         }
-        player_draw(game,&p,config,time,i);
-        if (config->player_tags)
+        cell = &taken[clamp_int32((int32)((y - (float)game->light_y0 + 3) * CROWD_CELL), 0, (LIGHT_MAX_H + 4) * CROWD_CELL - 1)]
+                     [clamp_int32((int32)((x - (float)game->light_x0 + 2) * CROWD_CELL), 0, (LIGHT_MAX_W + 4) * CROWD_CELL - 1)];
+        if (*cell == CROWD_DEPTH) continue;
+        ++*cell;
+        at[count] = vector2_make(x,y);
+        seen[count++] = (uint16)i;
+    }
+    for (i = count; i-- > 0;)
+    {
+        Player p = net->frame.guests[seen[i]].body;
+        p.x = at[i].x;
+        p.y = at[i].y;
+        player_draw(game,&p,config,time,seen[i]);
+    }
+    if (!config->player_tags) return;
+    memset(taken, 0, sizeof taken);
+    for (i = 0; i < count; i++)
+    {
+        const char *label = TextFormat("P%u",seen[i]+!!net->frame.guests[0].id);
+        int width = MeasureText(label,10), left = (int)((at[i].x+PLAYER_WIDTH*0.5f)*TILE_PIXELS)-width/2, top = (int)(at[i].y*TILE_PIXELS)-14, row;
+        int32 x0 = (int32)(((float)left/TILE_PIXELS - (float)game->light_x0 + 2) * CROWD_CELL);
+        int32 x1 = (int32)(((float)(left+width)/TILE_PIXELS - (float)game->light_x0 + 2) * CROWD_CELL);
+        for (row = 0; row < 4; row++, top -= 13)
         {
-            const char *label = TextFormat("P%u",i+!!net->frame.guests[0].id);
-            text_shadow_draw(label,(int)((p.x+p.width*0.5f)*TILE_PIXELS)-MeasureText(label,10)/2,
-                             (int)(p.y*TILE_PIXELS)-14,10,RAYWHITE);
+            int32 y0 = (int32)(((float)top/TILE_PIXELS - (float)game->light_y0 + 3) * CROWD_CELL), x, y;
+            int room = x0 >= 0 && y0 >= 0 && x1 < (LIGHT_MAX_W + 4) * CROWD_CELL && y0 + 3 < (LIGHT_MAX_H + 4) * CROWD_CELL;
+            for (y = y0; room && y < y0 + 4; y++) for (x = x0; x <= x1; x++) if (taken[y][x]) room = 0;
+            if (!room) continue;
+            for (y = y0; y < y0 + 4; y++) memset(&taken[y][x0], 1, (size_t)(x1 - x0 + 1));
+            text_shadow_draw(label,left,top,10,RAYWHITE);
+            break;
         }
     }
 }

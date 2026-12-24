@@ -4,30 +4,40 @@
 
 ## Run one room
 
-From the Delve root on Linux with raylib, libzstd, and the web SDK installed (see the main README):
+From the Delve root on Linux with raylib, libzstd, zlib, and the web SDK installed (see the main README):
 
 ```sh
 CPATH=build/sdk/src LIBRARY_PATH=build/sdk/src make online
-uv venv build/room-env
-uv pip install --python build/room-env/bin/python aiohttp==3.14.5
-LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/play.py --save /path/to/world.marshal
+LD_LIBRARY_PATH=build/sdk/src build/delve-server --save /path/to/world.marshal
 ```
 
-Open `http://127.0.0.1:8787/` in two independent browsers. Omit `--save` to run an ephemeral in-memory room (useful for isolated tests and benchmarks).
+Open `http://127.0.0.1:8787/` in two independent browsers. Omit `--save` to run an ephemeral in-memory room (useful for isolated tests and benchmarks). `--help` lists every option.
 
-- **Direct built-in room (default):** `server/room.c` feeds validated fixed-size `Command` inputs directly into the authoritative C simulation with zero loopback UDP sockets, captures one snapshot per 3 sim ticks (20 Hz) into a bounded history ring, and shares encoded 16-byte block deltas across guests sharing a baseline.
-- **Limits & hardening:** Default `--limit` is `16` browser guests (configurable `1..383`). `server/play.py` enforces exact `Origin` matching (`--origin`), `Sec-WebSocket-Protocol` matching, optional `Content-Security-Policy: frame-ancestors` (`--frame-ancestor`), `--trust-cf-ip` for `CF-Connecting-IP` behind a loopback Cloudflare Tunnel, per-IP concurrent WebSocket caps (`--max-per-ip`, default `4`), bounded-memory token-bucket rate limits on WebSocket upgrades and HTTP requests, gzip + ETag caching for `Delve.html`, `/healthz` status reporting, and clean WebSocket `1001` shutdown.
+- **One C program, one thread.** `server/server.c` serves the page, the WebSockets and the mine. It sleeps until the next 60 Hz tick, collects what arrived, steps the simulation, and every third tick sends everyone the same snapshot. A connection costs one descriptor. Disk writes happen on the room's own thread.
+- **Everybody sees everybody.** There is no area of interest and no cap on visible miners. See [How 1,000 miners fit](#how-1000-miners-fit).
+- **Limits & hardening:** Default `--limit` is `16` players (configurable `1..1024`). The server enforces exact `Origin` matching (`--origin`), `Sec-WebSocket-Protocol` matching, optional `Content-Security-Policy: frame-ancestors` (`--frame-ancestor`), `--trust-cf-ip` for `CF-Connecting-IP` behind a loopback Cloudflare Tunnel, a cap on players per address (`--max-per-ip`, default `4`), token buckets on joins and page requests, gzip + ETag for `Delve.html`, `/healthz`, and a clean WebSocket `1001` on shutdown. It speaks plain HTTP/1.1 and belongs behind TLS.
 
 To join an existing trusted native game instead, start **the same build** of Delve with `--host 7777 32` on a firewalled LAN and append `--upstream 127.0.0.1:7777` (or its LAN IPv4:port). `--save` cannot be combined with `--upstream` because the native host owns the world and save file. Never expose the unauthenticated UDP port to the Internet.
 
-## Shared world persistence & recovery
+## How 1,000 miners fit
+
+Sending every miner's position to every player grows with the square of the crowd: 1,000 players needed about 990 Mbit/s. So positions are not sent.
+
+- The server and every browser hold the same `WireState` (`src/wire.h`): the whole world and every miner in it. All of them step it with the same movement code (`src/motion.h`) from the same button changes.
+- A snapshot carries only what that prediction could not know: buttons that changed, tiles dug, hits, new arrows. An adaptive range coder packs it close to its information content, about 2 bits per miner. It is encoded once, and the same bytes go to every client.
+- Each client also gets a few private bytes: the exact floats of its own miner, for prediction.
+- Two bytes per snapshot check that both sides still agree. If they ever do not, the browser reconnects and gets a **key**: the whole state, 20 to 40 KB. So does anyone who joins, falls far behind, or changes floor.
+
+This only works if x86-64 and WebAssembly compute the same bits. `src/motion.h` and `src/wire.h` therefore use only `+ - * /`, `sqrtf`, comparisons and `floorf`/`ceilf`/`fabsf`, and everything is built with `-ffp-contract=off`. Never use `-ffast-math`, `sinf` or `expf` there.
+
+Changing floor sends every player a key at the same moment. With 1,000 players that is a burst of about 165 Mbit.
 
 Pass `--save /path/to/world.marshal` (and optionally `--save-interval 5.0`, range `0.1..3600` seconds) in built-in mode to keep the shared mine across server restarts. Do not load-balance or point two gateway processes at the same save file.
 
 ### Durable vs. transient state
 
 - **Durable (`world.marshal`):** Uses Delve's existing self-describing Marshal v4 layout (`SAVE_VERSION = 4`), validated by `save_bind`, 64-bit FNV-1a `snapshot_checksum`, and semantic world invariants before binding. Preserves mined and placed terrain (`tiles`, `surface_y`), floor (`floor`, `portal_x`, `portal_y`, `run_seed`, `rng_state`), shared inventory (`inventory`, `gold`, `tonics`), shared upgrades and progression (`gear`, `level`, `xp`, `seals`, `wardens`, `kills`, `run_time`), live enemies (including the Hollow Warden), and ground pickups.
-- **Transient (memory only):** Guest IDs, WebSocket sessions, command inputs, replication history rings, delta encode cache, bolts, and particles are never persisted. After any restart, `active_sessions == 0`, no ghost guests exist, and fresh players spawn cleanly into the preserved mine.
+- **Transient (memory only):** Guest IDs, WebSocket sessions, command inputs, the shared wire state, bolts, and particles are never persisted. After any restart, `active_sessions == 0`, no ghost guests exist, and fresh players spawn cleanly into the preserved mine.
 
 ### Atomic two-generation commits
 
@@ -60,36 +70,29 @@ Every commit uses two independent inodes in the same directory:
 
 ## Public pilot with Cloudflare Tunnel & zero-reset cutover
 
-1. Run an isolated staged copy of `Delve.html`, `room.so`, `libraylib.so.620`, and `server/play.py` under `build/public-pilot/` bound only to `127.0.0.1:8787` with `--origin https://delve.mihai-safta.dev --frame-ancestor https://mihai-safta.dev --trust-cf-ip --limit 16 --max-per-ip 4`.
+1. Run an isolated staged copy of `delve-server`, `Delve.html` and `libraylib.so.620` in one directory under `build/public-pilot/`, bound only to `127.0.0.1:8787` with `--origin https://delve.mihai-safta.dev --frame-ancestor https://mihai-safta.dev --trust-cf-ip --limit 16 --max-per-ip 4`.
 2. Route **only** `delve.mihai-safta.dev` to `http://127.0.0.1:8787` via a named Cloudflare Tunnel (with catch-all `http_status:404`). Keep tunnel credentials outside git repositories, logs, and chat.
 3. On the blog (`feat/delve-auto-join`), Play embeds `https://delve.mihai-safta.dev/` in an iframe, `/play/?delve` and `/play/delve/` redirect to `https://delve.mihai-safta.dev/`, and Stop uses cross-origin `postMessage` before removing the iframe.
 
-### Carrying forward the live in-memory world (zero-reset cutover)
+### Updating
 
-The currently running in-memory `delve-public` gateway already transmits the complete durable world state (`tiles`, `surface_y`, `floor`, `seed`, `gold`, `kills`, `level`, `xp`, `seals`, `gear`, `tonics`, `wardens`, `inventory`, `portal`, `enemies`, `pickups`, `run_time`) in its initial raw WebSocket `NetFrame` keyframe. Only `rng_state` and `spawn_timer` are freshly seeded on export (existing terrain, chests, and progression are preserved byte-for-byte).
+The save format is independent of the wire protocol. A world written by this server loads in the previous one and the other way round.
 
-When cutting over to persistent storage (with explicit approval):
-1. Create the persistent data directory (e.g. `mkdir -p /home/mihai/delve/build/public-pilot/data`).
-2. While the old gateway is still running (ideally at a quiet moment — any tile mined during the ~1 s gap between export and restart will not be in the captured frame), capture one validated `NetFrame` into a fresh Marshal v4 save:
-   ```sh
-   LD_LIBRARY_PATH=/home/mihai/delve/build/sdk/src \
-     /home/mihai/delve/build/room-env/bin/python /home/mihai/delve/server/export_world.py \
-     --url ws://127.0.0.1:8787/play/delve/room \
-     --origin https://delve.mihai-safta.dev \
-     --out /home/mihai/delve/build/public-pilot/data/world.marshal
-   ```
-3. Back up the current staged binaries (`build/public-pilot/build/room.so`, `build/public-pilot/server/play.py`, `build/public-pilot/run-gateway.sh`) before updating them.
-4. Copy the newly built `build/room.so` and `server/play.py` into `build/public-pilot/`, add `--save "${PILOT_DIR}/data/world.marshal" --save-interval 5.0` to `build/public-pilot/run-gateway.sh`, and restart only `delve-public.service`:
-   ```sh
-   systemctl --user restart delve-public.service
-   curl -s http://127.0.0.1:8787/healthz
-   ```
-5. Verify a fresh client sees the carried-forward mine and zero ghost guests.
+1. Build and test from a clean checkout. Rebuilding does not deploy.
+2. Archive the staged binaries, `run-gateway.sh` and `data/world.marshal*`.
+3. Replace the staged binaries together. The page and the server must have the same protocol (`delve-server --schema`); an open tab from an older version reloads itself once.
+4. `systemctl --user restart delve-public.service`, then check `/healthz` and join with two browsers.
 
-### Rollback
+To roll back, stop the service, restore the archived binaries and `run-gateway.sh`, keep the **current** `data/world.marshal*`, and start it again.
 
-- **Rollback persistence update only:** Stop `delve-public.service`, restore the backed-up `room.so`, `play.py`, and `run-gateway.sh` in `build/public-pilot/` (keeping `build/public-pilot/data/world.marshal*` archived on disk), and restart `delve-public.service`.
-- **Full public pilot teardown:** Run `build/public-pilot/rollback.sh` to disable and remove only `delve-public.service` and `delve-cloudflared.service`. Private solo and co-op services on ports `8448`, `8449`, and `8450` (and solo saves) remain untouched.
+### Carrying a world out of a running server
+
+`server/export_world.py` (needs Python with `aiohttp`, and `make room`) captures one native `NetFrame` from a gateway on this machine, built from the same source, into a new Marshal v4 save. Only `rng_state` and `spawn_timer` are seeded afresh.
+
+```sh
+LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
+  --url ws://127.0.0.1:8787/play/delve/room --origin https://delve.mihai-safta.dev --out /path/to/new.marshal
+```
 
 ## Automated checks
 
@@ -97,4 +100,6 @@ When cutting over to persistent storage (with explicit approval):
 - Two-player browser & touch check (against a fresh `--peaceful` gateway): `uv run --with playwright python tests/online.py http://127.0.0.1:8787/`
 - End-to-end persistence, restart, SIGKILL/interrupted-write, corruption-recovery, fail-closed, and carry-forward migration test: `uv run --with playwright python tests/persistence_test.py`
 - Cross-origin HTTPS blog preview verification: run `build/https-blog.py` + `uv run --with playwright python build/blog-test.py`
-- Local capacity benchmark (isolated only — never run against the public service): `LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python tests/measure_room.py --clients 8 16 --verify`
+- Entry, rate limits, silent clients, hostile requests and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
+- A crowd over real WebSockets, against a disposable local gateway only: `make build/crowd`, then `build/crowd PORT MINERS SECONDS`
+- What a crowd costs without sockets, with every snapshot decoded and compared: `make build/bench_wire`, then `build/bench_wire 1000 crowd human 20`

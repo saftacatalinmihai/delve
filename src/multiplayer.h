@@ -1,6 +1,6 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
-#define DELVE_PLAYERS MS_SLOTS
-#define DELVE_SCHEMA 0x444c5603u
+#define DELVE_PLAYERS 1025u         /* slot 0 is the native host; browsers use the rest. LAN stops at MS_SLOTS */
+#define DELVE_SCHEMA 0x444c5604u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 
@@ -43,6 +43,8 @@ typedef struct {
     NetFrame frame;
     uint32 sessions[DELVE_PLAYERS], next_id;
     Guest previous[DELVE_PLAYERS];
+    Command commands[DELVE_PLAYERS];    /* host: this step's input of each guest */
+    MotionInput motion[DELVE_PLAYERS];  /* the buttons each guest moved with in the last host step */
     Command inputs[INPUT_HISTORY];
     uint32 sequence, jump, applied, local, count;
     float accumulator, blend;

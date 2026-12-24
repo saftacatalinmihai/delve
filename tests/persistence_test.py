@@ -17,7 +17,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOM_PY = ROOT / 'build/room-env/bin/python'
-PLAY_PY = ROOT / 'server/play.py'
+SERVER = ROOT / 'build/delve-server'
 EXPORT_PY = ROOT / 'server/export_world.py'
 SDK_LIB = str(ROOT / 'build/sdk/src')
 
@@ -45,7 +45,7 @@ def wait_healthz(port: int, timeout: float = 8.0) -> dict:
 
 def start_gateway(port: int, save_path: Path | None, save_interval: float = 0.5) -> subprocess.Popen:
     cmd = [
-        str(ROOM_PY), '-B', str(PLAY_PY),
+        str(SERVER),
         '--bind', '127.0.0.1',
         '--port', str(port),
         '--peaceful',

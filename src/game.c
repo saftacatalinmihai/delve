@@ -697,6 +697,7 @@ typedef struct {
     uint32 slot;
 } Tool;
 
+#include "motion.h"
 #include "multiplayer.h"
 
 #define SAVE_BUFFER_BYTES  (768u * 1024u)
@@ -1021,25 +1022,9 @@ static void world_generate(GameState *game, const GameConfig *config)
  * 5. Simulation
  * ============================================================================ */
 
-#define MOVE_HIT_X        1u
-#define MOVE_HIT_FLOOR    2u
-#define MOVE_HIT_CEILING  4u
-
 static int world_box_overlaps_solid(const GameState *game, float x, float y, float width, float height)
 {
-    int32 tile_x, tile_y, x0, x1, y0, y1;
-    x0 = (int32)floorf(x);
-    x1 = (int32)floorf(x + width - 0.0001f);
-    y0 = (int32)floorf(y);
-    y1 = (int32)floorf(y + height - 0.0001f);
-    for (tile_y = y0; tile_y <= y1; tile_y++)
-    {
-        for (tile_x = x0; tile_x <= x1; tile_x++)
-        {
-            if (world_tile_is_solid(game, tile_x, tile_y)) return 1;
-        }
-    }
-    return 0;
+    return tiles_box_overlaps(game->tiles, x, y, width, height);
 }
 
 static int point_in_box(float px, float py, float x, float y, float width, float height)
@@ -1052,50 +1037,9 @@ static int box_overlaps_box(float ax, float ay, float aw, float ah, float bx, fl
     return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
 }
 
-/* Moves a box through the tile grid, one axis at a time, in steps smaller than
-   half a tile so nothing tunnels. On contact it snaps flush to the tile edge. */
 static uint32 world_box_move(const GameState *game, float *x, float *y, float width, float height, float dx, float dy)
 {
-    uint32 hits = 0, steps, i;
-    float step_x, step_y, largest;
-    largest = fmaxf(fabsf(dx), fabsf(dy));
-    steps = (uint32)ceilf(largest / 0.4f);
-    if (steps < 1u) steps = 1u;
-    step_x = dx / (float)steps;
-    step_y = dy / (float)steps;
-    for (i = 0; i < steps; i++)
-    {
-        if (step_x != 0.0f)
-        {
-            *x += step_x;
-            if (world_box_overlaps_solid(game, *x, *y, width, height))
-            {
-                if (step_x > 0.0f) *x = floorf(*x + width) - width - 0.001f;
-                else *x = floorf(*x) + 1.0f;
-                hits |= MOVE_HIT_X;
-                step_x = 0.0f;
-            }
-        }
-        if (step_y != 0.0f)
-        {
-            *y += step_y;
-            if (world_box_overlaps_solid(game, *x, *y, width, height))
-            {
-                if (step_y > 0.0f)
-                {
-                    *y = floorf(*y + height) - height - 0.001f;
-                    hits |= MOVE_HIT_FLOOR;
-                }
-                else
-                {
-                    *y = floorf(*y) + 1.0f;
-                    hits |= MOVE_HIT_CEILING;
-                }
-                step_y = 0.0f;
-            }
-        }
-    }
-    return hits;
+    return tiles_box_move(game->tiles, x, y, width, height, dx, dy);
 }
 
 static void particle_emit(GameState *game, float x, float y, float vx, float vy, float life, float size, Color color, uint32 flags)
@@ -1483,109 +1427,77 @@ typedef struct {
     int   jump_held;
 } PlayerInput;
 
+static Motion motion_load(const GameState *game, const Player *p)
+{
+    Motion m = { p->x, p->y, p->vx, p->vy, p->coyote_timer, p->jump_buffer_timer,
+                 game->dash_time, game->dash_cooldown, p->walk_phase,
+                 p->on_ground, p->facing_left, game->jumped, 0 };
+    return m;
+}
+
+static void motion_store(GameState *game, Player *p, const Motion *m)
+{
+    p->x = m->x;
+    p->y = m->y;
+    p->vx = m->vx;
+    p->vy = m->vy;
+    p->coyote_timer = m->coyote_timer;
+    p->jump_buffer_timer = m->jump_buffer_timer;
+    p->walk_phase = m->walk_phase;
+    p->on_ground = m->on_ground;
+    p->facing_left = m->facing_left;
+    game->dash_time = m->dash_time;
+    game->dash_cooldown = m->dash_cooldown;
+    game->jumped = m->jumped;
+}
+
 static void dash(GameState *game, float direction)
 {
-    if (game->dash_cooldown > 0) return;
     Player *p = game->player;
-    if (direction == 0) direction = p->facing_left ? -1 : 1;
-    p->vx = 28.0f * direction;
+    Motion m = motion_load(game, p);
+    if (!motion_dash(&m, direction)) return;
+    motion_store(game, p, &m);
     p->invulnerable_timer = fmaxf(.24f, p->invulnerable_timer);
     sound_play(&game->sound, FX_DASH);
-    game->dash_time = .13f;
-    game->dash_cooldown = 1.15f;
 }
 
 static void player_update(GameState *game, Player *player, const GameConfig *config, PlayerInput input, float dt)
 {
-    float target_vx, acceleration, fall_speed;
-    uint32 hits;
-    int32 fall_damage;
+    MotionRules rules = { config->move_speed, config->jump_speed, config->gravity, (game->run->gear & GEAR(WINGS)) != 0 };
+    MotionInput buttons = { input.move_x, (uint8)!!input.jump_pressed, (uint8)!!input.jump_held, 0, 0 };
+    Motion m = motion_load(game, player);
+    float feet_x = m.x + PLAYER_WIDTH * 0.5f, feet_y = m.y + PLAYER_HEIGHT;
+    float previous_phase = m.walk_phase, fall_speed;
+    int was_on_ground = m.on_ground;
+    uint32 events = motion_step(game->tiles, &m, &rules, buttons, dt, &fall_speed);
+    motion_store(game, player, &m);
 
-    player->coyote_timer = player->on_ground ? 0.1f : fmaxf(0.0f,player->coyote_timer - dt);
-    player->jump_buffer_timer = input.jump_pressed ? 0.12f : fmaxf(0.0f,player->jump_buffer_timer - dt);
-    if (player->on_ground) game->jumped = 0;
-    int air_jump = (game->run->gear & GEAR(WINGS)) && !game->jumped && input.jump_pressed;
-    if (player->jump_buffer_timer > 0.0f && (player->coyote_timer > 0.0f || air_jump))
+    if (events & MOTION_JUMPED)
     {
-        if (player->coyote_timer <= 0.0f) game->jumped = 1;
         if (!game->predicting) sound_play(&game->sound, FX_JUMP);
-        player->vy = -config->jump_speed;
         player->squash = -0.22f;
-        dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 4u, 2.0f);
-        player->jump_buffer_timer = 0.0f;
-        player->coyote_timer = 0.0f;
-        player->on_ground = 0;
+        dust_puff(game, feet_x, feet_y, 4u, 2.0f);
     }
-
-    target_vx = input.move_x * config->move_speed;
-    acceleration = (player->on_ground ? 80.0f : 45.0f) * dt;
-    player->vx = approachf(player->vx, target_vx, acceleration);
-    if (input.move_x != 0.0f) player->facing_left = (uint8)(input.move_x < 0.0f);
-
-    player->vy += config->gravity * dt;
-    if (!input.jump_held && player->vy < 0.0f) player->vy += config->gravity * 1.6f * dt;    /* short hop on release */
-    if (player->vy > 48.0f) player->vy = 48.0f;
-
-    game->dash_cooldown = fmaxf(0,game->dash_cooldown - dt);
-    if (game->dash_time > 0)
-    {
-        game->dash_time -= dt;
-        player->vy = 0;
-        player->vx = signf(player->vx) * 28;
+    if (events & MOTION_DASHING)
         particle_emit(game, player->x+.4f, player->y+.9f, -player->vx*.2f, 0, .22f, .32f, SKYBLUE, PF_GLOW | PF_FLOAT);
-        if (game->dash_time <= 0) player->vx = signf(player->vx)*config->move_speed;
-    }
-
-    fall_speed = player->vy;
-    hits = world_box_move(game, &player->x, &player->y, player->width, player->height, player->vx * dt, player->vy * dt);
-
-    if (hits & MOVE_HIT_X)
+    feet_x = player->x + player->width * 0.5f;
+    feet_y = player->y + player->height;
+    if (events & MOVE_HIT_FLOOR)
     {
-        game->dash_time = 0;
-        /* Step up one-tile ledges while walking, like Terraria. */
-        float direction = signf(player->vx);
-        if (player->on_ground && input.move_x != 0.0f &&
-            !world_box_overlaps_solid(game, player->x + direction * 0.06f, player->y - 1.0f, player->width, player->height))
-        {
-            player->y -= 1.0f;
-            player->x += direction * 0.06f;
-        }
-        else
-        {
-            player->vx = 0.0f;
-        }
-    }
-    if (hits & MOVE_HIT_FLOOR)
-    {
-        if (!player->on_ground && fall_speed > 8.0f)
+        if ((!was_on_ground || (events & MOTION_JUMPED)) && fall_speed > 8.0f)
         {
             player->squash = mrui_clampf(fall_speed / 90.0f, 0.1f, 0.35f);
-            dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 2u + (uint32)(fall_speed / 8.0f), 3.0f);
+            dust_puff(game, feet_x, feet_y, 2u + (uint32)(fall_speed / 8.0f), 3.0f);
         }
         if (fall_speed > 34.0f)
         {
-            fall_damage = 1 + (int32)((fall_speed - 34.0f) / 4.0f);
-            player_damage(game, player, fall_damage, player_center(player).x);
+            player_damage(game, player, 1 + (int32)((fall_speed - 34.0f) / 4.0f), player_center(player).x);
+            player->vy = 0.0f;
         }
-        player->vy = 0.0f;
-        player->on_ground = 1;
+        if (fabsf(player->vx) > 4.0f && floorf(previous_phase / PI) != floorf(player->walk_phase / PI))    /* each footfall */
+            dust_puff(game, feet_x, feet_y, 1u, 1.0f);
     }
-    else
-    {
-        player->on_ground = 0;
-    }
-    if (hits & MOVE_HIT_CEILING) player->vy = 0.0f;
-
-    if (player->y < -20.0f) player->y = -20.0f;
-
-    /* animation: stride follows distance walked, squash springs back */
-    if (player->on_ground)
-    {
-        float previous = player->walk_phase;
-        player->walk_phase += fabsf(player->vx) * dt * 2.4f;
-        if (fabsf(player->vx) > 4.0f && floorf(previous / PI) != floorf(player->walk_phase / PI))    /* each footfall */
-            dust_puff(game, player->x + player->width * 0.5f, player->y + player->height, 1u, 1.0f);
-    }
+    /* squash springs back */
     player->squash *= expf(-12.0f * dt);
     if (fabsf(player->squash) < 0.0001f) player->squash = 0;
 
@@ -4674,7 +4586,7 @@ void app_init(AppState *state)
         EM_ASM({
             Module.delveRxBuf = function () { return HEAPU8.subarray($1, $1 + $2); };
             Module.connectMine($0, $2, $3);
-        }, DELVE_SCHEMA, delve_web_rx_buf(), WW_PACKET_MAX, DELVE_PLAYERS);
+        }, DELVE_SCHEMA, delve_web_rx_buf(), WIRE_MESSAGE_MAX, DELVE_PLAYERS);
     }
 #endif
     mrui_init(&state->ui, state->server ? "delve_guest_config.marshal" : CONFIG_FILE);
