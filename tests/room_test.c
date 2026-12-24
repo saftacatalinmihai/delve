@@ -892,6 +892,54 @@ static void test_persistence_and_recovery(void)
     }
 }
 
+/* What the reviews found: a burst that swallows a press, a key that an old
+   enemy or absurd rules spoil. */
+static void test_bursts_and_odd_keys(void)
+{
+    static WireState w;
+    Command cmd = {0};
+    const uint8 *bytes, *key;
+    uint32 length, i;
+    double now = 1;
+    assert(room_set_limit(4) && room_start(NULL, 0, 1) && room_join() == 0);
+    rules.enemy_spawn_rate = 0;
+    for (i = 0; i < 30; i++) room_tick(now += 1.0 / 60);
+
+    /* press, release and a second press before the next tick: three ticks, in order */
+    cmd.aim = vector2_make(room.net.frame.guests[1].body.x + 3, room.net.frame.guests[1].body.y);
+    cmd.sequence = 1; cmd.use = NET_FIRE; assert(room_command(0, &cmd, now));
+    cmd.sequence = 2; cmd.use = 0; assert(room_command(0, &cmd, now));
+    cmd.sequence = 3; assert(room_command(0, &cmd, now));          /* nothing new: replaces the release */
+    cmd.sequence = cmd.jump = 4; assert(room_command(0, &cmd, now));
+    assert(sessions[0].queued == 2);
+    room_tick(now += 1.0 / 60);
+    assert(sessions[0].input.use == NET_FIRE && room.net.frame.guests[1].body.attack_cooldown > 0);
+    room_tick(now += 1.0 / 60);
+    assert(sessions[0].input.sequence == 4 && !sessions[0].queued && room.net.frame.guests[1].body.vy < 0);
+
+    /* a flood cannot build up a delay */
+    for (i = 5; i < 200; i++) { cmd.sequence = cmd.jump = i; assert(room_command(0, &cmd, now)); }
+    assert(sessions[0].queued == ROOM_QUEUE && sessions[0].queue[ROOM_QUEUE - 1].sequence == 199);
+
+    room.enemies[0] = (Enemy){0};
+    room.enemies[0].kind = EK_SLIME;
+    room.enemies[0].health = 5;
+    room.enemies[0].x = room.net.frame.guests[1].body.x + 30;
+    room.enemies[0].y = 20;
+    room.enemies[0].phase = 5000;
+    room.run->enemy_count = 1;
+    must_rekey = 1;
+    do room_tick(now += 1.0 / 60); while (!room_share(&bytes, &length));
+    key = room_key(&length);
+    assert(key && wire_key_read(&w, key, length));
+
+    shared.globals[WG_JUMP_SPEED] = wire_float_bits(1e12f);
+    key_length = rock_length = 0;
+    key = room_key(&length);
+    assert(!key || !wire_key_read(&w, key, length));
+    room_stop();
+}
+
 int main(void)
 {
     test_coder();
@@ -901,10 +949,11 @@ int main(void)
     test_everyone_sees_everyone();
     test_join_leave_reuse_and_sleep();
     test_command_validation_and_timeout();
+    test_bursts_and_odd_keys();
     test_slow_clients_rock_and_floors();
     test_damaged_messages();
     test_upstream_mode();
     test_persistence_and_recovery();
-    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, slow clients, rock, floors, damaged messages, upstream, persistence & recovery)");
+    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, upstream, persistence & recovery)");
     return 0;
 }

@@ -40,6 +40,8 @@
 #define SERVER_NETWORKS    8192u           /* addresses remembered, in sets of 8 */
 #define SERVER_WAYS        8u
 #define SERVER_SAMPLES     65536u
+#define SERVER_VISITS      16u             /* unfinished answers per address */
+#define SERVER_REPLY_TIME  120.0           /* seconds to take a whole answer, however slowly */
 
 enum { CONN_FREE, CONN_REQUEST, CONN_REPLY, CONN_PLAYER, CONN_CLOSING };
 
@@ -48,7 +50,7 @@ typedef struct {
     uint8 address[16];
     double seen;
     float joins, requests;                 /* tokens */
-    uint32 players;
+    uint32 players, visits;                /* playing; still taking an answer */
     uint8 used;
 } Network;
 
@@ -60,6 +62,7 @@ typedef struct {
     uint16 held;                           /* bytes of an incomplete request or frame in head */
     uint32 second, packets;
     double heard, shared, due, next_key;   /* last bytes in, last state out, deadline, earliest next key */
+    double last;                           /* deadline of a whole answer; due moves with every byte taken */
     Network *network;
     uint8 *rest;                           /* what the socket did not take, on the heap */
     uint32 rest_size, rest_sent;
@@ -137,7 +140,7 @@ static Network *network_find(const uint8 *address, double now)
             set[i].seen = now;
             return &set[i];
         }
-        if (set[i].players) continue;
+        if (set[i].players || set[i].visits) continue;
         if (!oldest || !set[i].used || (oldest->used && set[i].seen < oldest->seen)) oldest = &set[i];
     }
     if (!oldest) return NULL;
@@ -145,7 +148,7 @@ static Network *network_find(const uint8 *address, double now)
     oldest->seen = now;
     oldest->joins = (float)server.join_burst;
     oldest->requests = (float)server.request_burst;
-    oldest->players = 0;
+    oldest->players = oldest->visits = 0;
     oldest->used = 1;
     return oldest;
 }
@@ -169,6 +172,7 @@ static void conn_drop(Conn *c)
         server.players--;
     }
     if (c->network && c->network->players && (c->state == CONN_PLAYER || c->state == CONN_CLOSING)) c->network->players--;
+    if (c->network && c->state == CONN_REPLY) c->network->visits--;
     if (c->rest || c->page) server.conns_waiting--;
     close(c->fd);                          /* leaves the epoll set by itself */
     free(c->rest);
@@ -237,7 +241,7 @@ static int conn_send(Conn *c, const void *a, uint32 a_size, const void *b, uint3
     if (!c->rest) { conn_drop(c); return 0; }
     from_a = sent < a_size ? a_size - sent : 0u;
     memcpy(c->rest, (const uint8 *)a + (a_size - from_a), from_a);
-    memcpy(c->rest + from_a, (const uint8 *)b + (sent > a_size ? sent - a_size : 0u), c->rest_size - from_a);
+    if (c->rest_size > from_a) memcpy(c->rest + from_a, (const uint8 *)b + (sent > a_size ? sent - a_size : 0u), c->rest_size - from_a);
     server.conns_waiting++;
     return 1;
 }
@@ -318,7 +322,7 @@ static void server_share(double now)
     server.turn++;
     for (i = 0; i < guest_limit; i++)
     {
-        Conn *c = player_conns[(i + server.turn * 37u) % guest_limit];
+        Conn *c = player_conns[(i + server.turn % guest_limit * 37u) % guest_limit];
         if (!c) continue;
         if (c->rest) { c->serial = 0; continue; }
         if (bytes && c->serial == serial) player_send(c, WIRE_SNAPSHOT, bytes, size);
@@ -425,6 +429,7 @@ static void reply(Conn *c, const char *status, const char *headers, const char *
     n = snprintf(head, sizeof head, "HTTP/1.1 %s\r\nContent-Length: %u\r\nConnection: close\r\n%s\r\n", status, size, headers);
     if (n < 0 || n >= (int)sizeof head) { conn_drop(c); return; }
     c->state = CONN_REPLY;
+    c->last = server_now() + SERVER_REPLY_TIME;
     if (!conn_send(c, head, (uint32)n, body && !page ? text : NULL, body && !page ? size : 0u)) return;
     if (body && page && size)
     {
@@ -497,7 +502,8 @@ static int peer_is_loopback(int fd)
            (ntohl(peer.sin_addr.s_addr) >> 24) == 127u;
 }
 
-/* The visitor's address: the socket's, or the one Cloudflare's tunnel vouches for. */
+/* The visitor's address: the socket's, or the one Cloudflare's tunnel vouches for.
+   One home has at least 2^64 IPv6 addresses, so only its network half counts. */
 static void address_find(int fd, const char *head, uint32 size, uint8 out[16])
 {
     struct sockaddr_in peer;
@@ -515,7 +521,11 @@ static void address_find(int fd, const char *head, uint32 size, uint8 out[16])
         struct in6_addr six;
         struct in_addr four;
         if (inet_pton(AF_INET, text, &four) == 1) memcpy(out + 12, &four, 4);
-        else if (inet_pton(AF_INET6, text, &six) == 1) memcpy(out, &six, 16);
+        else if (inet_pton(AF_INET6, text, &six) == 1)
+        {
+            memcpy(out, &six, 16);
+            if (!IN6_IS_ADDR_V4MAPPED(&six)) memset(out + 8, 0, 8);
+        }
     }
 }
 
@@ -688,6 +698,14 @@ static void request(Conn *c, uint32 head_size, double now)
         reply_busy(c, "Too many requests. Try again shortly.");
         return;
     }
+    if (network->visits >= SERVER_VISITS)
+    {
+        reply_busy(c, "Too many unfinished downloads. Try again shortly.");
+        return;
+    }
+    c->network = network;
+    c->state = CONN_REPLY;
+    network->visits++;
     if (text_is(route, "/") || text_is(route, "/play/delve/")) serve_page(c, head, head_size, body);
     else if (text_is(route, "/healthz")) serve_health(c, network, body);
     else reply(c, "404 Not Found", REPLY_TEXT, "404: Not Found", NULL, 0, body);
@@ -700,10 +718,12 @@ static void server_accept(double now)
     {
         struct epoll_event event;
         Conn *c;
-        int fd = accept4(server.listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int buffer = 65536, fd = accept4(server.listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0 && (errno == EINTR || errno == ECONNABORTED)) continue;
         if (fd < 0) return;
         if (!conn_free_count) { close(fd); server.full_rejects++; continue; }
+        /* Otherwise the kernel takes a whole page for someone who never reads it, and keeps it for minutes. */
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof buffer);
         c = &conns[conn_free[conn_free_count - 1u]];
         event.events = EPOLLIN;
         event.data.u32 = (uint32)(c - conns);
@@ -780,7 +800,15 @@ static void server_sweep(double now)
     {
         Conn *c = &conns[i];
         if (c->state == CONN_FREE) continue;
-        if (c->state != CONN_PLAYER) { if (now > c->due) conn_drop(c); continue; }
+        if (c->state != CONN_PLAYER)
+        {
+            /* Reset an answer they never read, or the kernel keeps it for minutes. */
+            static const struct linger reset = { 1, 0 };
+            if (now <= c->due && (c->state != CONN_REPLY || now <= c->last)) continue;
+            if (c->rest || c->page) setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+            conn_drop(c);
+            continue;
+        }
         /* Browsers answer pings even in a background tab. */
         if (now - c->heard > 15 || (c->rest && now - c->shared > 10)) { server.timeouts++; conn_drop(c); }
         else if (now - c->heard > 5 && !c->pinged && !c->rest) { c->pinged = 1; conn_send(c, ping, 2, NULL, 0); }
@@ -1086,8 +1114,8 @@ int main(int argc, char **argv)
     {
         files.rlim_cur = files.rlim_max;
         setrlimit(RLIMIT_NOFILE, &files);
-        if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < guest_limit + SERVER_VISITORS + 64u)
-            fail("%u players need %u descriptors, the limit is %llu", guest_limit, guest_limit + SERVER_VISITORS + 64u, (unsigned long long)files.rlim_cur);
+        if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < SERVER_CONNS + 64u)
+            fail("%u connections need %u descriptors, the limit is %llu", SERVER_CONNS, SERVER_CONNS + 64u, (unsigned long long)files.rlim_cur);
     }
 
     server.listener = server.listen_fd;

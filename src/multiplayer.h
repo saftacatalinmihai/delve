@@ -51,6 +51,7 @@ typedef struct {
     int jump_pressed, dedicated;
     uint32 action_tick;
     uint8 pending_actions, pending_recipe, actions, recipe;
+    uint8 use, place;                   /* held until a tick has seen them, like jump_pressed */
     double rate_time;
     uint64 last_bytes;
     float rate;

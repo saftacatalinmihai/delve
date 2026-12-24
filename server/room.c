@@ -46,10 +46,14 @@ typedef struct {
     uint32 sim_tick;
 } RoomStats;
 
+#define ROOM_QUEUE 4u
+
 typedef struct {
     uint32 session_id;       /* built-in room */
     MsStream *peer;          /* or a trusted native host */
-    Command input;
+    Command input;           /* the one this tick uses */
+    Command queue[ROOM_QUEUE];  /* arrived since; the last may still be replaced */
+    uint32 queued;
     double seen;
     uint32 held;             /* ticks the input has been repeated since it arrived */
     uint8 has_input, fresh;
@@ -1101,16 +1105,34 @@ void room_leave(unsigned i)
     memset(&sessions[i], 0, sizeof sessions[i]);
 }
 
+static const Command *room_command_latest(const RoomSession *s)
+{
+    return s->queued ? &s->queue[s->queued - 1u] : &s->input;
+}
+
+/* Would replacing b by c lose a press that a did not have yet? */
+static int room_command_news(const Command *a, const Command *b, const Command *c)
+{
+    return (b->use && b->use != c->use) || (b->jump != a->jump && b->jump != c->jump) ||
+           (b->action_tick != a->action_tick && b->action_tick != c->action_tick);
+}
+
+/* A burst from the network is worth one tick: the newest command wins. Only
+   when that would lose a click, a jump or an order does it take a tick more. */
 int room_command(unsigned i, const Command *command, double now)
 {
+    RoomSession *s;
     Command cmd = *command;
     if (!started || i >= guest_limit || (!sessions[i].session_id && !sessions[i].peer)) return 0;
     if (!isfinite(cmd.aim.x) || !isfinite(cmd.aim.y) || cmd.use > NET_BOW || cmd.weapon >= WEAPON_COUNT ||
         cmd.recipe > RECIPE_COUNT || cmd.slot >= HOTBAR_COUNT || cmd.actions > 3 || cmd.jump > cmd.sequence ||
-        cmd.action_tick > cmd.sequence || (sessions[i].has_input && cmd.sequence < sessions[i].input.sequence)) return 0;
-    sessions[i].input = cmd;
-    sessions[i].seen = now;
-    sessions[i].has_input = sessions[i].fresh = 1;
+        cmd.action_tick > cmd.sequence || (sessions[i].has_input && cmd.sequence < room_command_latest(&sessions[i])->sequence)) return 0;
+    s = &sessions[i];
+    if (!s->queued || (s->queued < ROOM_QUEUE &&
+        room_command_news(s->queued > 1u ? &s->queue[s->queued - 2u] : &s->input, &s->queue[s->queued - 1u], &cmd))) s->queued++;
+    s->queue[s->queued - 1u] = cmd;
+    s->seen = now;
+    s->has_input = 1;
     return 1;
 }
 
@@ -1119,8 +1141,17 @@ int room_command_bytes(unsigned i, const uint8 *bytes, uint32 length, double now
 {
     Command cmd;
     if (!started || i >= guest_limit) return 0;
-    cmd = sessions[i].input;
+    cmd = *room_command_latest(&sessions[i]);
     return wire_command_read(&cmd, bytes, length) && room_command(i, &cmd, now);
+}
+
+static void room_command_next(RoomSession *s)
+{
+    if (!s->queued) return;
+    s->input = s->queue[0];
+    s->queued--;
+    memmove(s->queue, s->queue + 1, s->queued * sizeof s->queue[0]);
+    s->fresh = 1;
 }
 
 static int room_input_live(const RoomSession *s, double now)
@@ -1212,6 +1243,7 @@ void room_tick(double now)
     if (!started) return;
     for (i = 0; i < guest_limit; ++i) if (sessions[i].session_id || sessions[i].peer) active++;
     stats.active_sessions = active;
+    for (i = 0; i < guest_limit; ++i) room_command_next(&sessions[i]);
     if (!built_in)
     {
         for (i = 0; i < guest_limit; ++i) if (sessions[i].peer)

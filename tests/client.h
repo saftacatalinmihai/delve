@@ -1,0 +1,12 @@
+#include <stdint.h>
+
+/* One drawn frame of a browser. jump, use, actions and recipe as the game reads them. */
+typedef struct { int jump, use, actions, recipe; } ClientInput;
+
+void client_start(void);
+void client_reconnect(void);            /* what the page does when its socket closes */
+int client_receive(const uint8_t *bytes, uint32_t length);
+int client_frame(ClientInput in, float dt);     /* zero while there is no mine */
+
+void client_output(const uint8_t *bytes, uint32_t length);      /* given by the test */
+extern int client_closed;               /* the client hung up by itself */

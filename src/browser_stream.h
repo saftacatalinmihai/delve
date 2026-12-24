@@ -12,6 +12,7 @@ static WireState browser_mine;
 static WireSelf browser_self;
 static Guest browser_own;
 static uint32 browser_ready;            /* a key has arrived */
+static uint32 browser_left;             /* the game must notice that the last mine is gone */
 static uint32 browser_dug;              /* the rock in latest */
 static uint64 browser_bytes;
 static Command browser_sent;
@@ -22,6 +23,7 @@ EMSCRIPTEN_KEEPALIVE uint8 *delve_web_rx_buf(void) { return browser_inbox; }
 EMSCRIPTEN_KEEPALIVE void delve_web_reset(void)
 {
     browser_ready = 0;
+    browser_left = 1;
     memset(&browser_own, 0, sizeof browser_own);
     memset(&browser_sent, 0, sizeof browser_sent);
     browser_quiet = 0;
@@ -32,7 +34,7 @@ EMSCRIPTEN_KEEPALIVE int delve_web_rx(uint32 length)
     uint32 kind;
     if (!length || length > sizeof browser_inbox || (!browser_ready && browser_inbox[0] != WIRE_KEY)) return 0;
     kind = wire_receive(&browser_mine, &browser_self, &browser_own, browser_inbox, length);
-    if (!kind) return 0;
+    if (!kind) { browser_ready = 0; return 0; }
     if (kind == WIRE_KEY)
     {
         browser_ready = 1;
@@ -48,8 +50,11 @@ EMSCRIPTEN_KEEPALIVE uint32 delve_web_slot(void) { return browser_ready && brows
 void ms_poll(MsStream *s, double now)
 {
     (void)now;
-    if (!delve_web_slot())
+    /* A hidden tab can lose one mine and join another without drawing a frame
+       between them. Unless the game hears of it, its last order counts again. */
+    if (browser_left || !delve_web_slot())
     {
+        browser_left = 0;
         s->stats.tick = 0u;
         s->stats.slot = 0u;
         s->stats.count = 0u;
@@ -81,7 +86,13 @@ void ms_send(MsStream *s, const void *input)
     const Command *command = (const Command *)input;
     uint8 bytes[WIRE_COMMAND_MAX];
     uint32 length;
-    if (!s->stats.tick || command->sequence < browser_sent.sequence) return;
+    if (!s->stats.tick) return;
+    if (command->sequence < browser_sent.sequence)
+    {
+        /* Somebody else's mine behind the same socket: its command numbers start over. */
+        EM_ASM({ var ws = Module.mine.ws; if (ws) ws.close(); });
+        return;
+    }
     if (!wire_command_due(&browser_sent, command, browser_quiet)) { browser_quiet++; return; }
     /* A command describes the difference from the previous one, so it must not be
        written unless it is certain to go out. */

@@ -1234,13 +1234,16 @@ static void player_reset_at_spawn(GameState *game, Player *player, uint32 slot)
     player->facing_left = 0;
     if (network_active(game) && slot && !(game->net.dedicated && slot == 1))
     {
-        /* Spread guests along the cleared ledge when there is room. */
+        /* Spread guests along the cleared ledge when there is room: whole tiles
+           first, then the eighths between them. */
         static const int32 offsets[] = { 2, -2, 1, -1, 3, -3 };
-        int32 x = spawn_x + offsets[(slot-1-game->net.dedicated) % ARRAY_COUNT(offsets)];
-        float y = (float)game->surface_y[x] - player->height - 0.01f;
-        if (!world_box_overlaps_solid(game,x+0.1f,y,player->width,player->height))
+        uint32 n = slot-1-game->net.dedicated;
+        int32 tile = spawn_x + offsets[n % ARRAY_COUNT(offsets)];
+        float x = (float)tile + 0.1f + (float)(n / ARRAY_COUNT(offsets) * 3u % 8u) * 0.125f;
+        float y = (float)game->surface_y[tile] - player->height - 0.01f;
+        if (!world_box_overlaps_solid(game,x,y,player->width,player->height))
         {
-            player->x = x+0.1f;
+            player->x = x;
             player->y = y;
         }
     }

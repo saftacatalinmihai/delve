@@ -274,6 +274,7 @@ static int network_receive(GameState *game, GameConfig *config)
     {
         net->applied = net->sequence = net->jump = 0;
         net->jump_pressed = 0;
+        net->use = net->place = 0;
         net->pending_actions = net->pending_recipe = 0;
         net->action_tick = 0;
         net->accumulator = 0;
@@ -356,6 +357,7 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
 {
     Multiplayer *net = &game->net;
     net->jump_pressed |= input.jump_pressed;
+    if (use || !net->use) { net->use = (uint8)use; net->place = !!place; }
     net->accumulator += dt;
 #if defined(__EMSCRIPTEN__)
     net->blend = fminf(1,net->blend+dt*20); /* gateway publishes at 20 Hz */
@@ -375,7 +377,7 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         cmd.right = input.move_x > 0;
         cmd.held = !!input.jump_held;
         cmd.speed = (uint8)(fabsf(input.move_x)*255);
-        cmd.use = (uint8)use;
+        cmd.use = net->use;
         cmd.weapon = (uint8)game->run->weapon;
         if (net->pending_actions || net->pending_recipe)
         {
@@ -387,7 +389,9 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         cmd.action_tick = net->action_tick;
         cmd.actions = net->actions;
         cmd.recipe = net->recipe;
-        cmd.place = !!place;
+        cmd.place = net->place;
+        net->use = (uint8)use;
+        net->place = !!place;
         cmd.slot = (uint8)game->run->hotbar_index;
         if (net->local)
         {
@@ -403,14 +407,17 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
 
 /* Everyone in view is drawn, until they stand so deep that nothing of the ones
    behind could show: more than CROWD_DEPTH within the same three pixels. Higher
-   slots are in front. Tags move up out of each other's way. */
+   slots are in front. Tags move up out of each other's way; when a stack of tags
+   is full, a number on top says how many more miners are there. */
 #define CROWD_CELL  5           /* per tile */
 #define CROWD_DEPTH 4
+#define CROWD_TAGS  4
 static void network_draw_players(const GameState *game, const GameConfig *config, float time)
 {
-    static uint8 taken[(LIGHT_MAX_H + 4) * CROWD_CELL][(LIGHT_MAX_W + 4) * CROWD_CELL];
-    static uint16 seen[DELVE_PLAYERS];
-    static Vector2 at[DELVE_PLAYERS];
+    static uint16 taken[(LIGHT_MAX_H + 4) * CROWD_CELL][(LIGHT_MAX_W + 4) * CROWD_CELL];
+    static uint16 seen[DELVE_PLAYERS], more[DELVE_PLAYERS];
+    static uint8 buried[DELVE_PLAYERS];
+    static Vector2 at[DELVE_PLAYERS], top_tag[DELVE_PLAYERS];
     const Multiplayer *net = &game->net;
     uint32 i, count = 0;
     memset(taken, 0, sizeof taken);
@@ -418,7 +425,7 @@ static void network_draw_players(const GameState *game, const GameConfig *config
     {
         const Guest *g = &net->frame.guests[i], *old = &net->previous[i];
         float x = g->body.x, y = g->body.y;
-        uint8 *cell;
+        uint16 *cell;
         if (!g->id || i == net->local) continue;
         if (x < game->light_x0-2 || x > game->light_x0+game->light_width ||
             y < game->light_y0-3 || y > game->light_y0+game->light_height) continue;
@@ -429,35 +436,47 @@ static void network_draw_players(const GameState *game, const GameConfig *config
         }
         cell = &taken[clamp_int32((int32)((y - (float)game->light_y0 + 3) * CROWD_CELL), 0, (LIGHT_MAX_H + 4) * CROWD_CELL - 1)]
                      [clamp_int32((int32)((x - (float)game->light_x0 + 2) * CROWD_CELL), 0, (LIGHT_MAX_W + 4) * CROWD_CELL - 1)];
-        if (*cell == CROWD_DEPTH) continue;
-        ++*cell;
+        buried[count] = *cell == CROWD_DEPTH;
+        *cell += !buried[count];
         at[count] = vector2_make(x,y);
         seen[count++] = (uint16)i;
     }
     for (i = count; i-- > 0;)
     {
         Player p = net->frame.guests[seen[i]].body;
+        if (buried[i]) continue;
         p.x = at[i].x;
         p.y = at[i].y;
         player_draw(game,&p,config,time,seen[i]);
     }
     if (!config->player_tags) return;
     memset(taken, 0, sizeof taken);
+    memset(more, 0, sizeof more);
     for (i = 0; i < count; i++)
     {
         const char *label = TextFormat("P%u",seen[i]+!!net->frame.guests[0].id);
         int width = MeasureText(label,10), left = (int)((at[i].x+PLAYER_WIDTH*0.5f)*TILE_PIXELS)-width/2, top = (int)(at[i].y*TILE_PIXELS)-14, row;
         int32 x0 = (int32)(((float)left/TILE_PIXELS - (float)game->light_x0 + 2) * CROWD_CELL);
         int32 x1 = (int32)(((float)(left+width)/TILE_PIXELS - (float)game->light_x0 + 2) * CROWD_CELL);
-        for (row = 0; row < 4; row++, top -= 13)
+        uint32 above = 0;                  /* one more than the tag in the way */
+        for (row = 0; row < CROWD_TAGS; row++, top -= 13)
         {
             int32 y0 = (int32)(((float)top/TILE_PIXELS - (float)game->light_y0 + 3) * CROWD_CELL), x, y;
             int room = x0 >= 0 && y0 >= 0 && x1 < (LIGHT_MAX_W + 4) * CROWD_CELL && y0 + 3 < (LIGHT_MAX_H + 4) * CROWD_CELL;
-            for (y = y0; room && y < y0 + 4; y++) for (x = x0; x <= x1; x++) if (taken[y][x]) room = 0;
+            for (y = y0; room && y < y0 + 4; y++) for (x = x0; x <= x1; x++) if (taken[y][x]) { above = taken[y][x]; room = 0; }
             if (!room) continue;
-            for (y = y0; y < y0 + 4; y++) memset(&taken[y][x0], 1, (size_t)(x1 - x0 + 1));
+            for (y = y0; y < y0 + 4; y++) for (x = x0; x <= x1; x++) taken[y][x] = (uint16)(i + 1u);
             text_shadow_draw(label,left,top,10,RAYWHITE);
+            top_tag[i] = vector2_make((float)left+(float)width*0.5f,(float)top);
             break;
         }
+        if (row == CROWD_TAGS && above) more[above-1u]++;
+    }
+    for (i = 0; i < count; i++)
+    {
+        const char *label;
+        if (!more[i]) continue;
+        label = TextFormat("+%u",more[i]);
+        text_shadow_draw(label,(int)top_tag[i].x-MeasureText(label,10)/2,(int)top_tag[i].y-13,10,GOLD);
     }
 }

@@ -373,7 +373,7 @@ static void wire_body_pack(WireBody *b, uint32 class, const NetFrame *f, uint32 
         b->vx = e->vx;
         b->vy = e->vy;
         b->hop = mrui_clampf(e->hop_timer, -8.0f, 8.0f);
-        b->age = e->phase;
+        b->age = fmodf(e->phase, 1000.0f);      /* starts over like wire_enemy_tick */
         b->health = (int16)clamp_int32(e->health, -32768, 32767);
         b->kind = e->kind;
         b->bits = (uint8)((e->on_ground ? BODY_RESTING : 0u) | (e->hurt_timer > 0 ? BODY_HURT : 0u));
@@ -526,8 +526,12 @@ static void wire_bodies_match(uint32 class, const WireBody *known, uint32 had, c
         for (j = 0; j < count && best > 1.0f/64; j++)
         {
             float d = fabsf(known[i].x - now[j].x) + fabsf(known[i].y - now[j].y);
-            if (d < best && !taken[j] && known[i].kind == now[j].kind &&
-                (class == 0u || fabsf(known[i].age - now[j].age) < 0.01f)) { best = d; match[i] = (uint16)j; }
+            if (class != 0u && fabsf(known[i].age - now[j].age) >= 0.01f)
+            {
+                if (class == 2u) continue;
+                d += 1.0f;                   /* a pickup sent again after a hitch lost its birthday */
+            }
+            if (d < best && !taken[j] && known[i].kind == now[j].kind) { best = d; match[i] = (uint16)j; }
         }
         if (match[i] != WIRE_NOBODY) taken[match[i]] = 1;
     }
@@ -816,7 +820,16 @@ static int wire_guest_valid(const WireGuest *g)
     return g->m.x >= -1 && g->m.x <= WORLD_WIDTH && g->m.y >= -21 && g->m.y <= WORLD_HEIGHT &&
            fabsf(g->m.vx) < 1000 && fabsf(g->m.vy) < 1000 && fabsf(g->m.dash_time) < 1 && g->m.dash_cooldown < 10 &&
            g->m.walk_phase >= 0 && fabsf(g->squash) < 2 && wire_abs(g->move) <= 255 &&
+           fabsf(g->m.coyote_timer) < 10 && fabsf(g->m.jump_buffer_timer) < 10 && g->m.dash_cooldown > -10 && g->m.walk_phase < 1e9f &&
            g->m.on_ground < 2u && g->m.facing_left < 2u && g->m.jumped < 2u && g->held < 2u && g->swing < 4u && g->swing_tick < 32u && g->angle < 32u && g->lock < 3u;
+}
+
+/* The limits of frame_valid. Nothing may move so fast that a tick takes forever. */
+static int wire_rules_valid(const WireState *w)
+{
+    float move = wire_bits_float(w->globals[WG_MOVE_SPEED]), jump = wire_bits_float(w->globals[WG_JUMP_SPEED]);
+    float gravity = wire_bits_float(w->globals[WG_GRAVITY]);
+    return move >= 0 && move <= 500 && jump >= 0 && jump <= 500 && gravity >= 1 && gravity <= 10000;
 }
 
 /* Put a miner back on track after something its buttons do not explain. */
@@ -929,6 +942,7 @@ static int wire_snapshot(WireState *w, WireCoder *c, WireTruth *truth)
         for (i = 0; i < WIRE_GLOBALS; i++)
             if (wire_bit(c, &m->global_one[i], truth && globals[i] != w->globals[i]))
                 w->globals[i] += (uint32)wire_int(c, &m->global_size, &m->global_sign, truth ? (int32)(globals[i] - w->globals[i]) : 0);
+    if (c->decoding && !wire_rules_valid(w)) { c->error = 1; return 0; }
     rules.move_speed = wire_bits_float(w->globals[WG_MOVE_SPEED]);
     rules.jump_speed = wire_bits_float(w->globals[WG_JUMP_SPEED]);
     rules.gravity = wire_bits_float(w->globals[WG_GRAVITY]);
@@ -1105,7 +1119,7 @@ static int wire_key_state(WireState *w, WireCoder *c, WireKeyModels *models)
     wire_models_reset(models, sizeof *models);
     wire_bytes(c, models->head, 4u, w, offsetof(WireState, surface_y));
     for (class = 0; class < 3u; class++) if (w->body_count[class] > WIRE_BODY_MAX[class]) c->error = 1;
-    if (w->end > DELVE_PLAYERS || !(w->run_time >= 0) || c->error) { c->error = 1; return 0; }
+    if (w->end > DELVE_PLAYERS || !(w->run_time >= 0) || (c->decoding && !wire_rules_valid(w)) || c->error) { c->error = 1; return 0; }
     for (i = 0; i < WORLD_WIDTH; i++)
     {
         int32 before = i ? w->surface_y[i-1] : 0;

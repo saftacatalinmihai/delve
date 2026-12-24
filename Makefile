@@ -118,9 +118,17 @@ $(BUILD)/multiplayer_test: tests/multiplayer.c $(GAME_SRC) $(MARSHAL_OBJS) $(STR
 $(BUILD)/room_test: tests/room_test.c tests/crowd_script.h server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) $(STREAM_LIB) -o $@ -lraylib -lpthread -lm -lzstd
 
-test: $(BUILD)/multiplayer_test $(BUILD)/room_test
+# Two whole games in one program, the browser's and the room's; the linker keeps one copy of what they share.
+$(OBJ)/client.o: tests/client.c tests/client.h src/browser_stream.h src/wire.h $(GAME_SRC)
+	@mkdir -p $(@D)
+	$(CC) $(GAME_CFLAGS) -w -c $< -o $@
+$(BUILD)/client_test: tests/client_test.c tests/client.h $(OBJ)/client.o server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
+	$(CC) $(GAME_CFLAGS) -w -DMS_LOOPBACK_HOST $< $(OBJ)/client.o $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,-z,muldefs -o $@ -lraylib -lpthread -lm -lzstd
+
+test: $(BUILD)/multiplayer_test $(BUILD)/room_test $(BUILD)/client_test
 	./$(BUILD)/multiplayer_test
 	./$(BUILD)/room_test
+	./$(BUILD)/client_test
 
 bench: $(BUILD)/multiplayer_test
 	for n in 2 8 16 32 64 128; do ./$(BUILD)/multiplayer_test $$n || exit 1; done

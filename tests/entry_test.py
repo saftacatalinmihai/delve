@@ -350,6 +350,38 @@ def test_hostile_requests():
     print('2b. Malformed HTTP, upgrades and frames refused; server unharmed')
 
 
+def test_one_home_cannot_take_everything():
+    """A /64 of IPv6 is one visitor, and pages nobody reads are limited and reclaimed."""
+    schema = server_schema()
+    with ExitStack() as ports:
+        listener, port = reserve_port(ports)
+        gw = start_gw(listener, ['--limit', '8', '--trust-cf-ip', '--max-per-ip', '2', '--ws-rate', '0', '--global-ws-rate', '0', '--http-rate', '0'])
+
+        def ask(path, ip, extra=''):
+            s = ports.enter_context(socket.socket())
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.settimeout(3)
+            s.connect(('127.0.0.1', port))
+            s.sendall(f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCF-Connecting-IP: {ip}\r\n{extra}\r\n'.encode())
+            return s.recv(12)[9:]
+
+        upgrade = ('Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n'
+                   f'Sec-WebSocket-Protocol: delve-{schema}\r\nOrigin: http://127.0.0.1:{port}\r\n')
+        try:
+            home = [ask('/play/delve/room', f'2001:db8:1:2:{i}::{i}', upgrade) for i in range(1, 5)]
+            assert home == [b'101', b'101', b'429', b'429'], home
+            assert ask('/play/delve/room', '2001:db8:1:3::1', upgrade) == b'101'
+            assert ask('/play/delve/room', '::ffff:198.51.100.7', upgrade) == b'101'
+
+            unread = [ask('/', '198.51.100.8') for _ in range(18)]
+            assert unread == [b'200'] * 16 + [b'429'] * 2, unread
+            assert ask('/', '198.51.100.9') == b'200'
+        finally:
+            code, err = stop_gw(gw)
+        assert code == 0, err
+    print('2c. One IPv6 network counts once; unfinished downloads are limited per address')
+
+
 def test_rate_limit_and_healthz_ip_full():
     """Verify per-IP cap, global rate-limit burst, and caller-scoped ip_full on /healthz."""
     from aiohttp import ClientSession, TCPConnector, WSServerHandshakeError
@@ -621,6 +653,7 @@ def main():
         test_burst_no_listen_overflow()
         test_silent_clients_are_dropped()
         test_hostile_requests()
+        test_one_home_cannot_take_everything()
         test_rate_limit_and_healthz_ip_full()
     if not args.no_browser:
         test_browser_feedback_and_stale_recovery()
