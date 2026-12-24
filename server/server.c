@@ -183,6 +183,15 @@ static void conn_drop(Conn *c)
     server.conns_open--;
 }
 
+/* Drop somebody who may have left bytes unread. Without the reset the kernel
+   would keep those for minutes. */
+static void conn_abandon(Conn *c)
+{
+    static const struct linger reset = { 1, 0 };
+    setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+    conn_drop(c);
+}
+
 /* Continue what an earlier send left over. Returns zero if the connection is gone. */
 static int conn_flush(Conn *c, double now)
 {
@@ -278,7 +287,7 @@ static void player_close(Conn *c, uint32 code, const char *reason, double now)
     frame[2] = (uint8)(code >> 8);
     frame[3] = (uint8)code;
     memcpy(frame + 4, reason, size - 2u);
-    if (c->rest) conn_drop(c);             /* it is not listening anyway */
+    if (c->rest) conn_abandon(c);          /* it is not listening anyway */
     else conn_send(c, frame, 2u + size, NULL, 0);
 }
 
@@ -760,7 +769,7 @@ static void conn_read(Conn *c, double now)
     {
         n = recv(c->fd, inbox + c->held, SERVER_READ_MAX, MSG_DONTWAIT);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-        if (n <= 0) { conn_drop(c); return; }
+        if (n <= 0) { conn_abandon(c); return; }
         if (c->state == CONN_REPLY) return;        /* nothing more it could say matters */
     }
     memcpy(inbox, c->head, c->held);
@@ -802,15 +811,13 @@ static void server_sweep(double now)
         if (c->state == CONN_FREE) continue;
         if (c->state != CONN_PLAYER)
         {
-            /* Reset an answer they never read, or the kernel keeps it for minutes. */
-            static const struct linger reset = { 1, 0 };
             if (now <= c->due && (c->state != CONN_REPLY || now <= c->last)) continue;
-            if (c->rest || c->page) setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
-            conn_drop(c);
+            if (c->state == CONN_REQUEST) conn_drop(c);        /* was never sent anything */
+            else conn_abandon(c);
             continue;
         }
         /* Browsers answer pings even in a background tab. */
-        if (now - c->heard > 15 || (c->rest && now - c->shared > 10)) { server.timeouts++; conn_drop(c); }
+        if (now - c->heard > 15 || (c->rest && now - c->shared > 10)) { server.timeouts++; conn_abandon(c); }
         else if (now - c->heard > 5 && !c->pinged && !c->rest) { c->pinged = 1; conn_send(c, ping, 2, NULL, 0); }
     }
 }

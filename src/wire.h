@@ -517,20 +517,18 @@ static int wire_body_same(const WireBody *b, const WireBody *t, uint32 class)
 #define WIRE_NOBODY 0xFFFFu
 static void wire_bodies_match(uint32 class, const WireBody *known, uint32 had, const WireBody *now, uint32 count, uint16 *match, uint8 *taken)
 {
-    uint32 i, j;
+    uint32 i, j, pass;
     memset(taken, 0, count);
-    for (i = 0; i < had; i++)
+    for (i = 0; i < had; i++) match[i] = WIRE_NOBODY;
+    /* A pickup sent again after a hitch lost its birthday. It takes what the others leave. */
+    for (pass = 0; pass < (class == 1u ? 2u : 1u); pass++) for (i = 0; i < had; i++)
     {
         float best = 3.0f;
-        match[i] = WIRE_NOBODY;
+        if (match[i] != WIRE_NOBODY || (pass && (known[i].bits & BODY_SPENT))) continue;
         for (j = 0; j < count && best > 1.0f/64; j++)
         {
             float d = fabsf(known[i].x - now[j].x) + fabsf(known[i].y - now[j].y);
-            if (class != 0u && fabsf(known[i].age - now[j].age) >= 0.01f)
-            {
-                if (class == 2u) continue;
-                d += 1.0f;                   /* a pickup sent again after a hitch lost its birthday */
-            }
+            if (class != 0u && !pass && fabsf(known[i].age - now[j].age) >= 0.01f) continue;
             if (d < best && !taken[j] && known[i].kind == now[j].kind) { best = d; match[i] = (uint16)j; }
         }
         if (match[i] != WIRE_NOBODY) taken[match[i]] = 1;

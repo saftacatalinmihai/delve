@@ -64,10 +64,12 @@ int client_receive(const uint8_t *bytes, uint32_t length)
 int client_frame(ClientInput in, float dt)
 {
     PlayerInput move = { 0, in.jump, in.jump };
+    Vector2 aim;
     client_ms_poll(&browser_stream, 0);
     if (!network_receive(&client, &client_config)) return 0;
     client.net.pending_actions |= (uint8)in.actions;
     if (in.recipe) client.net.pending_recipe = (uint8)in.recipe;
-    network_step(&client, &client_config, move, vector2_make(client.player->x + 3, client.player->y), in.use, 0, dt);
+    aim = in.use ? vector2_make(client.player->x + 3, client.player->y) : vector2_make(client.player->x - 18, client.player->y - 25);
+    network_step(&client, &client_config, move, aim, in.use, 0, dt);
     return 1;
 }

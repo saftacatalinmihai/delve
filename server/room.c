@@ -1450,8 +1450,10 @@ int room_self(unsigned i, uint8 *out)
     {
         if (!s->session_id || room.net.sessions[slot] != s->session_id) return 0;
         g = &room.net.frame.guests[slot];
-        /* Between commands the last one keeps applying, one tick at a time. */
-        processed = g->processed ? g->processed + s->held : 0u;
+        /* Between commands the last one keeps applying, one tick at a time. Those
+           still in the queue arrived together and count as done, or the browser
+           would replay the whole burst on top of an old position. */
+        processed = g->processed ? room_command_latest(s)->sequence + s->held : 0u;
     }
     if (!g->id || shared.guests[slot].id != (uint8)(g->id % 255u + 1u)) return 0;
     return (int)wire_self_write(out, &s->self, slot, g, processed, &shared.guests[slot]);

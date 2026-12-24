@@ -1,6 +1,7 @@
 #include <stdint.h>
 
-/* One drawn frame of a browser. jump, use, actions and recipe as the game reads them. */
+/* One drawn frame of a touch screen. jump, use, actions and recipe as the game reads them.
+   use aims to the right; without a finger the aim is the corner of the screen, up and left. */
 typedef struct { int jump, use, actions, recipe; } ClientInput;
 
 void client_start(void);

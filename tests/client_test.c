@@ -133,6 +133,38 @@ static void test_everything_asked_happens_once(double fps, double batch, Ask ask
     }
 }
 
+/* Lifting a finger must not use the place where no finger is. */
+static void test_lift_keeps_the_aim(double fps, int use)
+{
+    const Guest *g = &room.net.frame.guests[1];
+    uint32 frame, i, used = 0, shots = 0, wrong = 0;
+    double next_tick = 1;
+    world_start();
+    burst = 0;
+    for (frame = 0; frame < (uint32)(fps * 30); frame++)
+    {
+        double drawn = 1 + frame / fps;
+        ClientInput in = {0};
+        for (; next_tick <= drawn; next_tick += 1.0 / 60)
+        {
+            clock_now = next_tick;
+            server_step();
+            used += room.net.commands[1].use != 0;
+            wrong += g->body.facing_left != 0;
+            for (i = 0; i < room.bolt_count; i++) { shots++; wrong += room.bolts[i].velocity.x < 0; }
+        }
+        clock_now = drawn;
+        client_hear();
+        if (frame > fps && frame % (uint32)(fps * 0.73) < (uint32)(fps * 0.31)) in.use = use;
+        client_frame(in, (float)(1 / fps));
+    }
+    if (wrong || !used || (use == NET_BOW && !shots))
+    {
+        fprintf(stderr, "lifting a finger at %.0f frames/s, use %d: %u ticks used, %u wrong\n", fps, use, used, wrong);
+        abort();
+    }
+}
+
 /* A hidden tab reconnects without drawing. Its last order must not count again. */
 static void test_reconnect_repeats_nothing(void)
 {
@@ -169,9 +201,14 @@ int main(void)
     uint32 f, b, ask;
     for (f = 0; f < 3; f++) for (b = 0; b < 3; b++) for (ask = 0; ask < ASK_COUNT; ask++)
         test_everything_asked_happens_once(fps[f], batches[b], (Ask)ask);
+    for (f = 0; f < 3; f++)
+    {
+        test_lift_keeps_the_aim(fps[f], 1);
+        test_lift_keeps_the_aim(fps[f], NET_BOW);
+    }
     test_reconnect_repeats_nothing();
     network_drop();
     room_stop();
-    puts("client tests passed (clicks, jumps, dashes and orders at 30-144 frames/s through bursts of 0-200 ms; reconnect repeats nothing)");
+    puts("client tests passed (clicks, jumps, dashes and orders at 30-144 frames/s through bursts of 0-200 ms; lifting a finger keeps the aim; reconnect repeats nothing)");
     return 0;
 }

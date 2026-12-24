@@ -357,7 +357,7 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
 {
     Multiplayer *net = &game->net;
     net->jump_pressed |= input.jump_pressed;
-    if (use || !net->use) { net->use = (uint8)use; net->place = !!place; }
+    if (use) { net->use = (uint8)use; net->place = !!place; net->use_aim = aim; }
     net->accumulator += dt;
 #if defined(__EMSCRIPTEN__)
     net->blend = fminf(1,net->blend+dt*20); /* gateway publishes at 20 Hz */
@@ -372,12 +372,15 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         if (net->jump_pressed) net->jump = cmd.sequence;
         net->jump_pressed = 0;
         cmd.jump = net->jump;
-        cmd.aim = aim;
+        /* A lifted finger points at the corner of the screen, so a press keeps its own aim. */
+        cmd.aim = net->use ? net->use_aim : aim;
+        cmd.use = net->use ? net->use : (uint8)use;
+        cmd.place = net->use ? net->place : !!place;
+        net->use = 0;
         cmd.left = input.move_x < 0;
         cmd.right = input.move_x > 0;
         cmd.held = !!input.jump_held;
         cmd.speed = (uint8)(fabsf(input.move_x)*255);
-        cmd.use = net->use;
         cmd.weapon = (uint8)game->run->weapon;
         if (net->pending_actions || net->pending_recipe)
         {
@@ -389,9 +392,6 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         cmd.action_tick = net->action_tick;
         cmd.actions = net->actions;
         cmd.recipe = net->recipe;
-        cmd.place = net->place;
-        net->use = (uint8)use;
-        net->place = !!place;
         cmd.slot = (uint8)game->run->hotbar_index;
         if (net->local)
         {

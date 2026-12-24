@@ -892,6 +892,25 @@ static void test_persistence_and_recovery(void)
     }
 }
 
+/* Two stones side by side, and one is picked up: the other one is still itself. */
+static void test_loot_matching(void)
+{
+    WireBody known[2], now;
+    uint16 match[2];
+    uint8 taken[1];
+    memset(known, 0, sizeof known);
+    known[0].x = 10;    known[0].age = 1;
+    known[1].x = 10.3f; known[1].age = 5;
+    now = known[1];
+    wire_bodies_match(1, known, 2, &now, 1, match, taken);
+    assert(match[0] == WIRE_NOBODY && match[1] == 0 && taken[0]);
+
+    /* sent again after a hitch it looks newborn, and still belongs to somebody nearby */
+    now.age = 0.05f;
+    wire_bodies_match(1, known, 2, &now, 1, match, taken);
+    assert((match[0] == 0) != (match[1] == 0) && taken[0]);
+}
+
 /* What the reviews found: a burst that swallows a press, a key that an old
    enemy or absurd rules spoil. */
 static void test_bursts_and_odd_keys(void)
@@ -899,6 +918,7 @@ static void test_bursts_and_odd_keys(void)
     static WireState w;
     Command cmd = {0};
     const uint8 *bytes, *key;
+    uint8 own[WIRE_SELF_MAX];
     uint32 length, i;
     double now = 1;
     assert(room_set_limit(4) && room_start(NULL, 0, 1) && room_join() == 0);
@@ -920,6 +940,10 @@ static void test_bursts_and_odd_keys(void)
     /* a flood cannot build up a delay */
     for (i = 5; i < 200; i++) { cmd.sequence = cmd.jump = i; assert(room_command(0, &cmd, now)); }
     assert(sessions[0].queued == ROOM_QUEUE && sessions[0].queue[ROOM_QUEUE - 1].sequence == 199);
+
+    /* and what still waits in line is acknowledged, or the browser replays it all and jumps ahead */
+    do room_tick(now += 1.0 / 60); while (!room_share(&bytes, &length));
+    assert(room_self(0, own) > 0 && sessions[0].queued && sessions[0].self.processed == 199);
 
     room.enemies[0] = (Enemy){0};
     room.enemies[0].kind = EK_SLIME;
@@ -944,6 +968,7 @@ int main(void)
 {
     test_coder();
     test_directions();
+    test_loot_matching();
     test_commands();
     test_limits_and_no_udp();
     test_everyone_sees_everyone();
