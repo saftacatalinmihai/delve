@@ -70,7 +70,7 @@ Every commit uses two independent inodes in the same directory:
 
 ## Public pilot with Cloudflare Tunnel & zero-reset cutover
 
-1. Run an isolated staged copy of `delve-server`, `Delve.html` and `libraylib.so.620` in one directory under `build/public-pilot/`, bound only to `127.0.0.1:8787` with `--origin https://delve.mihai-safta.dev --frame-ancestor https://mihai-safta.dev --trust-cf-ip --limit 16 --max-per-ip 4`.
+1. Run an isolated staged copy of `delve-server`, `Delve.html` and `libraylib.so.620` in one directory under `build/public-pilot/`, bound only to `127.0.0.1:8787` with `--origin https://delve.mihai-safta.dev --frame-ancestor https://mihai-safta.dev --trust-cf-ip --limit 1000 --max-per-ip 4 --global-ws-rate 40`. An IPv6 /64 counts as one address. The service needs a hard descriptor limit of at least 1,216.
 2. Route **only** `delve.mihai-safta.dev` to `http://127.0.0.1:8787` via a named Cloudflare Tunnel (with catch-all `http_status:404`). Keep tunnel credentials outside git repositories, logs, and chat.
 3. On the blog (`feat/delve-auto-join`), Play embeds `https://delve.mihai-safta.dev/` in an iframe, `/play/?delve` and `/play/delve/` redirect to `https://delve.mihai-safta.dev/`, and Stop uses cross-origin `postMessage` before removing the iframe.
 
