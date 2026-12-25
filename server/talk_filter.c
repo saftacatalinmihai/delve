@@ -39,8 +39,8 @@
 #define FILTER_QUESTIONS 256u           /* being judged, or answered and not yet sent */
 #define FILTER_FLIGHTS   16u            /* requests at once: 20 texts a second, up to 0.8 s each */
 #define FILTER_PATIENCE  1.5            /* seconds for a verdict; the server waits a little longer */
-#define FILTER_FAILURES  3u             /* in a row: then Jev counts as down */
-#define FILTER_REST_MAX  60.0           /* seconds between two attempts while it is */
+#define FILTER_HOLD_MAX  5.0            /* seconds without a request after "too many requests", whatever the service asks for */
+#define FILTER_REST_MAX  30.0           /* seconds between two probes while Jev is down */
 #define FILTER_BODY_MAX  16384u         /* a longer answer is not an answer */
 #define FILTER_RECENT    4096u          /* texts whose score is remembered */
 #define FILTER_SAMPLES   1024u
@@ -73,7 +73,7 @@ static const Ask ASKS[] = {
 };
 #define ASK_COUNT ((uint32)(sizeof ASKS / sizeof ASKS[0]))
 
-/* What decided, for FilterAnswer.reason. From REASON_ASKS on: the question with the likeliest yes. */
+/* What decided, for FilterAnswer.reason. Busy: too many texts for us, or for the service's limit. From REASON_ASKS on: the question with the likeliest yes. */
 enum { REASON_LIST = 1, REASON_LATE, REASON_DOWN, REASON_CAP, REASON_BUSY, REASON_ASKS = 16 };
 
 enum { QUESTION_FREE, QUESTION_WAITING, QUESTION_FLYING, QUESTION_ANSWERED };
@@ -113,16 +113,19 @@ static struct {
     int listener, count_fd;
     Client clients[FILTER_CLIENTS];
     Question questions[FILTER_QUESTIONS];
-    Flight flights[FILTER_FLIGHTS];
+    Flight flights[FILTER_FLIGHTS + 1u];    /* the last one is for the probe */
+    Question probe;                     /* a text of our own, see text_failed */
     Recent recent[FILTER_RECENT];
     uint64 hash_key[2];
-    uint32 failures;                    /* in a row */
-    uint32 rests;                       /* how often it has been left alone since it last answered */
+    uint32 holds;                       /* how often in a row it has said "too many requests" */
+    double hold_until;
+    uint32 lanes;                       /* texts in the air at once, FILTER_FLIGHTS unless it has said so lately */
+    uint32 rests;                       /* how often in a row the probe has failed; more than zero: Jev is down */
     double rest_until;
     uint32 day, asked_today;            /* 20261225; requests */
     /* what happened, for SIGUSR1 */
     uint64 asked, passed, refused_list, refused_model, unsure_late, unsure_down, unsure_cap, unsure_busy;
-    uint64 repeated, requests, errors, tokens;
+    uint64 repeated, requests, errors, limited, tokens;
     uint32 took_ms[FILTER_SAMPLES], took_count;
 } filter;
 
@@ -390,7 +393,7 @@ static uint32 flights_busy(void)
 }
 
 /* Everything that needs no request. What is left waits for a flight. */
-static void question_judge(Question *q, double now)
+static void question_judge(Question *q)
 {
     uint64 hash[2];
     const Recent *known;
@@ -403,8 +406,7 @@ static void question_judge(Question *q, double now)
         question_score(q, known->reason, known->score);
         return;
     }
-    /* After a rest, one text at a time finds out whether Jev is back. */
-    if (now < filter.rest_until || (filter.rests && flights_busy())) question_answer(q, FILTER_UNSURE, REASON_DOWN, 0);
+    if (filter.rests) question_answer(q, FILTER_UNSURE, REASON_DOWN, 0);
     else if (!count_left()) question_answer(q, FILTER_UNSURE, REASON_CAP, 0);
 }
 
@@ -430,41 +432,11 @@ static void flight_end(Flight *f)
 
 static void multi_open(void)
 {
+    if (filter.multi) curl_multi_cleanup(filter.multi);
     filter.multi = curl_multi_init();
     if (!filter.multi) fail("no curl");
-    curl_multi_setopt(filter.multi, CURLMOPT_MAX_HOST_CONNECTIONS, (long)FILTER_FLIGHTS);
-    curl_multi_setopt(filter.multi, CURLMOPT_MAXCONNECTS, (long)FILTER_FLIGHTS);
-}
-
-/* Jev did not answer. After a few times in a row it gets a rest, each longer
-   than the last, and new connections afterwards: the old ones may be the trouble. */
-static void jev_failed(double now, const char *why, long code)
-{
-    uint32 i;
-    double rest;
-    if (++filter.failures < FILTER_FAILURES && !filter.rests && code != 429) return;
-    rest = fmin(FILTER_REST_MAX, ldexp(1.0, (int)(filter.rests < 8u ? filter.rests : 8u)));
-    if (!filter.rests) fprintf(stderr, "[filter] Jev does not answer (%s, HTTP %ld): the word list alone for now\n", why, code);
-    filter.rests++;
-    filter.failures = 0;
-    filter.rest_until = now + rest;
-    for (i = 0; i < FILTER_FLIGHTS; i++)
-    {
-        Question *q = filter.flights[i].question;
-        if (!q) continue;
-        flight_end(&filter.flights[i]);
-        question_answer(q, FILTER_UNSURE, REASON_DOWN, 0);
-    }
-    for (i = 0; i < FILTER_QUESTIONS; i++)
-        if (filter.questions[i].state == QUESTION_WAITING) question_answer(&filter.questions[i], FILTER_UNSURE, REASON_DOWN, 0);
-    curl_multi_cleanup(filter.multi);
-    multi_open();
-}
-
-static void jev_answered(void)
-{
-    if (filter.rests) fprintf(stderr, "[filter] Jev answers again\n");
-    filter.failures = filter.rests = 0;
+    curl_multi_setopt(filter.multi, CURLMOPT_MAX_HOST_CONNECTIONS, (long)FILTER_FLIGHTS + 1L);
+    curl_multi_setopt(filter.multi, CURLMOPT_MAXCONNECTS, (long)FILTER_FLIGHTS + 1L);
 }
 
 static void flight_start(Flight *f, Question *q, double now)
@@ -482,8 +454,75 @@ static void flight_start(Flight *f, Question *q, double now)
     count_write();
     curl_easy_setopt(f->easy, CURLOPT_POSTFIELDS, f->request);
     curl_easy_setopt(f->easy, CURLOPT_POSTFIELDSIZE, (long)n);
-    curl_easy_setopt(f->easy, CURLOPT_FRESH_CONNECT, (long)(filter.failures > 0));
     curl_multi_add_handle(filter.multi, f->easy);
+}
+
+static int probe_flying(void) { return filter.flights[FILTER_FLIGHTS].question != NULL; }
+
+static void probe_start(double now)
+{
+    Question *q = &filter.probe;
+    if (probe_flying() || !count_left()) return;
+    memset(q, 0, sizeof *q);
+    q->client = FILTER_CLIENTS;                                     /* nobody's */
+    q->kind = FILTER_LINE;
+    q->since = now;
+    strcpy(q->text, "hello");
+    flight_start(&filter.flights[FILTER_FLIGHTS], q, now);
+}
+
+/* A text got no usable answer. That may be its own doing, or bad luck on the
+   way. Whether Jev is down for everybody only a text of ours can tell, so that
+   no player can switch the judging off, whatever he writes. */
+static void text_failed(double now)
+{
+    if (!flights_busy() && !probe_flying()) multi_open();           /* idle connections may have died unnoticed */
+    probe_start(now);
+}
+
+/* Down: nobody waits for it any more, and it gets longer and longer rests between two probes. */
+static void probe_failed(double now, const char *why, long code)
+{
+    uint32 i;
+    if (!filter.rests) fprintf(stderr, "[filter] Jev does not answer (%s, HTTP %ld): the word list alone for now\n", why, code);
+    filter.rest_until = now + fmin(FILTER_REST_MAX, ldexp(1.0, (int)(filter.rests < 8u ? filter.rests : 8u)));
+    filter.rests++;
+    for (i = 0; i < FILTER_FLIGHTS; i++)
+    {
+        Question *q = filter.flights[i].question;
+        if (!q) continue;
+        flight_end(&filter.flights[i]);
+        question_answer(q, FILTER_UNSURE, REASON_DOWN, 0);
+    }
+    for (i = 0; i < FILTER_QUESTIONS; i++)
+        if (filter.questions[i].state == QUESTION_WAITING) question_answer(&filter.questions[i], FILTER_UNSURE, REASON_DOWN, 0);
+    multi_open();
+}
+
+static void probe_answered(void)
+{
+    if (filter.rests) fprintf(stderr, "[filter] Jev answers again\n");
+    filter.rests = 0;
+}
+
+/* Too many requests: a short pause, then one at a time and one more for each
+   that gets through. The text waits and is tried again if there is time. Nothing
+   was judged, so it does not count for the day. Several at once count as one. */
+static void flight_limited(Flight *f, double now)
+{
+    Question *q = f->question;
+    curl_off_t asked_for = 0;
+    curl_easy_getinfo(f->easy, CURLINFO_RETRY_AFTER, &asked_for);
+    if (!filter.limited++) fprintf(stderr, "[filter] Jev has a limit on requests, and we have reached it (this is said once)\n");
+    if (filter.asked_today) filter.asked_today--;
+    count_write();
+    flight_end(f);
+    if (q == &filter.probe) probe_answered();
+    else q->state = QUESTION_WAITING;
+    if (now < filter.hold_until) return;
+    filter.lanes = 1;
+    filter.hold_until = now + fmin(FILTER_HOLD_MAX, asked_for > 0 ? (double)asked_for : ldexp(0.25, (int)(filter.holds < 8u ? filter.holds : 8u)));
+    filter.holds++;
 }
 
 static void flight_done(Flight *f, CURLcode result, double now)
@@ -495,25 +534,32 @@ static void flight_done(Flight *f, CURLcode result, double now)
     uint64 tokens = 0, hash[2];
     curl_easy_getinfo(f->easy, CURLINFO_RESPONSE_CODE, &code);
     if (strlen(f->body) != f->size) f->body[0] = 0;                 /* a zero in the middle */
+    if (result == CURLE_OK && (code == 429 || code == 529)) { flight_limited(f, now); return; }
     if (result == CURLE_OK && code == 200 && answer_read(f->body, &highest, &which, &tokens))
     {
         const uint32 reason = REASON_ASKS + which, score = (uint32)(highest * 1000 + 0.5);
-        Recent *r = recent_find(q->text, hash);
         filter.tokens += tokens;
-        r->hash[0] = hash[0];
-        r->hash[1] = hash[1];
-        r->score = (uint16)score;
-        r->reason = (uint8)reason;
+        filter.holds = 0;
+        if (filter.lanes < FILTER_FLIGHTS) filter.lanes++;
         filter.took_ms[filter.took_count++ % FILTER_SAMPLES] = (uint32)((now - f->start) * 1000 + 0.5);
         flight_end(f);
-        question_score(q, reason, score);
-        jev_answered();
+        if (q == &filter.probe) probe_answered();
+        else
+        {
+            Recent *r = recent_find(q->text, hash);
+            r->hash[0] = hash[0];
+            r->hash[1] = hash[1];
+            r->score = (uint16)score;
+            r->reason = (uint8)reason;
+            question_score(q, reason, score);
+        }
         return;
     }
     filter.errors++;
     flight_end(f);
+    if (q == &filter.probe) { probe_failed(now, result != CURLE_OK ? curl_easy_strerror(result) : code == 200 ? "not the expected answer" : "refused", code); return; }
     question_answer(q, FILTER_UNSURE, REASON_DOWN, 0);
-    jev_failed(now, result != CURLE_OK ? curl_easy_strerror(result) : code == 200 ? "not the expected answer" : "refused", code);
+    text_failed(now);
 }
 
 /* ---- the server's side ---- */
@@ -589,7 +635,7 @@ static void client_read(uint32 client, double now)
             q->since = now;
             q->answer = answer_make(packet.id);
             memcpy(q->text, packet.text, sizeof q->text);
-            question_judge(q, now);
+            question_judge(q);
         }
     }
 }
@@ -622,10 +668,10 @@ static void filter_report(void)
 #define COUNT(x) (unsigned long long)filter.x
     fprintf(stderr, "[filter] asked %llu, passed %llu, refused by the list %llu, by the model %llu, "
             "unsure: too late %llu, Jev down %llu, cap reached %llu, too busy %llu\n"
-            "[filter] requests %llu, errors %llu, texts repeated %llu, tokens %llu, today %u of %u, answer in ms: median %u, 95%% %u\n",
+            "[filter] requests %llu, errors %llu, told to slow down %llu, texts repeated %llu, tokens %llu, today %u of %u, answer in ms: median %u, 95%% %u\n",
             COUNT(asked), COUNT(passed), COUNT(refused_list), COUNT(refused_model),
             COUNT(unsure_late), COUNT(unsure_down), COUNT(unsure_cap), COUNT(unsure_busy),
-            COUNT(requests), COUNT(errors), COUNT(repeated), COUNT(tokens), filter.asked_today, filter.daily_cap,
+            COUNT(requests), COUNT(errors), COUNT(limited), COUNT(repeated), COUNT(tokens), filter.asked_today, filter.daily_cap,
             n ? sorted[n / 2u] : 0u, n ? sorted[n * 95u / 100u] : 0u);
 #undef COUNT
 }
@@ -645,9 +691,11 @@ static void filter_run(void)
         fds[0].fd = filter.listener;
         for (i = 0; i < FILTER_CLIENTS; i++) if (filter.clients[i].fd >= 0) fds[count++].fd = filter.clients[i].fd;
         for (i = 0; i < count; i++) { fds[i].events = CURL_WAIT_POLLIN; fds[i].revents = 0; }
-        for (i = 0; i < FILTER_FLIGHTS; i++) if (filter.flights[i].question) next = fmin(next, filter.flights[i].question->since + FILTER_PATIENCE);
+        for (i = 0; i <= FILTER_FLIGHTS; i++) if (filter.flights[i].question) next = fmin(next, filter.flights[i].question->since + FILTER_PATIENCE);
+        if (now < filter.hold_until) next = fmin(next, filter.hold_until);
+        if (now < filter.rest_until) next = fmin(next, filter.rest_until);
         if (waiting) next = fmin(next, now + 0.005);
-        if (running < (int)flights_busy()) next = now;              /* the last perform has finished one: nothing else would wake us for it */
+        if (running < (int)flights_busy() + probe_flying()) next = now;     /* the last perform has finished one: nothing else would wake us for it */
         curl_multi_poll(filter.multi, fds, count, (int)(fmax(0, next - now) * 1000) + 1, NULL);
         if (reporting) { reporting = 0; filter_report(); }
 
@@ -664,22 +712,26 @@ static void filter_run(void)
             if (f->question) flight_done(f, result, filter_now());
         }
         now = filter_now();
-        for (i = 0; i < FILTER_FLIGHTS; i++)
+        for (i = 0; i <= FILTER_FLIGHTS; i++)
         {
             Question *q = filter.flights[i].question;
             if (!q || now < q->since + FILTER_PATIENCE) continue;
             flight_end(&filter.flights[i]);
+            if (q == &filter.probe) { probe_failed(now, "too slow", 0); continue; }
             question_answer(q, FILTER_UNSURE, REASON_LATE, 0);
-            jev_failed(now, "too slow", 0);
+            text_failed(now);
         }
+        if (filter.rests && now >= filter.rest_until) probe_start(now);
+        for (i = 0; i < FILTER_QUESTIONS; i++)                      /* no answer can come in time any more */
+            if (filter.questions[i].state == QUESTION_WAITING && fmax(now, filter.hold_until) >= filter.questions[i].since + FILTER_PATIENCE)
+                question_answer(&filter.questions[i], FILTER_UNSURE, filter.lanes < FILTER_FLIGHTS ? REASON_BUSY : REASON_LATE, 0);
         /* The longest waiting first. */
-        while (flights_busy() < (filter.rests ? 1u : FILTER_FLIGHTS))
+        while (now >= filter.hold_until && flights_busy() < filter.lanes)
         {
             Question *first = NULL;
             for (i = 0; i < FILTER_QUESTIONS; i++)
                 if (filter.questions[i].state == QUESTION_WAITING && (!first || filter.questions[i].since < first->since)) first = &filter.questions[i];
             if (!first) break;
-            if (now >= first->since + FILTER_PATIENCE) { question_answer(first, FILTER_UNSURE, REASON_LATE, 0); continue; }
             if (!count_left()) { question_answer(first, FILTER_UNSURE, REASON_CAP, 0); continue; }
             for (i = 0; filter.flights[i].question; i++) {}
             flight_start(&filter.flights[i], first, now);
@@ -742,7 +794,7 @@ static void flights_open(void)
     if (!local && strncmp(filter.url, "https://", 8)) fail("--url must be https, or http://127.0.0.1:PORT for tests");
     if (curl_global_init(CURL_GLOBAL_DEFAULT)) fail("no curl");
     multi_open();
-    for (i = 0; i < FILTER_FLIGHTS; i++)
+    for (i = 0; i <= FILTER_FLIGHTS; i++)
     {
         Flight *f = &filter.flights[i];
         CURL *e = f->easy = curl_easy_init();
@@ -758,8 +810,9 @@ static void flights_open(void)
         curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(e, CURLOPT_QUICK_EXIT, 1L);                /* never wait for a name server that does not answer */
         curl_easy_setopt(e, CURLOPT_TCP_KEEPALIVE, 1L);
-        curl_easy_setopt(e, CURLOPT_PIPEWAIT, 1L);                  /* one connection for several requests, if the service allows it */
+        curl_easy_setopt(e, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);     /* a connection each: one that is stuck takes nothing with it */
     }
+    curl_easy_setopt(filter.flights[FILTER_FLIGHTS].easy, CURLOPT_FRESH_CONNECT, 1L);   /* the probe asks about Jev, not about an old connection */
 }
 
 static double option_number(const char *name, const char *text, double low, double high)
@@ -795,6 +848,7 @@ int main(int argc, char **argv)
     filter.limit[0] = 600u;                                         /* chosen with tests/filter_accuracy.py */
     filter.limit[1] = 300u;
     filter.daily_cap = 200000u;
+    filter.lanes = FILTER_FLIGHTS;
     for (a = 1; a < argc; a++)
     {
         const char *name = argv[a], *value = a + 1 < argc ? argv[a + 1] : NULL;

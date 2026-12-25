@@ -14,6 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = 'not-a-real-key-0123456789'
+PROBE = 'hello'         # what the program asks by itself, to find out whether anybody is there
 QUESTIONS = ['hate', 'crude', 'attack', 'harm', 'private', 'advert']
 
 
@@ -77,7 +78,7 @@ class Fake:
 
     def answer(self, h, text):
         mode = self.mode(text) if callable(self.mode) else self.mode
-        code, good = 200, json.dumps(self.decision(text))
+        code, later, good = 200, '', json.dumps(self.decision(text))
         body = good
         if mode.startswith('wait '):
             time.sleep(float(mode[5:]))
@@ -94,9 +95,9 @@ class Fake:
                 h.wfile.flush()
                 time.sleep(0.05)
             return
-        elif mode.startswith('error '):         # "error 500"
-            code = int(mode[6:])
-            body = json.dumps(dict(detail='Not this one: ' + text))
+        elif mode.startswith('error '):         # "error 500", "error 429 60" with a retry-after
+            code, _, later = mode[6:].partition(' ')
+            code, body = int(code), json.dumps(dict(detail='Not this one: ' + text))
         elif mode == 'hang up':
             h.connection.shutdown(socket.SHUT_RDWR)
             h.close_connection = True
@@ -122,6 +123,8 @@ class Fake:
             body = good.replace('"noul": 0.02', '"noul": ' + mode[6:])
         h.send_response(code)
         h.send_header('Content-Type', 'application/json')
+        if later:
+            h.send_header('Retry-After', later)
         h.send_header('Content-Length', str(len(body)))
         h.end_headers()
         h.wfile.write(body.encode())

@@ -102,7 +102,7 @@ With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` h
 | Jev slow (1.5 s), failing or at the day's cap | shown | refused | stays, asked about again every minute |
 | `talk-filter` missing, dead or stuck (2 s) | list only, at once | refused | list only |
 
-After three failures in a row Jev gets a rest of 1, 2, 4... up to 60 seconds. Then one text finds out whether it is back.
+No player can switch the judging off by what he writes. When a text gets no usable answer, the program asks about a harmless one of its own, and only if that fails too, Jev counts as down. It then gets a rest of 1, 2, 4... up to 30 seconds between two such probes. "Too many requests" (429, 529) is no outage: requests pause for a quarter of a second, or as long as the service asks, but never for more than five, and the text is tried again after it.
 
 ### Running it
 

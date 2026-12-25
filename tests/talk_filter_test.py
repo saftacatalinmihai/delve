@@ -15,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fake_jev import Fake, KEY
+from fake_jev import Fake, KEY, PROBE
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get('FILTER', str(ROOT / 'build/talk-filter'))
@@ -161,9 +161,18 @@ def test_verdicts():
     print(f'verdicts: the program and a loopback service take {took[500] * 1000:.1f} ms (median of 1000)')
 
 
+def until_judged(s, seconds):
+    """How long until texts are judged again."""
+    start = time.monotonic()
+    while s.judge(fresh())[0] != PASS:
+        assert time.monotonic() - start < seconds
+        time.sleep(0.05)
+    return time.monotonic() - start
+
+
 def test_trouble():
     """Nothing Jev does may give a wrong verdict, take longer than 1.5 s or stop the program."""
-    for mode in ['error 400', 'error 401', 'error 404', 'error 422', 'error 429', 'error 500', 'error 529', 'hang up', 'half', 'huge', 'html', 'broken', 'missing',
+    for mode in ['error 400', 'error 401', 'error 404', 'error 422', 'error 429', 'error 429 1', 'error 500', 'error 529', 'hang up', 'half', 'huge', 'html', 'broken', 'missing',
                  'value NaN', 'value 1.5', 'value -0.1', 'value 1e999', 'value null', 'value "0.1"', 'value [0]', 'never', 'drip', 'wait 3']:
         fake = Fake()
         f = Filter(fake.url)
@@ -172,13 +181,12 @@ def test_trouble():
         fake.mode = mode
         verdict, reason, _, took = s.judge(fresh(), SIGN)
         slow = mode in ('never', 'drip', 'wait 3')
-        assert (verdict, reason) == (UNSURE, LATE if slow else DOWN) and (1.4 < took < 1.8 if slow else took < 1), (mode, verdict, reason, took)
+        assert (verdict, reason) == (UNSURE, LATE if slow else BUSY if '29' in mode else DOWN) and (1.4 < took < 1.8 if slow else took < 1.4), (mode, verdict, reason, took)
         for _ in range(2):
             s.judge(fresh())
         assert s.judge('muie')[:2] == (REFUSE, LIST), 'the list still works'
         fake.mode = 'normal'
-        time.sleep(1.1)
-        assert s.judge(fresh())[0] == PASS, mode
+        until_judged(s, 4)
         fake.close()
         assert f.stop() == 0
     # An answer that is late but in time counts.
@@ -194,8 +202,8 @@ def test_trouble():
     assert f.stop() == 0
 
 
-def test_rest_and_recovery():
-    """While Jev is down it is asked less and less often, one text at a time, and nobody waits meanwhile."""
+def test_outage():
+    """While Jev is down it is asked less and less often, with a text of our own, and nobody waits meanwhile."""
     fake = Fake()
     f = Filter(fake.url)
     s = Server(f)
@@ -206,28 +214,94 @@ def test_rest_and_recovery():
     start = time.monotonic()
     got = [s.hear() for _ in ids]
     assert sorted(g[0] for g in got) == ids and all(g[1] == UNSURE for g in got) and time.monotonic() - start < 1.8
+    while 'does not answer' not in f.said():            # the probe takes its time too
+        time.sleep(0.05)
     asked, waits, end = len(fake.requests), [], time.monotonic() + 12
     while time.monotonic() < end:
         waits.append(s.judge(fresh())[3])
         time.sleep(0.02)
-    probes = len(fake.requests) - asked
-    assert probes <= 4 and sum(w > 0.1 for w in waits) <= 4, (probes, sorted(waits)[-6:])     # after 1, 2, 4 and 8 seconds
+    probes = fake.requests[asked:]
+    assert set(probes) == {PROBE} and len(probes) <= 3 and max(waits) < 0.1, (probes, max(waits))     # after 1, 2 and 4 seconds
     fake.release.set()
     fake.mode = 'normal'
-    start = time.monotonic()
-    while s.judge(fresh())[0] != PASS:
-        time.sleep(0.05)
-    back = time.monotonic() - start
-    assert back < 16 and all(s.judge(fresh())[0] == PASS for _ in range(20))
+    back = until_judged(s, 12)
+    assert all(s.judge(fresh())[0] == PASS for _ in range(20))
     assert f.said().count('does not answer') == 1 and f.said().count('answers again') == 1
-    # One slow answer among good ones is not an outage.
-    fake.mode = lambda text: 'wait 3' if 'slow' in text else 'normal'
-    slow = s.ask(fresh('slow'))
-    quick = [s.ask(fresh()) for _ in range(20)]
-    got = {g[0]: g[1] for g in (s.hear() for _ in range(21))}
-    assert got.pop(slow) == UNSURE and all(got[q] == PASS for q in quick)
     assert f.stop() == 0
-    print(f'outage: {asked} requests at once, then {probes} in 12 s; back {back:.1f} s after Jev')
+    print(f'outage: {asked} requests at once, then {len(probes)} in 12 s; back {back:.1f} s after Jev')
+
+
+def test_nobody_switches_it_off():
+    """Whatever comes back for the texts of one player, those of the others are judged."""
+    fake = Fake()
+    f = Filter(fake.url)
+    s = Server(f)
+    for trouble in ('error 500', 'error 400', 'hang up', 'broken', 'value NaN', 'wait 3'):
+        fake.mode = lambda text: trouble if 'odd' in text else 'normal'
+        for _ in range(3 if 'wait' in trouble else 20):
+            odd = [s.ask(fresh('odd')) for _ in range(3)]
+            good = [s.ask(fresh(text)) for text in ('one', 'two')]
+            got = {g[0]: g[1] for g in (s.hear() for _ in range(5))}
+            assert all(got[id] == UNSURE for id in odd) and all(got[id] == PASS for id in good), (trouble, got)
+    assert 'does not answer' not in f.said()
+    assert f.stop() == 0
+
+
+def test_rate_limit():
+    """"Too many requests" is a short pause, and the text is judged after it."""
+    fake = Fake()
+    f = Filter(fake.url)
+    s = Server(f)
+
+    def once(answer):
+        left = [answer]
+        return lambda text: left.pop() if left else 'normal'
+
+    fake.mode = once('error 429')
+    verdict, _, _, took = s.judge(fresh(), SIGN)
+    assert verdict == PASS and 0.2 < took < 0.6, took
+    fake.mode = once('error 529 1')
+    verdict, _, _, took = s.judge(fresh(), SIGN)
+    assert verdict == PASS and 0.9 < took < 1.4, took
+    # It may ask for a minute, or for a day. Nobody waits for that, but we do ask again after five seconds.
+    fake.mode = once('error 429 86400')
+    assert s.judge(fresh())[:2] == (UNSURE, BUSY)
+    assert s.judge(fresh())[3] < 0.1
+    pause = until_judged(s, 6)
+
+    # 20 texts a second where 5 are allowed: 5 a second are judged, all the time, and refused requests do not count for the day.
+    begun, allowed, refused = time.monotonic(), 0, 0
+    counted = int(Path(f.count).read_text().split()[1])
+
+    def five(text):
+        nonlocal allowed, refused
+        if allowed < 5 * (time.monotonic() - begun):
+            allowed += 1
+            return 'normal'
+        refused += 1
+        return 'error 429'
+
+    fake.mode = five
+    s.s.settimeout(0.05)
+    ids, passed, end = [], [], begun + 10
+    while time.monotonic() < end or len(passed) < len(ids):
+        if len(ids) < 20 * (time.monotonic() - begun) and time.monotonic() < end:
+            ids.append(s.ask(fresh()))
+        try:
+            passed.append((s.hear()[1], time.monotonic()))
+        except (BlockingIOError, socket.timeout):
+            pass
+        assert time.monotonic() < end + 3
+    judged = [t for verdict, t in passed if verdict == PASS]
+    gap = max(b - a for a, b in zip([begun] + judged, judged))
+    assert len(judged) >= 35 and gap < 2.5, (len(judged), gap)
+    assert int(Path(f.count).read_text().split()[1]) - counted == allowed == len(judged), (allowed, len(judged))
+    s.s.settimeout(5)
+    fake.mode = 'normal'
+    back = until_judged(s, 6)
+    assert 'does not answer' not in f.said() and f.said().count('a limit on requests') == 1
+    assert f.stop() == 0
+    print(f'rate limit: a text waits {pause:.1f} s at most, {len(judged)} of {len(ids)} judged at a quarter of the rate needed ({refused} requests refused), longest gap {gap:.1f} s')
 
 
 def test_cap():
@@ -318,7 +392,9 @@ if __name__ == '__main__':
     test_start()
     test_verdicts()
     test_trouble()
-    test_rest_and_recovery()
+    test_outage()
+    test_nobody_switches_it_off()
+    test_rate_limit()
     test_cap()
     test_hostile_clients()
-    print('talk-filter passed: starting and refusing to, verdicts and limits, 23 kinds of trouble, outage and recovery, the daily cap, hostile clients')
+    print('talk-filter passed: starting and refusing to, verdicts and limits, 24 kinds of trouble, an outage, odd texts of one player, a rate limit, the daily cap, hostile clients')
