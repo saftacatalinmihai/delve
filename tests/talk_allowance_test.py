@@ -138,8 +138,14 @@ def measure(port):
     # The allowance belongs to the address: coming back under the same one does not fill it up.
     loud.pop(0).s.close()
     time.sleep(0.2)
-    m, before = join(port, '198.51.100.0'), len(honest[0].heard)
-    run(honest + [m], 4, lambda now: m.command('again'))
+    m, before, due = join(port, '198.51.100.0'), len(honest[0].heard), 0
+
+    def as_often_as_a_miner_may(now):                               # ten times; every try costs, so trying more often hides a full allowance
+        nonlocal due
+        if now > due:
+            due = now + 0.85
+            m.command('again')
+    run(honest + [m], 8, as_often_as_a_miner_may)
     again = honest[0].heard[before:].count('again')
 
     # Four people in one home: two lines each to begin with, then one every seven and a half seconds each.
@@ -154,9 +160,9 @@ def measure(port):
             home[i].command(said[-1])
     run(honest + home, 62, talk)
     at_home = sum(line in honest[0].heard for line in said)
-    print(f'coming back after a flood: {again} lines in 4 s. Four people in one home: {at_home} of {len(said)} lines in a minute heard', flush=True)
+    print(f'coming back after a flood: {again} lines in 8 s. Four people in one home: {at_home} of {len(said)} lines in a minute heard', flush=True)
     assert all(results[n][0] == results[n][1] for n in (0, 1)) and results[5][0] >= 0.9 * results[5][1] and results[5][2] < 6, results
-    assert again <= 4 and at_home == len(said) == 36
+    assert again <= 6 and at_home == len(said) == 36
     print('talk allowance passed: honest players are heard among 20 loud ones from five addresses, a new connection brings nothing, a home can talk')
 
 
