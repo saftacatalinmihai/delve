@@ -4,17 +4,16 @@
 
 No network, no real key. FILTER=path tests another build, such as one with sanitizers.
 """
-import atexit
 import os
 import random
 import signal
 import socket
 import struct
-import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+from child import start
 from fake_jev import Fake, KEY, PROBE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,8 +24,6 @@ LIST, LATE, DOWN, CAP, BUSY, ASKS = 1, 2, 3, 4, 5, 16
 
 
 ALL = tempfile.TemporaryDirectory(prefix='tf-')
-running = []
-atexit.register(lambda: [p.kill() for p in running])
 
 
 def new_folder():
@@ -43,9 +40,8 @@ class Filter:
             with open(os.open(self.key, os.O_CREAT | os.O_WRONLY, 0o600), 'w') as f:
                 f.write(KEY + '\n')
         self.log = open(f'{self.folder}/log', 'ab')
-        self.args = [BINARY, '--socket', self.path, '--key', self.key, '--count', self.count, '--words', str(ROOT / 'server/talk-words.txt'), '--url', url, '--line-limit', '0.8', '--sign-limit', '0.5', *map(str, args)]
-        self.process = subprocess.Popen(self.args, stderr=self.log)
-        running.append(self.process)
+        self.args = [BINARY, '--socket', self.path, '--key', self.key, '--count', self.count, '--words', str(ROOT / 'server/talk-words.txt'), '--url', url, '--line-limit', '0.8', '--sign-limit', '0.5', *args]
+        self.process = start(self.args, stderr=self.log)
 
     def said(self):
         return open(f'{self.folder}/log', errors='replace').read()

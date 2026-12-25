@@ -42,7 +42,7 @@ class Fake:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers['Content-Length']))
-                fake.check(self.headers, body)
+                fake.check(self.path, self.headers, body)
                 try:
                     fake.answer(self, json.loads(body)['state'])
                 except OSError:
@@ -56,13 +56,13 @@ class Fake:
                 pass
 
         self.server = Server(('127.0.0.1', port), Handler)
-        self.url = f'http://127.0.0.1:{self.server.server_port}/v1beta/decisions'
+        self.url = f'http://127.0.0.1:{self.server.server_port}/v1/systemone'
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
 
-    def check(self, headers, body):
+    def check(self, path, headers, body):
         """What must be in a request, and nothing else."""
         r = json.loads(body)
-        ok = (headers['Authorization'] == 'Bearer ' + KEY and headers['Content-Type'] == 'application/json' and set(r) == {'model', 'state', 'questions'}
+        ok = (path == '/v1/systemone' and headers['Authorization'] == 'Bearer ' + KEY and headers['Content-Type'] == 'application/json' and set(r) == {'model', 'state', 'questions'}
               and r['model'] == 'jev-1.16.0' and isinstance(r['state'], str) and list(r['questions']) == QUESTIONS
               and all(set(q) == {'type', 'instructions', 'criteria'} and q['type'] == 'noul' and set(q['criteria']) == {'true', 'false'} for q in r['questions'].values())
               and set(headers) <= {'Host', 'Accept', 'Authorization', 'Content-Type', 'Content-Length'})
