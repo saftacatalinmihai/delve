@@ -1744,6 +1744,19 @@ static void test_talk_gate(void)
     turn(&now);
     assert(!gate.count && !talk_sign_count(&room.talk));
 
+    /* Every sign is taken down while one waits: it does not come up afterwards, but the line said with it does. */
+    said = room.talk.said;
+    speak(0, TALK_SIGN, "too late");
+    speak(0, TALK_SAY, "just a line");
+    turn(&now);
+    a = judge_hear(NULL); b = judge_hear(NULL);
+    room_signs_clear();
+    gate_signs_drop();
+    judge_send(a, FILTER_PASS);
+    judge_send(b, FILTER_PASS);
+    turn(&now);
+    assert(!gate.count && !talk_sign_count(&room.talk) && room.talk.said == said + 1u);
+
     /* The ground is dug away before the verdict comes. */
     speak(0, TALK_SIGN, "no ground");
     turn(&now);

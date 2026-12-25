@@ -915,7 +915,7 @@ static void server_run(void)
     while (!quitting)
     {
         double now = server_now(), start;
-        if (wiping) { wiping = 0; room_signs_clear(); }
+        if (wiping) { wiping = 0; room_signs_clear(); gate_signs_drop(); }
         if (!server.players)
         {
             /* An empty mine stands still; wake for visitors. */

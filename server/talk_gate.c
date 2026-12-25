@@ -160,6 +160,14 @@ static void gate_take_old_signs(double now)
     }
 }
 
+/* The operator takes every sign down: those still waiting go too, or they would come up again. */
+static void gate_signs_drop(void)
+{
+    uint32 i, n = 0;
+    for (i = 0; i < gate.count; i++) if (gate.waiting[i].order.kind != TALK_SIGN) gate.waiting[n++] = gate.waiting[i];
+    gate.count = n;
+}
+
 static void gate_ask(double now)
 {
     uint32 i;
