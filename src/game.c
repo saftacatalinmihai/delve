@@ -5115,7 +5115,7 @@ void app_frame(AppState *state)
         pickup_array_update(game, &config, dt);
     }
     if (!state->stream) signs_update(game);
-    talk_update(game, fminf(GetFrameTime(), 0.1f));
+    talk_update(game, &config, fminf(GetFrameTime(), 0.1f));
     particle_array_update(game, dt);
     scarf_update(game, dt, time);
     game->shake = fmaxf(0.0f, game->shake - dt * 2.5f);

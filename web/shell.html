@@ -239,7 +239,7 @@
   {
     const bar = document.getElementById('talk'), field = document.getElementById('talk-text'), hint = document.getElementById('talk-hint');
     const say = document.getElementById('talk-say'), sign = document.getElementById('talk-sign');
-    let first = 1, leaving = 0;
+    let first = 1, leaving = 0, opening = false;
     // The game's font has plain Latin letters only.
     const plain = s => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d\u201e]/g, '"')
       .replace(/[\u2010-\u2015]/g, '-').replace(/[^\x20-\x7e]/g, '').replace(/ +/g, ' ').trim();
@@ -254,6 +254,7 @@
       field.placeholder = kind === 1 ? 'Say something…' : 'Write on the sign…';
       hint.textContent = Module.talkOnline ? 'A sign goes down at your feet. Send it without text to take it away.' : 'It goes down at your feet. Send it without text to take it away.';
       bar.hidden = false;
+      opening = true;
       field.focus();
       field.setSelectionRange(field.value.length, field.value.length);
     };
@@ -283,12 +284,16 @@
     // Tapping the game closes the field and keeps what was typed for the next time.
     bar.addEventListener('focusout', e => { if (!bar.contains(e.relatedTarget)) leaving = setTimeout(close, 250); });
     bar.addEventListener('focusin', () => clearTimeout(leaving));
+    // Safari gives a pressed button no focus: the field would lose it and close before a slow click ends.
+    bar.addEventListener('mousedown', e => { if (e.target !== field) e.preventDefault(); });
     // The game listens on the window too. This listener is there first and keeps typing from it;
     // releases go through, or a key held while the field opened would stay down.
     for (const type of ['keydown', 'keypress']) window.addEventListener(type, e => {
+      if (e.repeat && e.key === 'Escape') return e.stopImmediatePropagation();     // the one that closed it, still held
       if (!bar.contains(e.target)) return;
       e.stopImmediatePropagation();
-      if (e.repeat && !field.value) e.preventDefault();          // the key that opened it, still held
+      if (!e.repeat) opening = false;
+      else if (opening) e.preventDefault();                       // the key that opened it, still held
       if (type === 'keydown' && e.key === 'Escape') close();
     }, true);
     // Phones show the keyboard only if the field gets the focus inside the touch event itself.

@@ -202,7 +202,8 @@ static void notes_draw(const GameState *game, int w, int h)
     int count = game->touch_mode ? (int)ARRAY_COUNT(TOUCH_NOTES)-(view_buttons_short(w,h)?2:0) : (int)ARRAY_COUNT(KEY_NOTES);
     int columns = w>=640 ? 2 : 1, rows = count/columns, size = w>=760 && h>=500 ? 14 : 10;
     int tuning = !game->touch_mode && !network_active(game) && h>=460;
-    int extra = 100+(tuning?44:0);
+    int online = network_active(game) ? 18 : 0;         /* one line more */
+    int extra = 100+(tuning?44:0)+online;
     int step = clamp_int32((h-20-extra)/rows,16,30);
     int width = (int)fminf(w-16,columns==2?(size==14?740:624):380), high = extra+rows*step;
     int x = (w-width)/2, y = (h-high)/2, column = (width-32)/columns;
@@ -214,12 +215,13 @@ static void notes_draw(const GameState *game, int w, int h)
     aligned(game->touch_mode ? "Tap to return" : "H or ESC to return",x+width-16,y+19,w<500?10:12,SLATE);
     DrawText(w<760 ? "Break 3 seals, slay the Warden, take the gate." :
              "Break three golden seals, slay the Warden they wake, then take the violet gate.",x+16,y+44,size==14?14:10,IVORY);
-    DrawRectangle(x+16,y+66,width-32,1,BORDER);
+    if (online) DrawText("The mine goes on while you read: stay safe.",x+16,y+62,size,BRASS);
+    DrawRectangle(x+16,y+66+online,width-32,1,BORDER);
     for (int i=0;i<count;i++)
     {
         /* Pairs sit side by side; one column lists the left halves first. */
         int col = columns==2 ? i%2 : 0, row = columns==2 ? i/2 : i%2 ? count/2+i/2 : i/2;
-        int left = x+16+col*column, mid = y+76+row*step+step/2;
+        int left = x+16+col*column, mid = y+76+online+row*step+step/2;
         keycap(notes[i].key,left+key_width-keycap_width(notes[i].key,size),mid-size/2,size,MINT);
         DrawText(notes[i].label,left+key_width+10,mid-size/2,size,IVORY);
     }

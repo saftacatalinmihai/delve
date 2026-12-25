@@ -202,7 +202,7 @@ static void talk_web_update(GameState *game, int button_shown, Rectangle button,
 
 /* ---- looks ---- */
 /* Once per frame: start the clock of every line that arrived since the last one. */
-static void talk_update(GameState *game, float dt)
+static void talk_update(GameState *game, const GameConfig *config, float dt)
 {
     Talk *t = &game->talk;
     uint32 i;
@@ -213,7 +213,7 @@ static void talk_update(GameState *game, float dt)
         if (line->serial <= game->heard) continue;
         game->line_left[i] = 4.5f + 0.06f * (float)strlen(line->text);
         game->line_who[i] = game->net.frame.guests[line->slot].id;
-        if (line->slot != game->net.local) sound_play(&game->sound, FX_PLACE);
+        if (config->show_chat && line->slot != game->net.local) sound_play(&game->sound, FX_PLACE);
     }
     game->heard = t->serial;
 }
