@@ -4,7 +4,8 @@ talk-filter and a pretended Jev (tests/fake_jev.py).
     make online talk-filter
     LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_filter_page_test.py
 
-Screenshots go to build/talk-filter-*.png.
+Screenshots go to build/talk-filter-*.png. SLOW=6 gives the pages a sixth of the processor: on a busy machine a frame
+takes longer than a key press, and the four seconds after which a page gives up on a text are longer too.
 """
 import os
 import signal
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+import child
 from fake_jev import Fake, KEY
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +37,7 @@ def main():
     processes, errors = [], []
 
     def start(*args):
-        processes.append(subprocess.Popen([str(a) for a in args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        processes.append(child.start(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         return processes[-1]
 
     def start_filter():
@@ -43,7 +45,7 @@ def main():
 
     try:
         judge = start_filter()
-        start(ROOT / 'build/delve-server', '--port', port, '--peaceful', '--save', f'{folder.name}/world.marshal', '--talk-filter', door)
+        server = start(ROOT / 'build/delve-server', '--port', port, '--peaceful', '--save', f'{folder.name}/world.marshal', '--talk-filter', door, '--talk-rate', 0)
         for _ in range(100):
             try:
                 health = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=1).read()
@@ -59,15 +61,33 @@ def main():
                 size = dict(width=390, height=780) if phone else dict(width=1100, height=700)
                 page = browser.new_context(viewport=size, has_touch=phone, is_mobile=phone).new_page()
                 page.on('pageerror', lambda e: errors.append(str(e)))
+                # Playwright keeps every tab visible. hide(true) does what a hidden one does: no frames, but the socket goes on.
+                page.add_init_script('''{ const raf = requestAnimationFrame.bind(window), held = []; let hidden = false;
+                    window.requestAnimationFrame = f => hidden ? held.push(f) : raf(f);
+                    window.hide = on => { hidden = on; while (!on && held.length) raf(held.pop()); };
+                    let played = 0, last = 0;               // the game's own clock: a frame counts for a tenth of a second at most
+                    const tick = now => { played += Math.min(now - (last || now), 100) / 1000; last = now; window.requestAnimationFrame(tick); };
+                    raf(tick);
+                    window.played = () => played; }''')
+                if 'SLOW' in os.environ:
+                    page.context.new_cdp_session(page).send('Emulation.setCPUThrottlingRate', {'rate': float(os.environ['SLOW'])})
                 page.goto(f'http://127.0.0.1:{port}/')
-                page.wait_for_function('Module.mine?.id > 0', timeout=20000)
+                page.wait_for_function('Module.mine?.id > 0', timeout=60000)
                 return page
 
-            def send(page, key, text):
-                page.keyboard.down(key)
-                page.wait_for_timeout(400)           # longer than a frame on a busy machine
-                page.keyboard.up(key)
+            def open_field(page, key):
+                page.keyboard.down(key)                             # held until a frame has seen it
                 page.wait_for_selector('#talk:not([hidden])')
+                page.keyboard.up(key)
+
+            def play(page, seconds):
+                page.wait_for_function('t => played() > t', arg=page.evaluate('played()') + seconds, timeout=120000)
+
+            def until(page, what, arg=None):
+                page.wait_for_function(what, arg=arg, timeout=60000)
+
+            def send(page, key, text):
+                open_field(page, key)
                 page.fill('#talk-text', text)
                 page.press('#talk-text', 'Enter')
 
@@ -76,16 +96,15 @@ def main():
 
             def told(page, count):
                 """The writer hears that a text did not get through, after about four seconds."""
-                page.wait_for_function('n => Module.mine.unshown === n', arg=count, timeout=12000)
+                until(page, 'n => Module.mine.unshown === n', count)
 
             a, b = join(), join(True)
             b.wait_for_function('Module.mine.count === 2')
-            a.wait_for_timeout(1200)
+            play(a, 1.2)
 
             # The field says that somebody reads along, before anything is sent.
             for page, name in ((a, 'desktop'), (b, 'phone')):
-                page.keyboard.press('t', delay=400)
-                page.wait_for_selector('#talk:not([hidden])')
+                open_field(page, 't')
                 assert 'TypeSafe' in page.inner_text('#talk-hint')
                 page.wait_for_timeout(300)
                 page.screenshot(path=ROOT / f'build/talk-filter-hint-{name}.png')
@@ -95,12 +114,12 @@ def main():
             # A harmless line and a harmless sign reach the other one.
             before = get(b, 'said')
             send(a, 't', 'hello down there')
-            b.wait_for_function('n => Module.mine.said > n', arg=before, timeout=5000)
-            a.wait_for_timeout(1200)
+            until(b, 'n => Module.mine.said > n', before)
+            play(a, 1.2)
             send(a, 'g', 'chest below')
             for page in (a, b):
-                page.wait_for_function('Module.mine.signs === 1', timeout=5000)
-            a.wait_for_timeout(5000)
+                until(page, 'Module.mine.signs === 1')
+            play(a, 5)
             assert get(a, 'unshown') == 0 and fake.requests == ['hello down there', 'chest below'] and not fake.bad
 
             # Refused by the model, and by the list: nobody else sees anything, and the writer is told.
@@ -114,8 +133,8 @@ def main():
             # A sign has a stricter limit than a line. The sign that stands there stays as it was.
             before = get(b, 'said')
             send(b, 't', 'p=0.45 hm')
-            a.wait_for_function('n => Module.mine.said > n', arg=before, timeout=5000)
-            b.wait_for_timeout(1200)
+            until(a, 'n => Module.mine.said > n', before)
+            play(b, 1.2)
             before = get(a, 'said')
             send(b, 'g', 'p=0.45 hm')
             told(b, 1)
@@ -123,14 +142,36 @@ def main():
             b.screenshot(path=ROOT / 'build/talk-filter-refused-sign.png')
             assert get(a, 'said') == before and get(a, 'signs') == 1
 
+            # A sign that came up and went again while the tab was hidden is not reported when it comes back.
+            play(b, 1.2)
+            fake.mode = 'wait 1.2'
+            unshown = get(a, 'unshown')
+            before = get(b, 'said')
+            send(a, 'g', 'back soon')
+            while 'back soon' not in fake.requests:                 # on its way, and more than a second from coming back
+                a.wait_for_timeout(20)
+            a.evaluate('hide(true)')
+            until(b, 'n => Module.mine.said > n', before)
+            server.send_signal(signal.SIGUSR1)                      # the operator takes every sign down
+            until(b, 'Module.mine.signs === 0')
+            a.wait_for_timeout(4500)
+            a.evaluate('hide(false)')
+            until(a, 'Module.mine.signs === 0')
+            play(a, 5)
+            assert get(a, 'unshown') == unshown, 'a false note'
+            fake.mode = 'wait 0.12'
+            send(a, 'g', 'chest below')
+            until(b, 'Module.mine.signs === 1')
+            play(a, 1.2)
+
             # The program dies: lines go on, signs have to wait for it.
             judge.send_signal(signal.SIGKILL)
             judge.wait()
             a.wait_for_timeout(300)
             before = get(b, 'said')
             send(a, 't', 'still here')
-            b.wait_for_function('n => Module.mine.said > n', arg=before, timeout=1500)
-            a.wait_for_timeout(1200)
+            until(b, 'n => Module.mine.said > n', before)            # that it does not wait either is tested in room_test
+            play(a, 1.2)
             unshown = get(a, 'unshown')
             send(a, 'g', 'another text')
             told(a, unshown + 1)
@@ -138,7 +179,7 @@ def main():
             a.wait_for_timeout(1500)
             before = get(b, 'said')
             send(a, 'g', 'another text')
-            b.wait_for_function('n => Module.mine.said > n', arg=before, timeout=5000)
+            until(b, 'n => Module.mine.said > n', before)
             assert get(b, 'signs') == 1 and not errors, errors
             browser.close()
     finally:
@@ -146,7 +187,7 @@ def main():
             process.kill()
             process.wait()
         folder.cleanup()
-    print('The filter in the page passed: shown to others or not at all, the writer is told, stricter for signs, the hint, and the program dead and back')
+    print('The filter in the page passed: shown to others or not at all, the writer is told, stricter for signs, the hint, a hidden tab, and the program dead and back')
 
 
 if __name__ == '__main__':

@@ -296,7 +296,7 @@ def test_rate_limit():
         assert time.monotonic() < end + 3
     judged = [t for verdict, t in passed if verdict == PASS]
     gap = max(b - a for a, b in zip([begun] + judged, judged))
-    assert len(judged) >= 35 and gap < 2.5, (len(judged), gap)
+    assert len(judged) >= 35 and gap < 2.5 and refused < 200, (len(judged), gap, refused)
     assert int(Path(f.count).read_text().split()[1]) - counted == allowed == len(judged), (allowed, len(judged))
     s.s.settimeout(5)
     fake.mode = 'normal'
