@@ -1,0 +1,201 @@
+# Words that nobody gets to say in the mine, whatever Google thinks of them.
+#
+# One word or phrase per line, plain letters and digits. Lines that start with #
+# are comments. A word matches a whole word of a message, also when it is
+# disguised: PoRn, p0rn, pooorn, p*rn, p.o.r.n, p o r n. A space in a phrase also
+# matches a dash or a point. word* matches longer words that begin like this,
+# *word* any word that has it inside.
+#
+# This is a short list of obvious cases, also for the time when Google does not
+# answer. Mild swearing is left out on purpose: damn, crap, shit, dracu, prost.
+# So is what has an innocent meaning here: hoe, dyke, chink, curve; in Romanian
+# cum (how), fag (beech), laba (paw), muia (to soak), cioara (crow), spic (ear of
+# wheat). And "raped": letters may be repeated, so "rapped" would match.
+# Romanian needs no diacritics, browsers take them off before sending.
+#
+# After a change: systemctl --user restart delve-talk-filter
+# The game server reads the file again when the program is back. Nobody has to
+# leave, and signs that stand already are looked at again.
+
+# ---- English: profanity and sexual ----
+*fuck*
+fuk
+fuker
+fukin
+fuking
+fcuk
+fck
+fcking
+fkn
+fvck
+phuck
+mofo
+cunt*
+kunt
+cock
+cocks
+cocksuck*
+dickhead*
+suck my dick
+my dick
+your dick
+pussy
+pussies
+pusy
+whore*
+slut*
+bitch*
+biatch
+asshole*
+arsehole*
+azzhole
+wanker*
+jerk off
+blowjob*
+blow job
+handjob*
+rimjob*
+deepthroat*
+gangbang*
+cumshot*
+jizz
+clit
+dildo*
+masturbat*
+porn
+porno*
+pornhub
+hentai
+milf
+anal
+send nudes
+onlyfans
+rape
+rapist*
+pedo
+pedos
+pedophil*
+paedophil*
+
+# ---- English: slurs and hate ----
+nigger*
+nigga
+niggas
+niggaz
+niggah
+faggot*
+fags
+kike
+kikes
+gook
+gooks
+coon
+coons
+wetback*
+beaner*
+paki
+pakis
+raghead*
+towelhead*
+tranny
+trannies
+shemale*
+retard
+retards
+retarded
+heil hitler
+sieg heil
+white power
+gas the jews
+kill the jews
+kill all jews
+death to jews
+
+# ---- English: telling somebody to hurt themselves ----
+kys
+kill yourself
+kill urself
+kill your self
+killyourself
+hang yourself
+neck yourself
+slit your wrists
+
+# ---- Romanian: profanity and sexual ----
+pula
+pule
+pulii
+pulele
+pulelor
+pwla
+pizd*
+pisda
+pzda
+muie
+muist*
+fut
+futu
+futut*
+fute
+futem
+futeti
+futai
+futaiul
+futere
+futangiu
+futator*
+curva
+curvei
+curvele
+curvelor
+curvo
+curvar
+curvari
+curvarule
+curvarie
+curvistina
+cvrva
+kurwa
+tarfa
+tarfe
+tarfelor
+curul
+in cur
+gaoaza
+gaoz
+gaozar*
+labagiu*
+labagii
+suge o
+sugeo
+sloboz
+te violez
+pedofil*
+mortii ma tii
+mortii matii
+mortii mati
+fmm
+
+# ---- Romanian: slurs and hate ----
+poponar*
+bulangiu*
+bulangii
+homalau*
+jidan*
+bozgor*
+puradel*
+cioroi
+retardat*
+moarte evreilor
+
+# ---- Romanian: telling somebody to hurt themselves ----
+sinucide te
+sinucidete
+spanzura te
+taie ti venele
+
+# ---- links ----
+http*
+www
+discord gg
+bit ly

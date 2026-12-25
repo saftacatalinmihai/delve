@@ -144,6 +144,18 @@ $(OBJ)/pic/%.o: $(VENDOR)/%.c
 server: $(BUILD)/delve-server
 $(BUILD)/delve-server: server/server.c $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST server/server.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-rpath,'$$ORIGIN' -o $@.tmp -lraylib -lpthread -lm -lzstd -lz && mv $@.tmp $@
+$(BUILD)/talk-words.txt: server/talk-words.txt | $(BUILD)
+	cp $< $@
+# Judges chat and signs for the server (--talk-filter), with Google's help. Needs libcurl's headers.
+.PHONY: talk-filter test-talk-filter
+talk-filter: $(BUILD)/talk-filter
+$(BUILD)/talk-filter: server/talk_filter.c server/talk_filter.h $(BUILD)/talk-words.txt
+	$(CC) -std=gnu99 $(WARN_CFLAGS) -O2 -Wsign-compare $< -o $@.tmp -lcurl -lm && mv $@.tmp $@
+$(BUILD)/talk_filter_test: tests/talk_filter_test.c server/talk_filter.c server/talk_filter.h server/talk-words.txt | $(BUILD)
+	$(CC) -std=gnu99 $(WARN_CFLAGS) -fsanitize=address,undefined $< -o $@ -lcurl -lm
+test-talk-filter: $(BUILD)/talk_filter_test talk-filter
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/talk_filter_test
+	python3 tests/talk_filter_test.py
 room: $(BUILD)/room.so
 $(BUILD)/room.so: $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -fPIC -shared -DMS_LOOPBACK_HOST server/room.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-z,defs -o $@.tmp -lraylib -lpthread -lm -lzstd && mv $@.tmp $@
