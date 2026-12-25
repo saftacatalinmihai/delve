@@ -10,6 +10,7 @@ static MsStream browser_stream;
 static uint8 browser_inbox[WIRE_MESSAGE_MAX];
 static WireState browser_mine;
 static WireSelf browser_self;
+static Talk browser_talk;
 static Guest browser_own;
 static uint32 browser_ready;            /* a key has arrived */
 static uint32 browser_left;             /* the game must notice that the last mine is gone */
@@ -25,6 +26,7 @@ EMSCRIPTEN_KEEPALIVE void delve_web_reset(void)
     browser_ready = 0;
     browser_left = 1;
     memset(&browser_own, 0, sizeof browser_own);
+    memset(&browser_talk, 0, sizeof browser_talk);
     memset(&browser_sent, 0, sizeof browser_sent);
     browser_quiet = 0;
 }
@@ -33,6 +35,11 @@ EMSCRIPTEN_KEEPALIVE int delve_web_rx(uint32 length)
 {
     uint32 kind;
     if (!length || length > sizeof browser_inbox || (!browser_ready && browser_inbox[0] != WIRE_KEY)) return 0;
+    if (browser_inbox[0] == WIRE_TALK)
+    {
+        browser_bytes += length;
+        return wire_talk_read(&browser_talk, browser_inbox, length);
+    }
     kind = wire_receive(&browser_mine, &browser_self, &browser_own, browser_inbox, length);
     if (!kind) { browser_ready = 0; return 0; }
     if (kind == WIRE_KEY)
@@ -70,6 +77,7 @@ void ms_poll(MsStream *s, double now)
             memcpy(s->latest.surface_y, browser_mine.surface_y, sizeof s->latest.surface_y);
             memcpy(s->latest.tiles, browser_mine.tiles, sizeof s->latest.tiles);
         }
+        s->latest.talk = browser_talk;
         s->stats.tick = browser_mine.tick;
         s->stats.slot = browser_self.slot;
         s->stats.snapshots++;

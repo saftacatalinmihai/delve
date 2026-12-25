@@ -26,6 +26,7 @@ Sending every miner's position to every player grows with the square of the crow
 - The server and every browser hold the same `WireState` (`src/wire.h`): the whole world and every miner in it. All of them step it with the same movement code (`src/motion.h`) from the same button changes.
 - A snapshot carries only what that prediction could not know: buttons that changed, tiles dug, hits, new arrows. An adaptive range coder packs it close to its information content, about 2 bits per miner. It is encoded once, and the same bytes go to every client.
 - Each client also gets a few private bytes: the exact floats of its own miner, for prediction.
+- Chat and signs travel in messages of their own (`WIRE_TALK`), only when something changed, and at most 20 changes a second for the whole room.
 - Two bytes per snapshot check that both sides still agree. If they ever do not, the browser reconnects and gets a **key**: the whole state, 20 to 40 KB. So does anyone who joins, falls far behind, or changes floor.
 
 This only works if x86-64 and WebAssembly compute the same bits. `src/motion.h` and `src/wire.h` therefore use only `+ - * /`, `sqrtf`, comparisons and `floorf`/`ceilf`/`fabsf`, and everything is built with `-ffp-contract=off`. Never use `-ffast-math`, `sinf` or `expf` there.
@@ -38,6 +39,7 @@ Pass `--save /path/to/world.marshal` (and optionally `--save-interval 5.0`, rang
 
 - **Durable (`world.marshal`):** Uses Delve's existing self-describing Marshal v4 layout (`SAVE_VERSION = 4`), validated by `save_bind`, 64-bit FNV-1a `snapshot_checksum`, and semantic world invariants before binding. Preserves mined and placed terrain (`tiles`, `surface_y`), floor (`floor`, `portal_x`, `portal_y`, `run_seed`, `rng_state`), shared inventory (`inventory`, `gold`, `tonics`), shared upgrades and progression (`gear`, `level`, `xp`, `seals`, `wardens`, `kills`, `run_time`), live enemies (including the Hollow Warden), and ground pickups.
 - **Durable, but worth no more than a walk (`world.marshal.players`):** Where each player left their miner: position, health, facing, tool in hand, the seed and floor it was on, and when. See [Players who come back](#players-who-come-back).
+- **Durable (`world.marshal.signs`):** what is written on signs, for the current floor. Written after the world whenever a sign changed. A missing, damaged or outdated file means no signs; it never keeps the mine from opening. Chat lines are never stored or logged.
 - **Transient (memory only):** Guest IDs, WebSocket sessions, command inputs, the shared wire state, bolts, and particles are never persisted. After any restart, `active_sessions == 0`, no ghost guests exist, and new players spawn cleanly into the preserved mine.
 - **In the player's browser (`localStorage`):** the explored part of the map, for the last floor visited.
 - **Lost by a refresh:** the weapon in hand (back to the blade) and the settings (sound, zoom). They only ever lived in the page.
@@ -116,6 +118,7 @@ LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
 - End-to-end persistence, restart, SIGKILL/interrupted-write, corruption-recovery, fail-closed, and carry-forward migration test: `uv run --with playwright python tests/persistence_test.py`
 - Cross-origin HTTPS blog preview verification: run `build/https-blog.py` + `uv run --with playwright python build/blog-test.py`
 - Players who come back, in a real browser (refresh, reopened, server restarted or killed, second profile, two tabs, inside another host's page), from the root of the repo: `LD_LIBRARY_PATH=build/sdk/src xvfb-run -a uv run --with playwright==1.63.0 python tests/return_test.py firefox`. For `chromium` and `webkit` without `xvfb-run -a`. Another Playwright looks for other builds of Firefox and WebKit than those installed.
+- Chat and signs between a desktop and a phone, with a server restart: `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright python tests/talk_test.py`
 - Entry, rate limits, silent clients, hostile requests and cookies, and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
 - A crowd over real WebSockets, against a disposable local gateway only: `make build/crowd`, then `build/crowd PORT MINERS SECONDS`
 - What a crowd costs without sockets, with every snapshot decoded and compared: `make build/bench_wire`, then `build/bench_wire 1000 crowd human 20`

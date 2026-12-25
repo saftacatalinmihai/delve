@@ -29,14 +29,15 @@
 #define WIRE_KEY_MAX      (768u * 1024u)
 #define WIRE_ROCK_MAX     (256u * 1024u)
 #define WIRE_SELF_MAX     96u
-#define WIRE_COMMAND_MAX  32u
+#define WIRE_COMMAND_MAX  104u
 #define WIRE_EDITS_MAX    4096u         /* per tick; more is sent as a key */
 #define WIRE_BODIES       (ENEMY_MAX + PICKUP_MAX + 128u)
 #define WIRE_TURN         6.28318530718f
 
 /* A message to a browser: kind, length of the private part, the private part,
-   then bytes that are the same for everybody. */
-enum { WIRE_KEY = 1, WIRE_SNAPSHOT = 2 };
+   then bytes that are the same for everybody. Talk is not part of the shared
+   state: it comes in messages of its own, after the snapshot of its tick. */
+enum { WIRE_KEY = 1, WIRE_SNAPSHOT = 2, WIRE_TALK = 3 };
 #define WIRE_MESSAGE_MAX (2u + WIRE_SELF_MAX + WIRE_KEY_MAX)
 
 /* ---- binary adaptive range coder (LZMA style, two adaptation rates) ---- */
@@ -1408,7 +1409,7 @@ static uint32 wire_receive(WireState *w, WireSelf *self, Guest *own, const uint8
 
 /* ---- commands, browser to server ----
    Sent when something changed, and ten times a second to say "still so". */
-enum { CMD_BUTTONS = 1, CMD_SPEED = 2, CMD_AIM = 4, CMD_ITEM = 8, CMD_JUMP = 16, CMD_ACTION = 32 };
+enum { CMD_BUTTONS = 1, CMD_SPEED = 2, CMD_AIM = 4, CMD_ITEM = 8, CMD_JUMP = 16, CMD_ACTION = 32, CMD_SAY = 64 };
 
 static uint16 wire_aim(float v) { return (uint16)clamp_int32(wire_round(v * 64.0f), 0, 65535); }
 
@@ -1427,6 +1428,7 @@ static uint32 wire_command_changes(const Command *sent, const Command *c)
     if (c->slot != sent->slot || c->weapon != sent->weapon) mask |= CMD_ITEM;
     if (c->jump != sent->jump) mask |= CMD_JUMP;
     if (c->action_tick != sent->action_tick) mask |= CMD_ACTION;
+    if (c->say_tick != sent->say_tick) mask |= CMD_SAY;
     return mask;
 }
 
@@ -1449,6 +1451,15 @@ static uint32 wire_command_write(uint8 *out, Command *sent, const Command *c)
         p = wire_varint(p, c->sequence - c->action_tick);
         *p++ = (uint8)(c->actions | c->recipe << 4);
     }
+    if (mask & CMD_SAY)
+    {
+        uint32 length = 0;
+        while (length < SAY_MAX && c->say[length]) length++;
+        p = wire_varint(p, c->sequence - c->say_tick);
+        *p++ = c->say_kind;
+        *p++ = (uint8)length;
+        p = wire_put(p, c->say, length);
+    }
     *sent = *c;
     return (uint32)(p - out);
 }
@@ -1458,7 +1469,7 @@ static uint32 wire_command_write(uint8 *out, Command *sent, const Command *c)
 static int wire_command_due(const Command *sent, const Command *c, uint32 quiet)
 {
     uint32 changes = wire_command_changes(sent, c);
-    if (changes & (CMD_BUTTONS | CMD_ITEM | CMD_JUMP | CMD_ACTION)) return 1;
+    if (changes & (CMD_BUTTONS | CMD_ITEM | CMD_JUMP | CMD_ACTION | CMD_SAY)) return 1;
     if ((changes & CMD_SPEED) && quiet >= 2u) return 1;
     if ((changes & CMD_AIM) && (c->use || c->place) && quiet >= 2u) return 1;
     return quiet >= 5u;
@@ -1470,7 +1481,7 @@ static int wire_command_read(Command *c, const uint8 *in, uint32 length)
     const uint8 *p = in + 1, *end = in + length;
     uint32 ahead;
     uint8 byte = 0;
-    if (length < 2u || in[0] > 63u || !wire_varint_take(&p, end, &ahead)) return 0;
+    if (length < 2u || in[0] > 127u || !wire_varint_take(&p, end, &ahead)) return 0;
     c->sequence += ahead;
     if (in[0] & CMD_BUTTONS)
     {
@@ -1507,7 +1518,86 @@ static int wire_command_read(Command *c, const uint8 *in, uint32 length)
         c->actions = byte & 15u;
         c->recipe = byte >> 4;
     }
+    if (in[0] & CMD_SAY)
+    {
+        if (!wire_varint_take(&p, end, &ahead) || ahead > c->sequence || !wire_take(&p, end, &c->say_kind, 1) ||
+            !wire_take(&p, end, &byte, 1) || byte > SAY_MAX) return 0;
+        c->say_tick = c->sequence - ahead;
+        memset(c->say, 0, sizeof c->say);
+        if (!wire_take(&p, end, c->say, byte)) return 0;
+    }
     return p == end;
+}
+
+/* ---- talk ----
+   What changed after serial told, for everybody who has heard that much. told
+   zero is a newcomer, who gets the signs but not what was said before. */
+#define WIRE_TALK_MAX (8u + TALK_LINES * (9u + SAY_MAX) + TALK_SIGNS * (11u + SAY_MAX))
+
+static uint32 wire_talk_write(uint8 *out, const Talk *t, uint32 told)
+{
+    uint8 *p = out;
+    uint32 i, length;
+    *p++ = WIRE_TALK;
+    *p++ = 0;                       /* no private part */
+    *p++ = !told;
+    p = wire_varint(p, t->serial);
+    for (i = 0; i < TALK_LINES && told; i++)
+    {
+        const TalkLine *line = &t->lines[i];
+        if (line->serial <= told) continue;
+        length = (uint32)strlen(line->text);
+        *p++ = (uint8)i;
+        p = wire_varint(p, line->serial);
+        p = wire_put(p, &line->slot, 2);
+        *p++ = (uint8)length;
+        p = wire_put(p, line->text, length);
+    }
+    for (i = 0; i < TALK_SIGNS; i++)
+    {
+        const TalkSign *s = &t->signs[i];
+        if (s->serial <= told) continue;
+        length = (uint32)strlen(s->text);
+        *p++ = (uint8)(TALK_LINES + i);
+        p = wire_varint(p, s->serial);
+        p = wire_put(p, &s->x, 2);
+        p = wire_put(p, &s->y, 2);
+        *p++ = (uint8)length;
+        p = wire_put(p, s->text, length);
+    }
+    return (uint32)(p - out);
+}
+
+static int wire_talk_read(Talk *t, const uint8 *in, uint32 length)
+{
+    const uint8 *p = in + 3, *end = in + length;
+    uint32 serial, said = 0, i;
+    uint8 index, size;
+    if (length < 4u || in[0] != WIRE_TALK || in[1]) return 0;
+    if (in[2]) memset(t, 0, sizeof *t);
+    if (!wire_varint_take(&p, end, &t->serial)) return 0;
+    while (p < end)
+    {
+        if (!wire_take(&p, end, &index, 1) || index >= TALK_LINES + TALK_SIGNS || !wire_varint_take(&p, end, &serial)) return 0;
+        if (index < TALK_LINES)
+        {
+            TalkLine *line = &t->lines[index];
+            memset(line, 0, sizeof *line);
+            line->serial = serial;
+            if (!wire_take(&p, end, &line->slot, 2) || !wire_take(&p, end, &size, 1) || size > SAY_MAX || !wire_take(&p, end, line->text, size)) return 0;
+        }
+        else
+        {
+            TalkSign *s = &t->signs[index - TALK_LINES];
+            memset(s, 0, sizeof *s);
+            s->serial = serial;
+            if (!wire_take(&p, end, &s->x, 2) || !wire_take(&p, end, &s->y, 2) || !wire_take(&p, end, &size, 1) || size > SAY_MAX || !wire_take(&p, end, s->text, size)) return 0;
+        }
+    }
+    /* The ring's end follows from its newest line. Before it wraps, unused places count as older. */
+    for (serial = 0, i = 0; i < TALK_LINES; i++) if (t->lines[i].serial > serial) { serial = t->lines[i].serial; said = i + 1u + TALK_LINES; }
+    t->said = said;
+    return talk_valid(t);
 }
 
 /* ---- the shared state as the game's frame ----

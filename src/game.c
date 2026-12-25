@@ -257,7 +257,7 @@ typedef struct {
     float music_volume, sfx_volume;
     int32 mute;
     float save_interval;
-    int32 predict_moves, smooth_guests, player_tags;
+    int32 predict_moves, smooth_guests, player_tags, show_chat;
 } GameConfig;
 
 typedef enum {
@@ -303,6 +303,7 @@ static const ConfigField CONFIG_FIELDS[] = {
     { "predict_moves", CONFIG_BOOLEAN, CONFIG_AT(predict_moves), { 1 }, 0, 1, "Predict local movement while connected to a host" },
     { "smooth_guests", CONFIG_BOOLEAN, CONFIG_AT(smooth_guests), { 1 }, 0, 1, "Interpolate other players on a guest" },
     { "player_tags", CONFIG_BOOLEAN, CONFIG_AT(player_tags), { 1 }, 0, 1, "Show player numbers above other miners" },
+    { "show_chat", CONFIG_BOOLEAN, CONFIG_AT(show_chat), { 1 }, 0, 1, "Show what players say" },
     { "music_volume",      CONFIG_REAL32,  CONFIG_AT(music_volume),      { 0.63f },              0.0f,   1.0f, "Score volume" },
     { "sfx_volume",        CONFIG_REAL32,  CONFIG_AT(sfx_volume),        { 0.78f },              0.0f,   1.0f, "Sound effect volume" },
     { "mute",              CONFIG_BOOLEAN, CONFIG_AT(mute),              { 0.0f },               0.0f,   1.0f, "Mute both channels (V)" },
@@ -699,6 +700,8 @@ typedef struct {
 } Tool;
 
 #include "motion.h"
+#define DELVE_PLAYERS 1025u         /* slot 0 is the native host; browsers use the rest. LAN stops at MS_SLOTS */
+#include "talk.h"
 #include "multiplayer.h"
 
 #define SAVE_BUFFER_BYTES  (768u * 1024u)
@@ -767,6 +770,14 @@ typedef struct {
     uint32 seen_items[TK_COUNT];
     float mode_time, floor_time;
     struct { uint8 item; uint32 count; float time; } gains[4];
+
+    Talk talk;                   /* the host's own, or a copy of it */
+    uint32 heard;                /* its serial when talk_update last looked */
+    float line_left[TALK_LINES]; /* seconds a line still shows */
+    uint32 line_who[TALK_LINES]; /* the guest id that said it: slots are used again */
+    uint8 talk_open, talk_released;              /* TALK_* being typed; the key that opened it is up again */
+    char talk_text[SAY_MAX + 1u];
+    uint32 signs_saved;          /* signs_serial of what is on disk */
 
     /* GPU art: baked by art_bake, again after every hot reload so art edits show live */
     uint8     art_ready;
@@ -1274,6 +1285,7 @@ static void floor_enter(GameState *game, const GameConfig *config)
 {
     int32 x, y;
     world_generate(game, config);
+    signs_clear(&game->talk);
     if (network_active(game))
     {
         uint32 slot;
@@ -1358,6 +1370,9 @@ static void game_state_init(GameState *game, const GameConfig *config)
     game->cosmetic_rng = 1234567;
     game->predicting = 0;
     memset(&game->net, 0, sizeof game->net);
+    memset(&game->talk, 0, sizeof game->talk);
+    game->talk.serial = game->heard = 1u;
+    game->signs_saved = 0u;
     game->magic = GAME_MAGIC;
     game->layout_size = (uint32)sizeof(GameState);
     game->ensured_config = NULL;
@@ -3556,6 +3571,7 @@ static Rectangle view_button(int i,int w,int h)
 }
 
 #define TB_SLOT0  16u        /* TB_SLOT0 << slot */
+#define TB_TALK   65536u
 
 typedef struct {
     float   scale;
@@ -3613,6 +3629,33 @@ static Rectangle hotbar_slot_rect(uint32 slot, int screen_width, int screen_heig
     }
     x = (float)screen_width * 0.5f - (slot_size + gap) * (float)HOTBAR_COUNT * 0.5f;
     return rectangle_make(x + (float)slot * (slot_size + gap), y, slot_size, slot_size);
+}
+
+/* Where the number of players is shown. */
+static Vector2 network_plaque_at(int w, int h, int touch_mode)
+{
+    int compact = w < 840 || h < 540;
+    float y = compact ? 69 : 103;
+    if (touch_mode && w < 680) y = w < 500 ? 172 : 119;
+    return vector2_make(compact ? 8 : 18, y);
+}
+
+/* Opens the text field. */
+static Rectangle talk_button(int w, int h)
+{
+    /* Right of Map, Mute and the notes, or on narrow landscape screens right of the party's size. */
+    if (w >= 500 && w < 680) return rectangle_make(200,119,48,44);
+    return rectangle_make(152,w < 500 ? 196 : w < 840 || h < 540 ? 93 : 127,48,44);
+}
+
+/* Lines of players out of sight: clear of the buttons, the left thumb and gains_draw. */
+static Vector2 talk_list_at(int w, int h, int touch_mode)
+{
+    Vector2 at = network_plaque_at(w,h,touch_mode);
+    if (!touch_mode) return vector2_make(at.x,w < 840 || h < 540 ? 170 : 230);
+    if (w < 500) return vector2_make(8,246);
+    if (w < 680) return vector2_make(256,122);
+    return w < 840 || h < 540 ? vector2_make(208,72) : vector2_make(18,178);
 }
 
 typedef struct {
@@ -3745,6 +3788,7 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
         /* buttons are a little larger than they look, so thumbs don't slip off */
         if (Vector2Distance(start, layout.jump) < layout.jump_radius * 1.2f) hit = TB_JUMP;
         else if (Vector2Distance(start, layout.place) < layout.place_radius * 1.25f) hit = TB_PLACE;
+        else if (CheckCollisionPointRec(start, talk_button(screen_width, screen_height))) hit = TB_TALK;
         for (slot = 0; slot < HOTBAR_COUNT && hit == 0u; slot++)
         {
             if (CheckCollisionPointRec(start, hotbar_slot_rect(slot, screen_width, screen_height, 1))) hit = TB_SLOT0 << slot;
@@ -3839,6 +3883,12 @@ static void touch_controls_draw(const GameState *game, const GameConfig *config,
     }
     DrawTriangle(vector2_make(layout.jump.x, layout.jump.y - r * 1.1f), vector2_make(layout.jump.x - r * 1.1f, layout.jump.y + r * 0.7f),
                  vector2_make(layout.jump.x + r * 1.1f, layout.jump.y + r * 0.7f), arrow);
+    {
+        Rectangle box = talk_button(screen_width,screen_height);
+        int pressed = (game->touch_held & TB_TALK) != 0;
+        DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
+        mrui_draw_centered_text(network_active(game) ? "Chat" : "Sign",box.x+box.width*.5f,box.y+box.height*.5f,12,WHITE);
+    }
     /* place: a block with a plus */
     item_icon_draw(game, HOTBAR_ITEMS[game->run->hotbar_index], layout.place.x - r * 0.9f, layout.place.y - r * 0.9f, r * 1.8f, game->run->touch_place ? 1.0f : 0.45f);
     mrui_draw_centered_text(game->run->touch_place ? "PLACING" : "PLACE", layout.place.x, layout.place.y + layout.place_radius + 9.0f * layout.scale,
@@ -3875,7 +3925,7 @@ static const char *const GROUP_VIEW[]   = { "light_radius", "lighting", "sky_col
 static const char *const GROUP_AUDIO[] = { "music_volume", "sfx_volume", "mute" };
 
 enum { GROUP_INDEX_PLAYER, GROUP_INDEX_WORLD, GROUP_INDEX_ENEMY, GROUP_INDEX_VIEW, GROUP_INDEX_NETWORK, GROUP_INDEX_AUDIO };
-static const char *const GROUP_NETWORK[] = { "predict_moves", "smooth_guests", "player_tags", "show_debug" };
+static const char *const GROUP_NETWORK[] = { "predict_moves", "smooth_guests", "player_tags", "show_chat", "show_debug" };
 
 static const MarshalUiContextGroup APP_GROUPS[] = {
     { "PLAYER", GROUP_PLAYER, ARRAY_COUNT(GROUP_PLAYER) },
@@ -4474,6 +4524,23 @@ static void save_frame_close(GameState *game)
     game->run->frame_open = 0;
 }
 
+static void game_signs_write(GameState *game)
+{
+    char path[512], temporary_path[520];
+    uint32 serial = signs_serial(&game->talk);
+    SignsFile kept;
+    FILE *file;
+    int ok;
+    if (serial == game->signs_saved) return;
+    signs_pack(&kept, &game->talk, game->run->run_seed, game->run->floor);
+    save_path_make(path, sizeof(path), SAVE_FILE, ".signs");
+    save_path_make(temporary_path, sizeof(temporary_path), SAVE_FILE, ".signs.tmp");
+    file = fopen(temporary_path, "wb");
+    ok = (file != NULL) && fwrite(&kept, sizeof kept, 1, file) == 1;
+    if (file != NULL) ok = (fclose(file) == 0) && ok;
+    if (ok && rename(temporary_path, path) == 0) game->signs_saved = serial;
+}
+
 /* Desktop: the save is the mapped file, so nothing is copied to save it. Every
    save_interval this hints the kernel to write dirty pages, and hands a copy to
    the host's snapshot thread, which writes SNAPSHOT_FILE atomically: the
@@ -4483,6 +4550,7 @@ static void save_frame_close(GameState *game)
 static void game_save_write(GameState *game, AppState *state, int finish)
 {
     double start = GetTime();
+    game_signs_write(game);
 #if !defined(__EMSCRIPTEN__)
     char path[512];
     if (game->save_bytes == NULL) return;
@@ -4655,6 +4723,7 @@ static void run_create(GameState *game, const GameConfig *config)
 #if defined(__EMSCRIPTEN__)
 #include "browser_stream.h"
 #endif
+#include "talk.c"
 #include "multiplayer.c"
 
 static GameState *game_state_from_app(AppState *state)
@@ -4737,7 +4806,14 @@ void app_frame(AppState *state)
             mrui_set_status(&state->ui, TextFormat("Recovered run from the last snapshot: floor %u, %u gold", game->run->floor, game->run->gold));
         else if (source == SAVE_SOURCE_LIVE)
             mrui_set_status(&state->ui, TextFormat("Continuing run: floor %u, %u gold", game->run->floor, game->run->gold));
-        else
+        if (source != SAVE_SOURCE_NONE)
+        {
+            char path[512];
+            save_path_make(path, sizeof(path), SAVE_FILE, ".signs");
+            signs_read(&game->talk, path, game->run->run_seed, game->run->floor);
+            game->signs_saved = signs_serial(&game->talk);
+        }
+        else if (!state->server)
         {
             run_create(game, &config);
             if (had_game) mrui_set_status(&state->ui, "Game state layout changed: new run");
@@ -4794,6 +4870,7 @@ void app_frame(AppState *state)
         }, game->net.frame.guests[game->net.local].id, game->net.count, game->run->run_seed,
            game->run->seals, game->run->gear, game->net.frame.guests[game->net.local].body.x,
            game->net.frame.guests[game->net.local].body.y, game->run->floor, game->run->kills, game->touch_mode);
+        EM_ASM({ Module.mine.said = $0; Module.mine.signs = $1; }, game->talk.serial, talk_sign_count(&game->talk));
 #endif
         if (now-game->net.rate_time >= 1)
         {
@@ -4857,7 +4934,11 @@ void app_frame(AppState *state)
 
     /* ---- keys ---- */
     int clicked = game->touch_mode ? touch.any_new_touch : web_press || IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-    int was_modal = game->title || game->forge_open || game->run->show_help;
+#if defined(__EMSCRIPTEN__)
+    talk_web_update(game, game->touch_mode && !game->title && !game->forge_open && !game->run->show_help && game->run->mode == GM_PLAYING,
+                    talk_button(screen_width, screen_height), screen_width, screen_height);
+#endif
+    int was_modal = game->title || game->talk_open || game->forge_open || game->run->show_help;
     if (game->title)
     {
         if (clicked || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))
@@ -4868,6 +4949,7 @@ void app_frame(AppState *state)
             state->ui.status_timer = 0;
         }
     }
+    else if (game->talk_open) talk_type(game);
     else if (!ui_busy && !ui_typing && game->run->mode == GM_PLAYING)
     {
         if (IsKeyPressed(KEY_ESCAPE))
@@ -4884,10 +4966,12 @@ void app_frame(AppState *state)
         }
         else if (game->forge_open)
             forge_input(game,screen_width,screen_height,clicked ? press_at : mouse,clicked);
+        else if (!game->run->show_help && network_active(game) && IsKeyPressed(KEY_T)) talk_open(game, TALK_SAY);
+        else if (!game->run->show_help && IsKeyPressed(KEY_G)) talk_open(game, TALK_SIGN);
         else if (IsKeyPressed(KEY_H) || (touch.pressed & TB_NOTES) || (game->run->show_help && clicked)) game->run->show_help = !game->run->show_help;
         else if (IsKeyPressed(KEY_M) || (touch.pressed & TB_MAP)) game->show_map = !game->show_map;
     }
-    int paused = was_modal || game->title || game->forge_open || game->run->show_help;
+    int paused = was_modal || game->title || game->talk_open || game->forge_open || game->run->show_help;
     if (paused) game->wait_release = 1;
     else if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !touch.aiming && !(touch.held & TB_MINE)) game->wait_release = 0;
     if (!ui_typing && !paused && !ui_busy)
@@ -5020,6 +5104,8 @@ void app_frame(AppState *state)
         enemy_array_update(game, &config, dt);
         pickup_array_update(game, &config, dt);
     }
+    if (!state->stream) signs_update(game);
+    talk_update(game, fminf(GetFrameTime(), 0.1f));
     particle_array_update(game, dt);
     scarf_update(game, dt, time);
     game->shake = fmaxf(0.0f, game->shake - dt * 2.5f);
@@ -5115,6 +5201,7 @@ void app_frame(AppState *state)
 
     BeginMode2D(view);
     world_draw(game, view_x0, view_y0, view_x1, view_y1, time);
+    signs_draw(game, view_x0, view_y0, view_x1, view_y1);
     pickup_array_draw(game, time);
     enemy_array_draw(game, time);
     if (state->stream) network_draw_players(game,&config,time);
@@ -5215,15 +5302,21 @@ void app_frame(AppState *state)
                   IsKeyPressed(KEY_TAB) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
     if (game->stick_enemy >= 0 && (uint32)game->stick_enemy < game->run->enemy_count && game->run->mode == GM_PLAYING)
         combat_marker_draw(&game->enemies[game->stick_enemy],view);
+    if (!game->title && !game->forge_open && !game->run->show_help && game->run->mode == GM_PLAYING)
+        talk_draw(game, &config, view, screen_width, screen_height,
+                  talk_list_at(screen_width, screen_height, game->touch_mode));
     if (!tuning) hud_draw(game, &config, view, screen_width, screen_height, time, touch.dig, touch.move, stick_mining);
     if (state->stream && !tuning && !game->forge_open && !game->run->show_help)
     {
-        int compact = screen_width < 840 || screen_height < 540;
-        int x = compact ? 8 : 18, y = compact ? 69 : 103;
-        if (game->touch_mode && screen_width < 680) y = screen_width < 500 ? 172 : 119;
+        Vector2 at = network_plaque_at(screen_width,screen_height,game->touch_mode);
+        int x = (int)at.x, y = (int)at.y;
         plaque(x,y,128,20,BORDER);
+        if (!game->touch_mode) text_shadow_draw("T  Talk    G  Sign",x+138,y+4,14,IVORY);
         mrui_draw_centered_text(TextFormat("P%u   /   %u ONLINE",game->net.local+!!game->net.frame.guests[0].id,game->net.count),x+64,y+10,12,MINT);
     }
+#if !defined(__EMSCRIPTEN__)
+    if (game->talk_open) talk_field_draw(game, screen_width, screen_height, time);
+#endif
     if (config.show_debug)
         DrawText(TextFormat("%d fps   save %.2f ms, %u KB every %.1f s", GetFPS(), game->save_milliseconds, (uint32)(game->save_size / 1024u), config.save_interval),
                  12, screen_height - 22, 10, RAYWHITE);

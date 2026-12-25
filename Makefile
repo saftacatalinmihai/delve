@@ -49,7 +49,7 @@ $(OBJ)/host.o: $(STREAM)/marshal_stream.h src/host.c src/game_hot_api.h $(VENDOR
 	$(CC) $(HOST_CFLAGS) -c src/host.c -o $@
 
 # Write to .tmp then rename, so the host never dlopens a half-written file.
-$(GAME_SO): $(STREAM)/marshal_stream.h src/multiplayer.h src/multiplayer.c src/motion.h src/game.c src/interface.h src/sky.h src/sound.h src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
+$(GAME_SO): $(STREAM)/marshal_stream.h src/multiplayer.h src/multiplayer.c src/talk.h src/talk.c src/motion.h src/game.c src/interface.h src/sky.h src/sound.h src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -fPIC -shared src/game.c -o $(GAME_SO).tmp -lm && mv $(GAME_SO).tmp $(GAME_SO)
 
 $(OBJ)/%.o: $(VENDOR)/%.c | $(OBJ)
@@ -87,7 +87,7 @@ WEB_LDFLAGS   := -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728
 
 web: $(WEB)/index.html
 
-GAME_SRC := src/game.c src/game_hot_api.h src/motion.h src/multiplayer.c src/multiplayer.h src/sky.h src/sound.h src/interface.h $(STREAM)/marshal_stream.h
+GAME_SRC := src/game.c src/game_hot_api.h src/motion.h src/multiplayer.c src/multiplayer.h src/talk.c src/talk.h src/sky.h src/sound.h src/interface.h $(STREAM)/marshal_stream.h
 
 $(WEB)/index.html: src/browser_stream.h src/wire.h src/web_main.c $(GAME_SRC) $(VENDOR)/marshal_raylib_ui.h web/shell.html $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB)
 	$(EMCC) -std=gnu99 $(WEB_CFLAGS) -w -isystem $(VENDOR) -Isrc src/web_main.c src/game.c $(WEB_MARSHAL_OBJS) $(WEB_RAYLIB) $(WEB_LDFLAGS) -o $@

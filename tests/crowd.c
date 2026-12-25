@@ -175,6 +175,7 @@ static void work(uint32 worker, uint32 workers, int port, uint32 miners, const c
                     if ((f[0] & 15u) == 9u) { speak(r, m, 10, p, size); continue; }
                     if ((f[0] & 15u) == 8u) { lose(r, m, "goodbye"); break; }
                     if (size < 2u) { lose(r, m, "short message"); break; }
+                    if (p[0] == WIRE_TALK) continue;
                     if (verifies)
                     {
                         Guest own;
