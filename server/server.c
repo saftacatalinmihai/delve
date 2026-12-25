@@ -50,7 +50,7 @@ enum { CONN_FREE, CONN_REQUEST, CONN_REPLY, CONN_PLAYER, CONN_CLOSING };
 typedef struct {
     uint8 address[16];
     double seen;
-    float joins, requests;                 /* tokens */
+    float joins, requests, orders;         /* tokens; orders: chat and signs */
     uint32 players, visits;                /* playing; still taking an answer */
     uint8 used;
 } Network;
@@ -78,8 +78,8 @@ typedef struct { uint32 at, count; uint32 v[SERVER_SAMPLES]; } Samples;
 static struct {
     /* settings */
     const char *bind, *html, *save, *upstream, *stats_path, *talk_filter, *talk_words, *origins[16], *ancestors[16];
-    uint32 origin_count, ancestor_count, port, max_per_network, join_burst, all_join_burst, request_burst;
-    double join_rate, all_join_rate, request_rate, save_interval;
+    uint32 origin_count, ancestor_count, port, max_per_network, join_burst, all_join_burst, request_burst, talk_burst;
+    double join_rate, all_join_rate, request_rate, talk_rate, save_interval;
     int trust_cf, peaceful, listen_fd;
     char protocol[32], export_protocol[48], own_origin[80], etag[24], security[1400];
     /* state */
@@ -93,7 +93,7 @@ static struct {
     /* what happened, for --stats */
     Samples step_us, share_us, send_us, late_us;
     uint64 bytes_out, messages_out, keys_out, messages_in, bytes_in, joined;
-    uint64 invalid_inputs, timeouts, origin_rejects, rate_limited, network_rejects, full_rejects, host_timeouts;
+    uint64 invalid_inputs, timeouts, origin_rejects, rate_limited, network_rejects, full_rejects, host_timeouts, talk_rejects;
 } server;
 
 static Conn conns[SERVER_CONNS];
@@ -125,6 +125,14 @@ static float tokens_after(float tokens, double elapsed, double rate, uint32 burs
     return fminf((float)burst, tokens + (float)(fmax(0, elapsed) * rate));
 }
 
+static void network_refill(Network *n, double now)
+{
+    n->joins = tokens_after(n->joins, now - n->seen, server.join_rate, server.join_burst);
+    n->requests = tokens_after(n->requests, now - n->seen, server.request_rate, server.request_burst);
+    n->orders = tokens_after(n->orders, now - n->seen, server.talk_rate, server.talk_burst);
+    n->seen = now;
+}
+
 /* NULL if every place in the set belongs to somebody who is playing. */
 static Network *network_find(const uint8 *address, double now)
 {
@@ -137,9 +145,7 @@ static Network *network_find(const uint8 *address, double now)
     {
         if (set[i].used && !memcmp(set[i].address, address, 16))
         {
-            set[i].joins = tokens_after(set[i].joins, now - set[i].seen, server.join_rate, server.join_burst);
-            set[i].requests = tokens_after(set[i].requests, now - set[i].seen, server.request_rate, server.request_burst);
-            set[i].seen = now;
+            network_refill(&set[i], now);
             return &set[i];
         }
         if (set[i].players || set[i].visits) continue;
@@ -150,6 +156,7 @@ static Network *network_find(const uint8 *address, double now)
     oldest->seen = now;
     oldest->joins = (float)server.join_burst;
     oldest->requests = (float)server.request_burst;
+    oldest->orders = (float)server.talk_burst;
     oldest->players = oldest->visits = 0;
     oldest->used = 1;
     return oldest;
@@ -363,6 +370,23 @@ static void server_share(double now)
     sample(&server.send_us, server_now() - start);
 }
 
+/* What everybody hears counts for the address it comes from: all its players
+   together may say or write talk_burst things at once, and talk_rate a second
+   for good. Anything more never becomes an order, so it takes nothing from the
+   room's allowance, nor from what the filter may ask in a day. */
+static int player_command(Conn *c, const uint8 *data, uint32 size, double now)
+{
+    RoomSession *s = &sessions[c->guest];
+    const uint32 before = room_command_latest(s)->say_tick;
+    if (!room_command_bytes((unsigned)c->guest, data, size, now)) return 0;
+    if (room_command_latest(s)->say_tick == before) return 1;
+    network_refill(c->network, now);
+    if (token_take(&c->network->orders, server.talk_rate, server.talk_burst)) return 1;
+    s->queue[s->queued - 1u].say_tick = before;
+    server.talk_rejects++;
+    return 1;
+}
+
 /* One complete frame from a player. Returns zero if the connection is done with. */
 static int player_frame(Conn *c, uint32 opcode, const uint8 *data, uint32 size, double now)
 {
@@ -373,7 +397,7 @@ static int player_frame(Conn *c, uint32 opcode, const uint8 *data, uint32 size, 
         return 0;
     }
     if (c->second != (uint32)now) { c->second = (uint32)now; c->packets = 0; }
-    if (opcode == 2u && ++c->packets <= SERVER_PACKETS_MAX && room_command_bytes((unsigned)c->guest, data, size, now))
+    if (opcode == 2u && ++c->packets <= SERVER_PACKETS_MAX && player_command(c, data, size, now))
     {
         server.messages_in++;
         return 1;
@@ -1008,6 +1032,7 @@ static void stats_write(void)
     STAT("full_rejects", server.full_rejects);
     STAT("saves_written", s.saves_written);
     STAT("save_failures", s.save_failures);
+    STAT("talk_address_rejects", server.talk_rejects);
     STAT("talk_orders", gate.orders);
     STAT("talk_passed", gate.passed);
     STAT("talk_refused", gate.refused);
@@ -1074,6 +1099,7 @@ static void usage(void)
            "  --ws-rate R --ws-burst N                joins per second and address (0.25, 8)\n"
            "  --global-ws-rate R --global-ws-burst N  joins per second in total (2, 24)\n"
            "  --http-rate R --http-burst N            page requests per second and address (1, 20)\n"
+           "  --talk-rate R --talk-burst N            lines and signs per second and address (0.5, 12)\n"
            "  --save PATH            persistent Marshal v4 world, with PATH.prev as its backup\n"
            "  --save-interval S      seconds between checkpoints while someone plays (5)\n"
            "  --upstream IPv4:PORT   join a native Delve host instead of running the mine here\n"
@@ -1121,6 +1147,8 @@ int main(int argc, char **argv)
     server.all_join_burst = 24;
     server.request_rate = 1;
     server.request_burst = 20;
+    server.talk_rate = 0.5;
+    server.talk_burst = 12;
     server.save_interval = ROOM_DEFAULT_SAVE_INTERVAL;
     snprintf(server.protocol, sizeof server.protocol, "delve-%u", room_schema());
     snprintf(server.export_protocol, sizeof server.export_protocol, "delve-export-%u-%u", room_schema(), room_frame_size());
@@ -1147,6 +1175,8 @@ int main(int argc, char **argv)
         else if (!strcmp(name, "--global-ws-burst")) server.all_join_burst = (uint32)option_number(name, value, 0, 1e6);
         else if (!strcmp(name, "--http-rate")) server.request_rate = option_number(name, value, 0, 1e6);
         else if (!strcmp(name, "--http-burst")) server.request_burst = (uint32)option_number(name, value, 0, 1e6);
+        else if (!strcmp(name, "--talk-rate")) server.talk_rate = option_number(name, value, 0, 1e6);
+        else if (!strcmp(name, "--talk-burst")) server.talk_burst = (uint32)option_number(name, value, 0, 1e6);
         else if (!strcmp(name, "--save")) server.save = value && *value ? value : NULL;
         else if (!strcmp(name, "--save-interval")) server.save_interval = option_number(name, value, 0.1, 3600);
         else if (!strcmp(name, "--upstream")) server.upstream = value;
