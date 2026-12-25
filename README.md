@@ -70,6 +70,17 @@ schema also replicates XP, gear, projectiles, dash, and shared shrine progress.
   stream library, host API or network layout. Bump `DELVE_SCHEMA` on incompatible
   protocol changes.
 
+### Chat and signs
+
+A line has at most 60 characters and shows for a few seconds. A sign stays on its
+tile until somebody takes it away, digs out its ground, builds in its place or the
+party goes deeper. There are at most 64 per floor and 8 per miner; one more replaces
+the oldest. Everybody may change every sign. Text is plain ASCII, the letters the
+pixel font has: browsers take the accents off first. There is no word filter. A
+player may speak about once a second. `show_chat` (**NETWORK**) hides the lines.
+Signs also work alone. They are kept in a small file next to the run
+(`<save>.signs`), so the format of the run itself has not changed.
+
 ### Replication
 
 [Marshal Stream](lib/marshal_stream/README.md) builds as a separate C library.
@@ -165,7 +176,9 @@ lift your thumb between them.
 - **Release or center** the stick to stop. Turn it to change targets immediately.
   Direct taps still work. Toggle **PLACE** above MOVE to build with a
   hotbar item by tapping the world; the stick stays available for mining and combat.
-- **Map** and **Mute** are the two small buttons on the left.
+- **Map**, **Mute** and **?** (field notes: every control, and a pause) are the small buttons on the left.
+- **Chat** opens a text field. **Say** puts the line in a bubble over your miner,
+  **Place sign** leaves it at your feet.
 
 The live tuning UI (mouse and keyboard only) is hidden on touch screens,
 and settings aren't kept between visits in the browser.
@@ -186,8 +199,10 @@ and settings aren't kept between visits in the browser.
 | 1 to 4 | hotbar: torch, dirt, stone, plank |
 | Mouse wheel | zoom (written to `camera_zoom`) |
 | F5 | regenerate the current floor (after changing world settings) |
-| R | new run after death |
-| H | toggle the help panel |
+| R / Enter / click | new run after death |
+| T | talk to other players: the line hangs over your miner, or is listed at the left for those too far away to see you |
+| G | write on a sign at your feet; without text the sign there is taken away |
+| H / Esc | field notes: every control, and pauses a solo run (Esc also closes the forge) |
 
 ### Live tuning (Marshal UI)
 
@@ -288,9 +303,10 @@ src/game_hot_api.h  AppState: the only thing host and module share
 src/game.c          core game logic, helpers, config, data,
                     world generation, simulation, lighting, rendering, UI glue
 src/multiplayer.*   co-op session, simulation and prediction
+src/talk.*          chat lines and signs: rules, text field, drawing
 lib/marshal_stream/ standalone UDP replication and delta codec
 tests/multiplayer.c headless tests and capacity measurements
-src/interface.h     title, HUD, objective tracker and field forge
+src/interface.h     title, HUD, loot messages, objective pointer, forge, field notes and run summary
 src/sky.h           procedural parallax scenery and per-floor palettes
 src/sound.h         score, voice mixer and effects (desktop polling, Web Audio pull)
 vendor/marshal/     Marshal + marshal_raylib_ui.h, copied from ~/Workspace/unravel (088431c)

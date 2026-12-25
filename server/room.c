@@ -123,6 +123,8 @@ typedef struct {
     char            path[512];
     Remembered     *remembered;
     uint32          remembered_count;    /* zero: nothing new to write */
+    SignsFile       signs;
+    int             signs_new;
 } RoomSaver;
 
 static GameState room;
@@ -147,6 +149,10 @@ static uint8 key_bytes[WIRE_KEY_MAX];
 static uint32 key_length;
 static uint8 rock_bytes[WIRE_ROCK_MAX];
 static uint32 rock_length, rock_edits[ROOM_ROCK_EDITS], rock_edit_count;
+
+static Talk shared_talk;
+static uint8 talk_bytes[WIRE_TALK_MAX];
+static uint32 talk_length, talk_told;
 
 static const char *upstream;
 static char address[16];
@@ -638,7 +644,14 @@ static int remembered_write(const char *path, const Remembered *list, uint32 cou
 /* After the mine, on whichever thread writes it. What fails stays in line for the next time. */
 static void room_saver_write_remembered(void)
 {
-    char path[512];
+    char path[512], tmp_path[520];
+    if (saver.signs_new)
+    {
+        snprintf(path, sizeof path, "%s.signs", configured_save_path);
+        snprintf(tmp_path, sizeof tmp_path, "%s.tmp", path);
+        if (room_file_write_fsync(tmp_path, (const uint8 *)&saver.signs, sizeof saver.signs, 0644) && rename(tmp_path, path) == 0) saver.signs_new = 0;
+        else fprintf(stderr, "[room] ERROR: failed to write %s (%s). The mine itself is not affected.\n", path, strerror(errno));
+    }
     if (!saver.remembered_count) return;
     snprintf(path, sizeof path, "%s.players", configured_save_path);
     if (remembered_write(path, saver.remembered, saver.remembered_count)) saver.remembered_count = 0;
@@ -648,6 +661,12 @@ static void room_saver_write_remembered(void)
 /* With the writer idle: hand it everything that is new. */
 static void room_saver_take_remembered(void)
 {
+    if (signs_serial(&room.talk) != room.signs_saved)
+    {
+        signs_pack(&saver.signs, &room.talk, room.run->run_seed, room.run->floor);
+        saver.signs_new = 1;
+        room.signs_saved = signs_serial(&room.talk);
+    }
     if (!remembered_changed) return;
     memcpy(saver.remembered, remembered, remembered_count * sizeof *remembered);
     saver.remembered_count = remembered_count;
@@ -944,6 +963,8 @@ void room_stop(void)
     recorded = world_serial = known_epoch = 0u;
     must_rekey = 0;
     key_length = rock_length = rock_edit_count = 0u;
+    memset(&shared_talk, 0, sizeof shared_talk);
+    talk_length = talk_told = 0u;
     upstream = NULL;
     port = 0;
     save_enabled = 0;
@@ -1172,6 +1193,12 @@ int room_start(const char *remote, uint16_t number, int peaceful)
             return 0;
         }
         room_load_remembered();
+        {
+            char path[512];
+            snprintf(path, sizeof path, "%s.signs", configured_save_path);
+            signs_read(&room.talk, path, room.run->run_seed, room.run->floor);
+            room.signs_saved = signs_serial(&room.talk);
+        }
         room.run->boot_hash = save_boot_hash();
         room.run->clean_exit = 0u;
         room.run->frame_open = 0u;
@@ -1392,7 +1419,8 @@ static const Command *room_command_latest(const RoomSession *s)
 static int room_command_news(const Command *a, const Command *b, const Command *c)
 {
     return (b->use && b->use != c->use) || (b->jump != a->jump && b->jump != c->jump) ||
-           (b->action_tick != a->action_tick && b->action_tick != c->action_tick);
+           (b->action_tick != a->action_tick && b->action_tick != c->action_tick) ||
+           (b->say_tick != a->say_tick && b->say_tick != c->say_tick);
 }
 
 /* A burst from the network is worth one tick: the newest command wins. Only
@@ -1403,7 +1431,7 @@ int room_command(unsigned i, const Command *command, double now)
     Command cmd = *command;
     if (!started || i >= guest_limit || (!sessions[i].session_id && !sessions[i].peer)) return 0;
     if (!isfinite(cmd.aim.x) || !isfinite(cmd.aim.y) || cmd.use > NET_BOW || cmd.weapon >= WEAPON_COUNT ||
-        cmd.recipe > RECIPE_COUNT || cmd.slot >= HOTBAR_COUNT || cmd.actions > 3 || cmd.jump > cmd.sequence ||
+        cmd.recipe > RECIPE_COUNT || cmd.slot >= HOTBAR_COUNT || cmd.actions > 3 || cmd.say_kind > TALK_SIGN || cmd.say_tick > cmd.sequence || cmd.jump > cmd.sequence ||
         cmd.action_tick > cmd.sequence || (sessions[i].has_input && cmd.sequence < room_command_latest(&sessions[i])->sequence)) return 0;
     s = &sessions[i];
     if (!s->queued || (s->queued < ROOM_QUEUE &&
@@ -1641,6 +1669,7 @@ int room_share(const uint8 **bytes, uint32 *length)
         }
     }
     key_length = 0;
+    if (shared_talk.serial != f->talk.serial) { shared_talk = f->talk; talk_length = 0; }
     stats.snapshots++;
     if (!world_serial || must_rekey)
     {
@@ -1675,6 +1704,22 @@ int room_share(const uint8 **bytes, uint32 *length)
 }
 
 uint32 room_world_serial(void) { return world_serial; }
+
+/* What was said and written, as of the last snapshot. A client that has heard
+   up to another serial gets room_talk(that serial), valid until the next call. */
+uint32 room_talk_serial(void) { return shared_talk.serial; }
+
+const uint8 *room_talk(uint32 told, uint32 *length)
+{
+    if (told > shared_talk.serial) told = 0;               /* another host took over */
+    if (!talk_length || talk_told != told)
+    {
+        talk_length = wire_talk_write(talk_bytes, &shared_talk, told);
+        talk_told = told;
+    }
+    *length = talk_length;
+    return talk_bytes;
+}
 
 /* The whole shared state as of the last snapshot. Valid until the next one. */
 const uint8 *room_key(uint32 *length)

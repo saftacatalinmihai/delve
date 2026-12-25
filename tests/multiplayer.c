@@ -162,6 +162,23 @@ static void connect_test(GameConfig *config)
         assert(client.net.frame.guests[1].processed == 133);
         assert(client.player->x < host.net.frame.guests[1].body.x);
     }
+    /* A line and a sign of the guest reach both sides once, though every input repeats them. */
+    {
+        cmd = (Command){.sequence=133,.say_tick=134,.say_kind=TALK_SAY,.say="hi"};
+        for (t = 134; t < 260; t++)
+        {
+            cmd.sequence = t;
+            if (t == 200) { cmd.say_tick = t; cmd.say_kind = TALK_SIGN; strcpy(cmd.say,"camp"); }
+            ms_send(client.net.stream,&cmd);
+            ms_poll(server,2.26);
+            network_host_tick(&host,config,(Command){.sequence=t});
+            ms_poll(client.net.stream,2.26);
+            assert(network_receive(&client,&local));
+        }
+        assert(host.talk.said == 1 && client.talk.lines[0].slot == 1 && !strcmp(client.talk.lines[0].text,"hi"));
+        assert(!strcmp(client.talk.signs[0].text,"camp") && sign_near(&host,&host.net.frame.guests[1].body));
+        assert(!memcmp(&client.talk,&host.talk,sizeof host.talk));
+    }
     extra = open_stream("127.0.0.1",port,2);
     ms_send(extra,&cmd);
     ms_poll(server,2.3);

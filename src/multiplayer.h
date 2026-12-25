@@ -1,6 +1,5 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
-#define DELVE_PLAYERS 1025u         /* slot 0 is the native host; browsers use the rest. LAN stops at MS_SLOTS */
-#define DELVE_SCHEMA 0x444c5604u
+#define DELVE_SCHEMA 0x444c5605u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 
@@ -10,6 +9,9 @@ typedef struct {
     uint8 left, right, held, use, place, slot, speed, weapon;
     uint32 action_tick; /* Repeat one-shot actions until the next edge. */
     uint8 actions, recipe, reserved[2];
+    uint32 say_tick;    /* the same for the latest thing said or written */
+    uint8 say_kind;     /* TALK_* */
+    char say[SAY_MAX + 3u];
 } Command;
 
 typedef struct {
@@ -34,6 +36,7 @@ typedef struct {
     float run_time, move_speed, jump_speed, gravity, reach, mine_speed;
     int32 surface_y[WORLD_WIDTH];
     uint8 tiles[WORLD_HEIGHT][WORLD_WIDTH];
+    Talk talk;
 } NetFrame;
 
 typedef char net_frame_fits[sizeof(NetFrame) <= MS_FRAME_MAX ? 1 : -1];
@@ -53,6 +56,11 @@ typedef struct {
     uint8 pending_actions, pending_recipe, actions, recipe;
     uint8 use, place;                   /* a press and where it was, until a tick has used them */
     Vector2 use_aim;
+    uint32 say_tick;                    /* like action_tick; say_wait holds a second one back until the host takes it */
+    uint8 pending_say, say_kind;
+    char pending_text[SAY_MAX + 1u], say[SAY_MAX + 1u];
+    float say_wait;
+    float talk_wait[DELVE_PLAYERS], talk_budget;    /* host: who may speak again when, and all together */
     double rate_time;
     uint64 last_bytes;
     float rate;

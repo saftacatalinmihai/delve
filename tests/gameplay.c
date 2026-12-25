@@ -288,6 +288,22 @@ int main(void)
     p->attack_cooldown=0;
     stick_update(g,&cfg,vector2_make(-1,0),.03f,&target);
     assert(g->stick_enemy==-1 && !p->attack_cooldown);
+    /* The HUD reports loot by comparing counts: not the starting kit, not twice, and not across a restart. */
+    g->title=0; g->notice_time=0;
+    run_start(g,&cfg);
+    r->mode=GM_DEAD; feedback_update(g,.1f);
+    run_start(g,&cfg); feedback_update(g,.1f);
+    for (uint32 i=0;i<ARRAY_COUNT(g->gains);i++) assert(g->gains[i].time<=0);
+    r->inventory[TK_COPPER]+=2; feedback_update(g,.1f);
+    r->inventory[TK_COPPER]+=1; feedback_update(g,.1f);
+    int listed=0;
+    for (uint32 i=0;i<ARRAY_COUNT(g->gains);i++)
+        if (g->gains[i].time>0) { listed++; assert(g->gains[i].item==TK_COPPER && g->gains[i].count==3); }
+    assert(listed==1 && g->notice_time<=0);
+    r->gold=4; feedback_update(g,.1f);
+    assert(strstr(g->notice,"Copper drill") && g->notice_time>0);
+    g->notice_time=0; feedback_update(g,.1f);
+    assert(g->notice_time<=0);     /* said once */
     /* No regression test should overwrite a real player's file. */
     assert(strcmp(SAVE_FILE, "delve_echoes.marshal") != 0);
     gain_xp(g,10000);

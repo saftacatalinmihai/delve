@@ -57,6 +57,7 @@ typedef struct {
 typedef struct {
     int fd;
     uint32 serial;                         /* the world this client can follow; zero: it needs a key */
+    uint32 told;                           /* how much of the talk it has heard, see room_talk */
     int32 guest;                           /* in the room, or -1 */
     uint8 state, pinged, behind;
     uint16 held;                           /* bytes of an incomplete request or frame in head */
@@ -309,6 +310,16 @@ static void player_send(Conn *c, uint32 kind, const uint8 *shared_bytes, uint32 
     conn_send(c, buffer + 10 - head_size, head_size + 2u + private, shared_bytes, size);
 }
 
+static void talk_send_to(Conn *c)
+{
+    uint8 head[10];
+    uint32 size;
+    const uint8 *bytes = room_talk(c->told, &size);
+    c->told = room_talk_serial();
+    server.messages_out++;
+    conn_send(c, head, frame_head(head, 2, size), bytes, size);
+}
+
 /* Everyone gets the new state. Start at a different player each time, so that
    nobody is always last through the uplink. */
 static void server_share(double now)
@@ -344,6 +355,8 @@ static void server_share(double now)
             c->next_key = now + 1;
             player_send(c, WIRE_KEY, key, key_size);
         }
+        if (c->state != CONN_PLAYER) continue;             /* sending found it gone */
+        if (c->told != room_talk_serial() && !c->rest) talk_send_to(c);
         c->shared = now;
     }
     sample(&server.send_us, server_now() - start);

@@ -1396,6 +1396,165 @@ static void test_bursts_and_odd_keys(void)
     room_stop();
 }
 
+/* ---- talk ---- */
+static Talk hears[2];
+static uint32 hears_told[2];
+
+/* What server.c does after each snapshot. Returns the size of the message, if there was one. */
+static uint32 hear(unsigned who)
+{
+    uint32 length;
+    const uint8 *bytes;
+    if (hears_told[who] == room_talk_serial()) return 0;
+    bytes = room_talk(hears_told[who], &length);
+    assert(length <= WIRE_TALK_MAX && wire_talk_read(&hears[who], bytes, length));
+    hears_told[who] = room_talk_serial();
+    assert(hears[who].serial == room.talk.serial);
+    return length;
+}
+
+static uint32 talk_sign_count(const Talk *t)
+{
+    uint32 i, count = 0;
+    for (i = 0; i < TALK_SIGNS; i++) count += t->signs[i].text[0] != 0;
+    return count;
+}
+
+static uint32 talk_sequence;
+static void order(unsigned guest, uint8 kind, const char *text, double now)
+{
+    static Command sent;
+    Command c = {0};
+    uint8 bytes[WIRE_COMMAND_MAX];
+    uint32 length;
+    if (!talk_sequence) memset(&sent, 0, sizeof sent);
+    c.sequence = talk_sequence += 100u;
+    c.aim = vector2_make(400, 100);
+    c.say_tick = c.sequence;
+    c.say_kind = kind;
+    snprintf(c.say, sizeof c.say, "%s", text);
+    length = wire_command_write(bytes, &sent, &c);
+    assert(length <= WIRE_COMMAND_MAX && room_command_bytes(guest, bytes, length, now));
+}
+
+static void wait_ticks(double *now, uint32 ticks) { while (ticks--) { advance(now); hear(0); } }
+
+static void test_talk(void)
+{
+    static const char longest[] = "123456789 123456789 123456789 123456789 123456789 123456789X";
+    double now = 1;
+    char text[SAY_MAX + 1u];
+    uint8 bytes[WIRE_TALK_MAX];
+    const TalkSign *sign;
+    Player *body;
+    uint32 i, length, refused = 0;
+    char path[] = "/tmp/delve_room_talk_XXXXXX", world[300];
+    talk_clean(text, "  a \t\n  b\x80 \x01", 60);
+    assert(!strcmp(text, "a b"));
+    assert(strlen(longest) == SAY_MAX);
+
+    assert(mkdtemp(path));
+    snprintf(world, sizeof world, "%s/world.marshal", path);
+    assert(room_set_limit(4) && room_set_save_path(world) && room_start(NULL, 0, 1));
+    memset(hears, 0, sizeof hears);
+    memset(hears_told, 0, sizeof hears_told);
+    talk_sequence = 0;
+    assert(room_join() == 0);
+    wait_ticks(&now, 20);
+    assert(hears_told[0] && !hears[0].said);
+
+    /* The very first line arrives, once, however long the order is repeated. */
+    order(0, TALK_SAY, "hello there", now);
+    wait_ticks(&now, 20);
+    assert(room.talk.said == 1 && hears[0].lines[0].slot == 1 && !strcmp(hears[0].lines[0].text, "hello there"));
+    /* Two at once: the second is refused. Later it counts again. */
+    order(0, TALK_SAY, "one", now);
+    advance(&now);
+    order(0, TALK_SAY, "two", now);
+    wait_ticks(&now, 30);
+    order(0, TALK_SAY, longest, now);
+    wait_ticks(&now, 30);
+    assert(room.talk.said == 3 && !strcmp(hears[0].lines[1].text, "one") && !strcmp(hears[0].lines[2].text, longest));
+
+    /* A sign stands at the feet. Writing there again changes it. Somebody who comes later sees it, and no old lines. */
+    body = &room.net.frame.guests[1].body;
+    order(0, TALK_SIGN, "chest below", now);
+    wait_ticks(&now, 20);
+    assert(talk_sign_count(&hears[0]) == 1);
+    sign = sign_near(&room, body);
+    assert(sign && world_tile_is_solid(&room, sign->x, sign->y + 1) && !world_tile_is_solid(&room, sign->x, sign->y));
+    order(0, TALK_SIGN, longest, now);
+    wait_ticks(&now, 20);
+    assert(talk_sign_count(&room.talk) == 1 && !strcmp(sign->text, longest));
+    hear(1);
+    assert(!hears[1].said && talk_sign_count(&hears[1]) == 1);
+    assert(!memcmp(&hears[1].signs[0].x, &sign->x, 4) && !strcmp(hears[1].signs[0].text, longest));
+
+    /* It outlives a restart of the server. */
+    room_stop();
+    assert(room_start(NULL, 0, 1));
+    assert(talk_sign_count(&room.talk) == 1 && !strcmp(room.talk.signs[0].text, longest) && !room.talk.signs[0].owner);
+
+    /* Without its ground it falls, and the listeners notice. */
+    memset(hears_told, 0, sizeof hears_told);
+    talk_sequence = 0;
+    assert(room_join() == 0);
+    wait_ticks(&now, 20);
+    sign = &room.talk.signs[0];
+    assert(talk_sign_count(&hears[0]) == 1);
+    world_tile_set(&room, sign->x, sign->y + 1, TK_AIR);
+    wait_ticks(&now, 1);
+    assert(!talk_sign_count(&room.talk) && !talk_sign_count(&hears[0]));
+
+    /* An empty text takes it down; one miner has a limited number. */
+    body->on_ground = 1;
+    order(0, TALK_SIGN, "a", now);
+    wait_ticks(&now, 20);
+    assert(talk_sign_count(&room.talk) == 1);
+    order(0, TALK_SIGN, "", now);
+    wait_ticks(&now, 20);
+    assert(!talk_sign_count(&room.talk) && !talk_sign_count(&hears[0]));
+    for (i = 0; i < TALK_OWN_SIGNS + 3u; i++)
+    {
+        Player p = *body;
+        p.x = 20.1f + 3.0f * (float)i;
+        p.y = 50.2f;
+        world_tile_set(&room, (int32)(p.x + 0.4f), 51, TK_AIR);
+        world_tile_set(&room, (int32)(p.x + 0.4f), 52, TK_STONE);
+        sign_write(&room, &p, 7, TextFormat("%u", i));
+    }
+    assert(talk_sign_count(&room.talk) == TALK_OWN_SIGNS);
+    for (i = 0; i < TALK_SIGNS; i++) assert(!room.talk.signs[i].text[0] || atoi(room.talk.signs[i].text) >= 3);
+    room.run->floor++;
+    floor_enter(&room, &rules);
+    assert(!talk_sign_count(&room.talk));
+
+    /* A listener who falls behind by more than the ring still gets sense. */
+    for (i = 0; i < 40; i++) say(&room.talk, 1, TextFormat("line %u", i));
+    wait_ticks(&now, 1);
+    assert(!strcmp(hears[0].lines[(hears[0].said - 1u) % TALK_LINES].text, "line 39"));
+    assert(!strcmp(hears[0].lines[(hears[0].said - 16u) % TALK_LINES].text, "line 24"));
+
+    /* The largest message there is, and damaged ones. */
+    for (i = 0; i < TALK_LINES; i++) say(&room.talk, 1000, longest);
+    for (i = 0; i < TALK_SIGNS; i++) { memcpy(room.talk.signs[i].text, longest, SAY_MAX + 1u); room.talk.signs[i].serial = 0xFFFFFFF0u; }
+    room.talk.serial = 0xFFFFFFFFu;
+    length = wire_talk_write(bytes, &room.talk, 1);
+    assert(length <= WIRE_TALK_MAX && wire_talk_read(&hears[1], bytes, length));
+    for (i = 0; i < 20000; i++)
+    {
+        uint8 bad[WIRE_TALK_MAX];
+        memcpy(bad, bytes, length);
+        bad[(i * 7919u) % length] = (uint8)(i * 31u);
+        if (!wire_talk_read(&hears[1], bad, i % 3u ? length : i % length)) refused++;
+        else assert(talk_valid(&hears[1]));
+    }
+    assert(refused > 5000);
+    room_stop();
+    assert(room_set_save_path(""));
+    assert(!system(TextFormat("rm -r %s", path)));
+}
+
 int main(void)
 {
     test_coder();
@@ -1409,11 +1568,12 @@ int main(void)
     test_bursts_and_odd_keys();
     test_slow_clients_rock_and_floors();
     test_damaged_messages();
+    test_talk();
     test_upstream_mode();
     test_persistence_and_recovery();
     test_players_come_back();
     test_remembering_is_bounded();
     test_remembered_file();
-    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, upstream, persistence & recovery, returning players and their file)");
+    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, talk, upstream, persistence & recovery, returning players and their file)");
     return 0;
 }
