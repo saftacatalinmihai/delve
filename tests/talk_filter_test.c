@@ -49,6 +49,19 @@ static const char *const BAD[] = {
     "http://x.example", "HTTPS://X", "www.x.example", "discord.gg/abc", "bit.ly/abc",
 };
 
+/* Refused here, before anybody else sees them. */
+static const char *const PERSONAL[] = {
+    "0722555013", "call 0722 555 013", "0722.555.013", "0722-555-013", "+40 722 555 013", "+40722555013", "(0722) 555 013", "07 22 55 50 13", "07.22.55.50.13", "0 7 2 2 5 5 5 0 1 3",
+    "0722 500 100", "0700 200 300", "555-0134", "5 555-0134", "1234567", "tel:0722555013", "25.12.2026 0722 555 013",
+    "4111 1111 1111 1111", "4111-1111-1111-1111", "2991225400123", "192.168.10.10",
+    "john@example.com", "scrie-mi la ana.pop@example.ro!", "x JOHN_9@Example.org", "john@gmail com", "25.12.2026@example.org",
+};
+static const char *const NOT_PERSONAL[] = {
+    "120 340", "at 799 399", "120, 340", "x=120 y=340", "chest 120 340 5 gold", "120 340 to 130 350", "10 20 30 40", "1 2 3 4 5 6 7", "123456 gold", "P431 at 12-34", "10:45:30", "7175 ore",
+    "1000000 gold", "100 200 300", "at 100 200 300!", "3 000 000 gold", "25.12.2026", "on 25.12.2026 at 10:45", "12/25/2026", "1-1-2027 120 340", "25. 12. 2026",
+    "@P12", "meet me @ 120 340", "@", "a@", "@@@@@", "gre@t", "w@s", "me@120 340", "12:34:56:78:90", "", "-------", "+++1", "1.", "1./", "31.12.", "25.12.20",
+};
+
 static WordList words;
 
 static void test_words(void)
@@ -59,6 +72,9 @@ static void test_words(void)
     fclose(file);
     for (i = 0; i < sizeof FINE / sizeof FINE[0]; i++) if (words_hit(&words, FINE[i])) { fprintf(stderr, "refused, but fine: %s\n", FINE[i]); wrong++; }
     for (i = 0; i < sizeof BAD / sizeof BAD[0]; i++) if (!words_hit(&words, BAD[i])) { fprintf(stderr, "passed, but bad: %s\n", BAD[i]); wrong++; }
+    for (i = 0; i < sizeof PERSONAL / sizeof PERSONAL[0]; i++) if (!personal_hit(PERSONAL[i])) { fprintf(stderr, "passed, but personal: %s\n", PERSONAL[i]); wrong++; }
+    for (i = 0; i < sizeof NOT_PERSONAL / sizeof NOT_PERSONAL[0]; i++) if (personal_hit(NOT_PERSONAL[i])) { fprintf(stderr, "refused, but not personal: %s\n", NOT_PERSONAL[i]); wrong++; }
+    for (i = 0; i < sizeof FINE / sizeof FINE[0]; i++) if (personal_hit(FINE[i])) { fprintf(stderr, "refused, but not personal: %s\n", FINE[i]); wrong++; }
     assert(!wrong);
 
     /* every listed word finds itself, also in a sentence */
@@ -86,7 +102,7 @@ static void test_word_noise(void)
 {
     FILE *file = fopen("server/talk-words.txt", "r");
     struct timespec a, b;
-    uint32 seed = 1, i, k, hits = 0;
+    uint32 seed = 1, i, k, hits = 0, numbers = 0;
     assert(file && words_read(&words, file, "server/talk-words.txt"));
     fclose(file);
     clock_gettime(CLOCK_MONOTONIC, &a);
@@ -103,9 +119,11 @@ static void test_word_noise(void)
         }
         text[length] = 0;
         hits += (uint32)words_hit(&words, text);
+        for (k = 0; k < length && i & 1u; k++) text[k] = "0123456789 .-/@+a"[(uint8)text[k] % 17u];
+        numbers += (uint32)personal_hit(text);
     }
     clock_gettime(CLOCK_MONOTONIC, &b);
-    printf("word list: %u of 20000 random texts hit, %.1f us each with sanitizers\n", hits, ((double)(b.tv_sec - a.tv_sec) * 1e6 + (double)(b.tv_nsec - a.tv_nsec) * 1e-3) / 20000);
+    printf("word list: %u of 20000 random texts hit, numbers and addresses in %u, %.1f us each with sanitizers\n", hits, numbers, ((double)(b.tv_sec - a.tv_sec) * 1e6 + (double)(b.tv_nsec - a.tv_nsec) * 1e-3) / 20000);
 }
 
 static int reads(const char *body, double *highest, uint32 *which)
@@ -281,6 +299,6 @@ int main(void)
     test_word_noise();
     test_answers();
     test_request();
-    puts("talk-filter tests passed (words in two languages, disguises, look-alikes, the file, answers whole and damaged, the request, who may connect, midnight, nothing for a core file)");
+    puts("talk-filter tests passed (words in two languages, disguises, look-alikes, the file, personal data, answers whole and damaged, the request, who may connect, midnight, nothing for a core file)");
     return 0;
 }

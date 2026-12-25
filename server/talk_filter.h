@@ -1,6 +1,7 @@
 /* What delve-server (talk_gate.c) and talk-filter (talk_filter.c) share: the
-   packets between them, and the word list, which both read. The program asks
-   the list first, and the server falls back on it while the program is away. */
+   packets between them, and what both can judge by themselves: the word list and
+   obvious personal data. The program looks there first, and the server falls back
+   on it while the program is away. */
 #include <stdio.h>
 #include <string.h>
 #include "dependable_c.h"
@@ -111,6 +112,58 @@ static int words_hit(const WordList *list, const char *text)
         int inside = i && word_is_letter(word_lower(text[i - 1u]));
         for (w = 0; w < list->count; w++)
             if ((!inside || list->open_start[w]) && word_found_at(text + i, inside, list->words[w], list->lengths[w], list->open_end[w])) return 1;
+    }
+    return 0;
+}
+
+/* ---- obvious personal data ----
+   A phone, card or identity number and an e-mail address are refused before
+   anybody else sees them. Seven digits are such a number, whatever signs stand
+   between them. With spaces it takes nine: miners name places, "120 340 5 gold".
+   Dates may pass, and numbers that are all round: "100 200 300", "1000000".
+   Names, streets, schools and numbers in words nobody can recognise like this. */
+static int personal_mail_char(char c) { return word_is_letter(word_lower(c)) || word_is_digit(c) || c == '.' || c == '-' || c == '_' || c == '+'; }
+
+/* The length of a date like 25.12.2026 or 12/25/2026, or zero. */
+static uint32 personal_date(const char *text)
+{
+    unsigned a = 0, b = 0, year = 0;
+    int size = 0;
+    if (sscanf(text, "%2u%*1[./-]%2u%*1[./-]%4u%n", &a, &b, &year, &size) != 3) return 0;
+    return a - 1u < 31u && b - 1u < 31u && year - 1900u < 200u && !word_is_digit(text[size]) ? (uint32)size : 0u;
+}
+
+static int personal_hit(const char *text)
+{
+    uint32 i = 0, digits = 0, tight = 0, before = 0, size;      /* tight: since the last space */
+    int odd = 0;                                                /* not every number is round */
+    while (text[i])
+    {
+        const char c = text[i];
+        if (word_is_digit(c))
+        {
+            size = personal_date(text + i);
+            if (!size)
+            {
+                while (word_is_digit(text[i + size])) size++;
+                digits += size;
+                tight += size;
+                odd |= c == '0' || size < 3u || text[i + size - 1u] != '0' || text[i + size - 2u] != '0';
+                if (odd && (tight >= 7u || digits >= 9u)) return 1;
+            }
+            before += size;
+            i += size;
+            continue;
+        }
+        if (c == ' ') tight = 0;
+        else if (!strchr(".-/()+", c)) { digits = tight = 0; odd = 0; }
+        if (c == '@' && before >= 2u && word_is_letter(word_lower(text[i + 1u])))
+        {
+            for (size = 1; personal_mail_char(text[i + size]); size++) {}
+            if (size > 4u) return 1;
+        }
+        before = personal_mail_char(c) ? before + 1u : 0u;
+        i++;
     }
     return 0;
 }

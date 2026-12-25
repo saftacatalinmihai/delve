@@ -189,7 +189,7 @@ static void gate_ask(double now)
             i = (uint32)-1;                                         /* those before are unasked again */
             continue;
         }
-        if (words_hit(&gate.words, w->order.text)) w->verdict = FILTER_REFUSE;
+        if (words_hit(&gate.words, w->order.text) || personal_hit(w->order.text)) w->verdict = FILTER_REFUSE;
         else if (!gate.words.count && w->order.kind == TALK_SAY) w->verdict = FILTER_REFUSE;
         else w->verdict = FILTER_UNSURE;
     }

@@ -142,7 +142,7 @@ def test_verdicts():
     assert fake.requests.count('p=0.65 maybe') == 1
     # The list does not ask anybody.
     before = len(fake.requests)
-    assert s.judge('f.u.c.k this')[:2] == (REFUSE, LIST) and s.judge('Pul4', SIGN)[:2] == (REFUSE, LIST) and len(fake.requests) == before
+    assert s.judge('f.u.c.k this')[:2] == (REFUSE, LIST) and s.judge('Pul4', SIGN)[:2] == (REFUSE, LIST) and s.judge('call 0722 555 013')[:2] == (REFUSE, LIST) and len(fake.requests) == before
     # One connection is enough for texts that come one after the other.
     fake.connections = 0
     took = sorted(s.judge(fresh())[3] for _ in range(1000))
@@ -154,8 +154,8 @@ def test_verdicts():
             break
         time.sleep(0.1)
     log = f.said()
-    assert 'refused by the list 2, by the model 3' in log and 'tokens' in log, log
-    assert not any(word in log for word in (KEY, 'maybe', MARK, 'Pul4', 'say')), log
+    assert 'refused by the list 3, by the model 3' in log and 'tokens' in log, log
+    assert not any(word in log for word in (KEY, 'maybe', MARK, 'Pul4', 'say', '0722')), log
     assert KEY not in Path(f'/proc/{f.process.pid}/cmdline').read_text()
     assert os.stat(f'/proc/{f.process.pid}/environ').st_uid == 0, 'our other programs could read its memory'
     s.s.close()

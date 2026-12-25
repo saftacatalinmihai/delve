@@ -1661,9 +1661,10 @@ static void test_talk_gate(void)
     for (i = 0; i < 40u; i++) turn(&now);
     body = &room.net.frame.guests[1].body;
 
-    /* Nobody there: the list alone, in the same turn. Lines go out, signs do not. */
+    /* Nobody there: the list alone, in the same turn. Lines go out, but no phone numbers, and signs do not. */
     speak(0, TALK_SAY, "hello");
     speak(0, TALK_SAY, "f.u.c.k");
+    speak(0, TALK_SAY, "call 0722 555 013");
     speak(1, TALK_SIGN, "chest below");
     gate_update(now);
     assert(!gate.count && room.talk.said == 1u && !strcmp(last_line(), "hello") && !talk_sign_count(&room.talk));

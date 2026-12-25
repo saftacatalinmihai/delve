@@ -3,7 +3,8 @@
    A separate program, so that the mine never waits for the Internet and does not
    notice when this one dies. It gets a text over a Unix socket (talk_filter.h),
    never who wrote it, and answers with a verdict:
-     1. the word list refuses the obvious, without asking anybody;
+     1. the word list refuses the obvious, and personal_hit phone numbers and the
+        like, without asking anybody;
      2. TypeSafe's model Jev gets the text and a few yes-or-no questions, and the
         text is refused if one yes is likely enough;
      3. if Jev does not answer in time, or has been asked often enough today, the
@@ -78,7 +79,7 @@ static const Ask ASKS[] = {
 };
 #define ASK_COUNT ((uint32)(sizeof ASKS / sizeof ASKS[0]))
 
-/* What decided, for FilterAnswer.reason. Busy: too many texts for us, or for the service's limit. From REASON_ASKS on: the question with the likeliest yes. */
+/* What decided, for FilterAnswer.reason. List: or personal_hit. Busy: too many texts for us, or for the service's limit. From REASON_ASKS on: the question with the likeliest yes. */
 enum { REASON_LIST = 1, REASON_LATE, REASON_DOWN, REASON_CAP, REASON_BUSY, REASON_ASKS = 16 };
 
 enum { QUESTION_FREE, QUESTION_WAITING, QUESTION_FLYING, QUESTION_ANSWERED };
@@ -403,7 +404,7 @@ static void question_judge(Question *q)
     uint64 hash[2];
     const Recent *known;
     filter.asked++;
-    if (words_hit(&filter.words, q->text)) { question_answer(q, FILTER_REFUSE, REASON_LIST, 1000); return; }
+    if (words_hit(&filter.words, q->text) || personal_hit(q->text)) { question_answer(q, FILTER_REFUSE, REASON_LIST, 1000); return; }
     known = recent_find(q->text, hash);
     if (known->reason && known->hash[0] == hash[0] && known->hash[1] == hash[1])
     {

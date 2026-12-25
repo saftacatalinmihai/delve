@@ -93,12 +93,13 @@ With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` h
 - **Sent to TypeSafe:** the text, at most 60 characters, and seven fixed yes-or-no questions about it (`ASKS` in `talk_filter.c`): hate, profanity and sex, attacks and threats, self-harm, personal data, advertising, and strangers who want to know or see a player. **Never sent:** who wrote it, cookies, addresses, the slot or the place. The server does not tell `talk-filter` either. The text field says that messages go to TypeSafe to be checked.
 - **Never stored:** texts are in no log, file or statistic. To recognise a repeated text the program keeps two hashes in memory.
 - **The word list comes first** (`talk-words.txt`): a hit is refused without asking Jev. The server reads the same file for the time when the program is away.
+- **Obvious personal data stays here:** seven digits, whatever signs stand between them, or nine with spaces (phones, cards, identity numbers), and e-mail addresses are refused like a listed word, by the server too. Dates like 25.12.2026 (but not 2026-12-25) and round numbers (`1000000`, `100 200 300`) may pass. Names, streets, schools, ages and numbers written in words are not recognised. They reach Jev, which refuses most of them.
 - **Signs are judged more strictly than lines,** because they stay. Signs that stand when the program starts are looked at too, four at a time, and the refused ones are taken down.
 - **Whoever wrote a text that nobody sees** reads "Message not shown" after four seconds, without a reason. The page notices by itself that its text never came back. It cannot know whether a word, a limit or an outage was the cause.
 
 | | A new line | A new sign | An old sign |
 | --- | --- | --- | --- |
-| A word of the list, or a yes at least as likely as the limit | refused | refused | taken down |
+| A word of the list, personal data, or a yes at least as likely as the limit | refused | refused | taken down |
 | Jev slow (1.5 s), failing or at the day's cap | shown | refused | stays, asked about again every minute |
 | `talk-filter` missing, dead or stuck (2 s) | list only, at once | refused | list only |
 
