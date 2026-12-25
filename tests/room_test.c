@@ -1920,6 +1920,42 @@ static void test_talk_gate(void)
     close(judge_door);
     if (gate.fd >= 0) close(gate.fd);
 
+    /* While an old sign is being judged somebody writes something else on it: that is not taken away for what stood there. */
+    unlink(door);
+    judge_open();
+    gate_start(door, words_path);
+    assert(room_join() == 0);
+    judge_meet(&now);
+    turn(&now);
+    a = judge_hear(text);
+    assert(a && !strncmp(text, "sign ", 5));
+    for (i = 0; i < TALK_SIGNS && strcmp(room.talk.signs[i].text, text); i++) {}
+    assert(i < TALK_SIGNS);
+    x = room.talk.signs[i].x;
+    y = room.talk.signs[i].y;
+    sign_put(&room, x, y, 2, "changed");
+    judge_send(a, FILTER_REFUSE);
+    turn(&now);
+    assert((sign = sign_at(&room.talk, x, y)) && !strcmp(sign->text, "changed") && talk_sign_count(&room.talk) == 6u);
+    for (i = 0; i < 20u; i++) { while ((a = judge_hear(NULL))) judge_send(a, FILTER_PASS); turn(&now); }
+
+    /* The writer of a sign has left, and so has everybody, when its verdict comes. The sleeping mine still saves it. */
+    speak(0, TALK_SIGN, "good night");
+    turn(&now);
+    a = judge_hear(text);
+    assert(a && !strcmp(text, "good night"));
+    room_leave(0);
+    for (i = 0; i < 3u || world_dirty; i++) { assert(i < 100u); room_tick(now += 6); }
+    gate.waiting[0].due = now + 1;
+    judge_send(a, FILTER_PASS);
+    gate_update(now);
+    assert(talk_sign_count(&room.talk) == 7u && world_dirty);
+    room_stop();
+    assert(room_start(NULL, 0, 1) && talk_sign_count(&room.talk) == 7u);
+    judge_hang_up();
+    close(judge_door);
+    if (gate.fd >= 0) close(gate.fd);
+
     /* No word list and no program: silence is safer than anything goes, but old signs stay. */
     gate_start(door, "/nowhere");
     unlink(door);
@@ -1927,7 +1963,7 @@ static void test_talk_gate(void)
     for (i = 0; i < 9u; i++) turn(&now);
     speak(0, TALK_SAY, "hello");
     turn(&now);
-    assert(!gate.count && !room.talk.said && talk_sign_count(&room.talk) == 6u);
+    assert(!gate.count && !room.talk.said && talk_sign_count(&room.talk) == 7u);
     room_stop();
     memset(&gate, 0, sizeof gate);
     gate.fd = -1;

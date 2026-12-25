@@ -1,10 +1,16 @@
 /* The parts of talk-filter that need no network: the word list, reading Jev's
    answers, writing the request. Run from the root of the repo. */
+#define _GNU_SOURCE
+#include <sys/types.h>
+#include <unistd.h>
+static uid_t pretended_user;
+#define geteuid() pretended_user
 #define main filter_main
 #include "../server/talk_filter.c"
 #undef main
 #undef NDEBUG
 #include <assert.h>
+#include <sys/wait.h>
 
 /* Said in the mine every day, or nearly like something else. */
 static const char *const FINE[] = {
@@ -184,12 +190,97 @@ static void test_request(void)
     printf("%u questions, %zu characters with each text\n", ASK_COUNT, strlen(filter.asks));
 }
 
+static int knock(const char *path)
+{
+    struct sockaddr_un at;
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    memset(&at, 0, sizeof at);
+    at.sun_family = AF_UNIX;
+    snprintf(at.sun_path, sizeof at.sun_path, "%s", path);
+    if (connect(fd, (struct sockaddr *)&at, sizeof at)) { close(fd); return -1; }
+    return fd;
+}
+
+/* The program's own main(), up to the end, and what only shows inside it. */
+static void test_program(const char *folder)
+{
+    char door[80], key[80], count[80];
+    char *args[] = { "talk-filter", "--socket", door, "--key", key, "--count", count, "--words", "server/talk-words.txt", "--url", "http://127.0.0.1:9/", NULL };
+    pid_t child;
+    uint32 i;
+    int fd = -1, status;
+    snprintf(door, sizeof door, "%s/door", folder);
+    snprintf(key, sizeof key, "%s/key", folder);
+    snprintf(count, sizeof count, "%s/count", folder);
+    status = open(key, O_CREAT | O_WRONLY, 0600);
+    assert(write(status, "not-a-key\n", 10) == 10 && !close(status));
+    child = fork();
+    if (!child)
+    {
+        if (filter_main(11, args)) _exit(1);
+        if (!filter.hash_key[0] || !filter.hash_key[1]) { fputs("the hashes have no key of their own\n", stderr); _exit(1); }
+        if (prctl(PR_GET_DUMPABLE)) { fputs("a crash would leave a core file, with the key in it\n", stderr); _exit(1); }
+        _exit(0);
+    }
+    for (i = 0; i < 200u && (fd = knock(door)) < 0; i++) usleep(20000);
+    assert(fd >= 0 && !kill(child, SIGTERM) && waitpid(child, &status, 0) == child && status == 0);
+    close(fd);
+    unlink(key);
+    unlink(count);
+}
+
+static void test_door_and_day(const char *folder)
+{
+    char door[80], count[80];
+    FilterAnswer hello;
+    uint32 i;
+    int fd;
+    snprintf(door, sizeof door, "%s/door", folder);
+    snprintf(count, sizeof count, "%s/count", folder);
+    filter.socket_path = door;
+    for (i = 0; i < FILTER_CLIENTS; i++) filter.clients[i].fd = -1;
+    listen_open();
+    /* The folder keeps other accounts out. If somebody opens it, they still get nothing. */
+    fd = knock(door);
+    pretended_user++;
+    clients_accept();
+    pretended_user--;
+    assert(fd >= 0 && recv(fd, &hello, sizeof hello, 0) == 0);
+    for (i = 0; i < FILTER_CLIENTS; i++) assert(filter.clients[i].fd < 0);
+    close(fd);
+    fd = knock(door);
+    clients_accept();
+    assert(filter.clients[0].fd >= 0 && recv(fd, &hello, sizeof hello, 0) == (ssize_t)sizeof hello && hello.magic == FILTER_MAGIC && !hello.id);
+    client_drop(0);
+    close(fd);
+    close(filter.listener);
+    unlink(door);
+
+    /* Midnight, while it runs. */
+    filter.count_path = count;
+    filter.daily_cap = 5u;
+    count_open();
+    assert(count_left());
+    filter.asked_today = 5u;
+    assert(!count_left());
+    filter.day = 20200101u;
+    assert(count_left() && !filter.asked_today && filter.day == today());
+    close(filter.count_fd);
+    unlink(count);
+}
+
 int main(void)
 {
+    char folder[] = "/tmp/delve_filter_XXXXXX";
+    pretended_user = getuid();
+    assert(mkdtemp(folder));
+    test_program(folder);
+    test_door_and_day(folder);
+    assert(!rmdir(folder));
     test_words();
     test_word_noise();
     test_answers();
     test_request();
-    puts("talk-filter tests passed (words in two languages, disguises, look-alikes, the file, answers whole and damaged, the request)");
+    puts("talk-filter tests passed (words in two languages, disguises, look-alikes, the file, answers whole and damaged, the request, who may connect, midnight, nothing for a core file)");
     return 0;
 }

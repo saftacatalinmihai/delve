@@ -24,6 +24,9 @@ LIST, LATE, DOWN, CAP, BUSY, ASKS = 1, 2, 3, 4, 5, 16
 
 
 ALL = tempfile.TemporaryDirectory(prefix='tf-')
+MARK = 'quokka'                 # in every text that must not be written down
+trap = Fake()                   # a proxy in everybody's environment: it must never see the key
+PROXIES = {name: trap.url for name in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTPS_PROXY', 'ALL_PROXY')}
 
 
 def new_folder():
@@ -41,14 +44,16 @@ class Filter:
                 f.write(KEY + '\n')
         self.log = open(f'{self.folder}/log', 'ab')
         self.args = [BINARY, '--socket', self.path, '--key', self.key, '--count', self.count, '--words', str(ROOT / 'server/talk-words.txt'), '--url', url, '--line-limit', '0.8', '--sign-limit', '0.5', *args]
-        self.process = start(self.args, stderr=self.log)
+        self.process = start(self.args, stderr=self.log, env={**os.environ, **PROXIES, 'no_proxy': '', 'NO_PROXY': ''})
 
     def said(self):
         return open(f'{self.folder}/log', errors='replace').read()
 
     def stop(self, how=signal.SIGTERM):
         self.process.send_signal(how)
-        return self.process.wait(5)
+        code = self.process.wait(5)
+        assert MARK not in self.said() and KEY not in self.said(), 'a text or the key in the log'
+        return code
 
 
 class Server:
@@ -88,7 +93,7 @@ class Server:
 def fresh(text='line', count=[0]):
     """A text nobody has asked about, or the program would remember it."""
     count[0] += 1
-    return f'{text} number {count[0]}'
+    return f'{text} {MARK} {count[0]}'
 
 
 def test_start():
@@ -150,8 +155,9 @@ def test_verdicts():
         time.sleep(0.1)
     log = f.said()
     assert 'refused by the list 2, by the model 3' in log and 'tokens' in log, log
-    assert not any(word in log for word in (KEY, 'maybe', 'number', 'Pul4', 'say')), log
+    assert not any(word in log for word in (KEY, 'maybe', MARK, 'Pul4', 'say')), log
     assert KEY not in Path(f'/proc/{f.process.pid}/cmdline').read_text()
+    assert os.stat(f'/proc/{f.process.pid}/environ').st_uid == 0, 'our other programs could read its memory'
     s.s.close()
     assert f.stop() == 0
     print(f'verdicts: the program and a loopback service take {took[500] * 1000:.1f} ms (median of 1000)')
@@ -393,4 +399,5 @@ if __name__ == '__main__':
     test_rate_limit()
     test_cap()
     test_hostile_clients()
-    print('talk-filter passed: starting and refusing to, verdicts and limits, 24 kinds of trouble, an outage, odd texts of one player, a rate limit, the daily cap, hostile clients')
+    assert not trap.connections and not trap.requests, 'a proxy got the key'
+    print('talk-filter passed: starting and refusing to, verdicts and limits, 24 kinds of trouble, an outage, odd texts of one player, a rate limit, the daily cap, hostile clients, and never a text or the key in the log or at a proxy')
