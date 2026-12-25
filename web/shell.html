@@ -37,12 +37,27 @@
     text-align:center; color:#fff2cd; background:#0d1325; font: bold 16px monospace; }
   #join[hidden] {display:none}
   #join a {color:#67f0c7; padding:14px}
+  #talk { position:fixed; z-index:1; top:max(10px, env(safe-area-inset-top)); left:50%; transform:translateX(-50%);
+    box-sizing:border-box; width:min(620px, calc(100vw - 20px)); display:flex; flex-wrap:wrap; gap:8px; padding:10px;
+    background:#0d1325f2; border:3px solid #f8bc56; font: bold 14px monospace; color:#96b2cd; }
+  #talk[hidden] {display:none}
+  #talk input { flex:1 1 180px; min-width:0; height:44px; box-sizing:border-box; padding:0 10px; border:1px solid #40536e; border-radius:0;
+    background:#19223a; color:#fff2cd; font: 16px monospace; -webkit-user-select:text; user-select:text; }   /* below 16px iOS zooms in */
+  #talk button { height:44px; padding:0 14px; border:1px solid #40536e; background:#19223a; color:#fff2cd; font:inherit; cursor:pointer; }
+  #talk button.first { background:#f8bc56; color:#0d1325; }
+  #talk input:focus-visible, #talk button:focus-visible { outline:2px solid #67f0c7; }
+  #talk-hint { flex-basis:100%; }
 </style>
 </head>
 <body>
 <div id="loading">DELVE&nbsp;&nbsp;loading…</div>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
 <div id="join" role="status" hidden><span>Joining the mine…</span><a id="join-refresh" href="" hidden>Refresh Delve</a><a href="?solo">Play solo instead</a></div>
+<form id="talk" autocomplete="off" hidden>
+  <input id="talk-text" type="text" maxlength="60" enterkeyhint="send" autocapitalize="sentences" aria-label="Message">
+  <button type="button" id="talk-say">Say</button><button type="button" id="talk-sign">Place sign</button><button type="button" id="talk-close" aria-label="Close">X</button>
+  <span id="talk-hint"></span>
+</form>
 <script>
   var Module = {
     canvas: document.getElementById('canvas'),
@@ -220,6 +235,70 @@
     addEventListener('pageshow',e => { if (e.persisted) location.reload(); });
     connect();
   };
+  /* The text field for chat and signs (src/talk.c). 1 is a line, 2 a sign. */
+  {
+    const bar = document.getElementById('talk'), field = document.getElementById('talk-text'), hint = document.getElementById('talk-hint');
+    const say = document.getElementById('talk-say'), sign = document.getElementById('talk-sign');
+    let first = 1, leaving = 0;
+    // The game's font has plain Latin letters only.
+    const plain = s => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d\u201e]/g, '"')
+      .replace(/[\u2010-\u2015]/g, '-').replace(/[^\x20-\x7e]/g, '').replace(/ +/g, ' ').trim();
+    Module.openTalk = (kind, text) => {
+      clearTimeout(leaving);
+      if (text || kind !== first) field.value = text;
+      first = kind;
+      Module.talking = kind;
+      say.hidden = !Module.talkOnline;
+      say.classList.toggle('first', kind === 1);
+      sign.classList.toggle('first', kind === 2);
+      field.placeholder = kind === 1 ? 'Say something…' : 'Write on the sign…';
+      hint.textContent = Module.talkOnline ? 'A sign goes down at your feet. Send it without text to take it away.' : 'It goes down at your feet. Send it without text to take it away.';
+      bar.hidden = false;
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    };
+    function close() {
+      clearTimeout(leaving);
+      if (bar.hidden) return;
+      bar.hidden = true;
+      Module.talking = 0;
+      field.blur();
+      Module.canvas.focus();
+    }
+    function send(kind) {
+      const text = plain(field.value);
+      if (!text && (kind === 1 || field.value.trim())) {
+        if (field.value.trim()) hint.textContent = 'Only plain letters, digits and punctuation can be shown.';
+        else close();
+        return;
+      }
+      Module.talkSent = [kind, text];
+      field.value = '';
+      close();
+    }
+    say.onclick = () => send(1);
+    sign.onclick = () => send(2);
+    document.getElementById('talk-close').onclick = () => { field.value = ''; close(); };
+    bar.onsubmit = e => { e.preventDefault(); send(first); };
+    // Tapping the game closes the field and keeps what was typed for the next time.
+    bar.addEventListener('focusout', e => { if (!bar.contains(e.relatedTarget)) leaving = setTimeout(close, 250); });
+    bar.addEventListener('focusin', () => clearTimeout(leaving));
+    // The game listens on the window too. This listener is there first and keeps typing from it;
+    // releases go through, or a key held while the field opened would stay down.
+    for (const type of ['keydown', 'keypress']) window.addEventListener(type, e => {
+      if (!bar.contains(e.target)) return;
+      e.stopImmediatePropagation();
+      if (e.repeat && !field.value) e.preventDefault();          // the key that opened it, still held
+      if (type === 'keydown' && e.key === 'Escape') close();
+    }, true);
+    // Phones show the keyboard only if the field gets the focus inside the touch event itself.
+    Module.tapTalk = (event, f) => {
+      const b = Module.talkButton, inside = (x, y) => b && x >= b[0] * f.w && x <= (b[0] + b[2]) * f.w && y >= b[1] * f.h && y <= (b[1] + b[3]) * f.h;
+      if (!bar.hidden || !inside(f.sx, f.sy) || !inside(f.x, f.y)) return;
+      event.preventDefault();
+      Module.openTalk(Module.talkOnline ? 1 : 2, '');
+    };
+  }
   // The map so far, one bit per tile, for one floor of one mine. It stays in this browser.
   let mapOf = '';
   Module.recallMap = mine => {
@@ -246,6 +325,7 @@
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') keepMap(); });
   /* keyboard focus for desktop browsers; stop the page from scrolling on touch */
   window.addEventListener('pointerdown', function (event) {
+    if (document.getElementById('talk').contains(event.target)) return;
     Module.canvas.focus();
     /* A whole tap can land between two WebGL frames. Remember the leading edge. */
     if (!event.isPrimary && event.pointerType === 'touch' && event.button === 0) {
@@ -265,6 +345,7 @@
     return { x: t.clientX - r.left, y: t.clientY - r.top, w: r.width, h: r.height };
   }
   window.addEventListener('touchstart', function (event) {
+    if (document.getElementById('talk').contains(event.target)) return;
     for (const t of event.changedTouches) {
       const p = touchPoint(t);
       Module.delveFingers.set(t.identifier | 0, { sx: p.x, sy: p.y, x: p.x, y: p.y, w: p.w, h: p.h });
@@ -280,9 +361,13 @@
   }, true);
   function lift(event) {
     if (event.type === 'touchcancel') Module.delveSecond = null;
-    for (const t of event.changedTouches) Module.delveFingers.delete(t.identifier | 0);
+    for (const t of event.changedTouches) {
+      const f = Module.delveFingers.get(t.identifier | 0);
+      if (f && event.type === 'touchend') Module.tapTalk(event, f);
+      Module.delveFingers.delete(t.identifier | 0);
+    }
   }
-  window.addEventListener('touchend', lift, true);
+  window.addEventListener('touchend', lift, { capture: true, passive: false });
   window.addEventListener('touchcancel', lift, true);
   window.addEventListener('blur', function () { Module.delveFingers.clear(); Module.delvePress = 0; Module.delveSecond = null; });
   document.addEventListener('touchmove', function (event) { event.preventDefault(); }, { passive: false });

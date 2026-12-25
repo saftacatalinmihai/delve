@@ -185,6 +185,7 @@ static const Prompt KEY_NOTES[] = {
     { "S", "Dig straight down" },           { "M", "Show the map" },
     { "1 - 4", "Pick a block" },            { "V", "Sound on or off" },
     { "SHIFT LMB", "Place that block" },    { "WHEEL", "Zoom" },
+    { "T", "Talk to other players" },       { "G", "Write or clear a sign" },
 };
 static const Prompt TOUCH_NOTES[] = {
     { "MOVE", "Drag to walk, up to jump" }, { "WEAPON", "Tap its name to swap" },
@@ -192,6 +193,7 @@ static const Prompt TOUCH_NOTES[] = {
     { "PLACE", "Then tap where to build" }, { "DASH", "Slip through danger" },
     { "SLOTS", "Pick a block to place" },   { "FORGE", "Buy gear with ore, gold" },
     { "MAP", "See where you have been" },   { "MUTE", "Sound on or off" },
+    { "CHAT", "Talk, or leave a sign" },    { "?", "Show these notes" },
 };
 
 static void notes_draw(const GameState *game, int w, int h)
@@ -592,7 +594,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
         floor_banner_draw(game,w,h);
         /* Clear of the party's size and, on touch screens, the small view buttons. */
         int beside = game->touch_mode && compact && w>=680;
-        gains_draw(game,beside?160:game->touch_mode && w>=500 && w<680 && h<420?85:side,!game->touch_mode ? (compact?96:132) : w<500 ? (h<700 ? 245 : 310) : w<680 ? 145 : beside ? 108 : 180,compact?3:4);
+        gains_draw(game,beside?208:game->touch_mode && w>=500 && w<680 && h<420?85:side,!game->touch_mode ? (compact?96:132) : w<500 ? (h<700 ? 302 : 310) : w<680 ? 145 : beside ? 130 : 238,compact?3:4);
     }
     if (!game->forge_open && game->notice_time>0 && r->mode==GM_PLAYING)
     {

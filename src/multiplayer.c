@@ -57,6 +57,7 @@ static void network_capture_frame(GameState *game, const GameConfig *config)
     memcpy(f->pickups,game->pickups,r->pickup_count*sizeof(Pickup));
     memcpy(f->surface_y,game->surface_y,sizeof f->surface_y);
     memcpy(f->tiles,game->tiles,sizeof f->tiles);
+    f->talk = game->talk;
 }
 
 static void network_publish(GameState *game, const GameConfig *config)
@@ -156,8 +157,11 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
     net->count = !net->dedicated;
     run->run_time += NET_DT;
     descend = 0;
+    net->talk_budget = fminf(TALK_PER_SECOND,net->talk_budget+TALK_PER_SECOND*NET_DT);
+    net->talk_wait[0] -= NET_DT;
     if (!net->dedicated)
     {
+        talk_order(game,0,&local,local.sequence-1);
         network_move(game,config,local,local.sequence-1);
     }
     for (slot = 1; slot < limit; slot++)
@@ -169,6 +173,7 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
         {
             net->sessions[slot] = session;
             *g = (Guest){0};
+            net->talk_wait[slot] = 0;
             if (session)
             {
                 g->id = 2 + net->next_id++;
@@ -185,6 +190,8 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
         }
         net->commands[slot] = cmd;
         network_guest_tick(game,g,config,cmd,0);
+        net->talk_wait[slot] -= NET_DT;
+        talk_order(game,slot,&cmd,g->processed);
         if (cmd.sequence > g->processed) g->processed = cmd.sequence;
     }
     net->count += count;
@@ -206,6 +213,7 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
         floor_enter(game,config);
         run->portal_flash = 1;
     }
+    signs_update(game);
     bolts_update(game,NET_DT);
     enemy_array_update(game,config,NET_DT);
     pickup_array_update(game,config,NET_DT);
@@ -250,7 +258,7 @@ static int frame_valid(const NetFrame *f)
         if (f->pickups[i].item >= ITEM_COUNT || !(fabsf(f->pickups[i].x) < 2000 && fabsf(f->pickups[i].y) < 2000)) return 0;
     for (i = 0; i < WORLD_WIDTH; i++) if (f->surface_y[i] < 0 || f->surface_y[i] >= WORLD_HEIGHT) return 0;
     for (i = 0; i < sizeof f->tiles; i++) if (tiles[i] >= TK_COUNT) return 0;
-    return 1;
+    return talk_valid(&f->talk);
 }
 
 static void network_predict(GameState *game, const GameConfig *config, Command cmd)
@@ -277,6 +285,7 @@ static int network_receive(GameState *game, GameConfig *config)
         net->use = net->place = 0;
         net->pending_actions = net->pending_recipe = 0;
         net->action_tick = 0;
+        net->say_tick = net->pending_say = 0;
         net->accumulator = 0;
         return 0;
     }
@@ -290,6 +299,8 @@ static int network_receive(GameState *game, GameConfig *config)
     config->max_health = f->max_health;
     if (net->applied == stats.tick) return 1;
     reset = !net->applied || net->frame.epoch != f->epoch;
+    game->talk = f->talk;
+    if (!net->applied) game->heard = f->talk.serial;       /* said before we came */
     net->local = stats.slot;
     net->applied = stats.tick;
     net->blend = 0;
@@ -369,6 +380,7 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
     net->jump_pressed |= input.jump_pressed;
     if (use) { net->use = (uint8)use; net->place = !!place; net->use_aim = aim; }
     net->accumulator += dt;
+    net->say_wait -= dt;
 #if defined(__EMSCRIPTEN__)
     net->blend = fminf(1,net->blend+dt*20); /* gateway publishes at 20 Hz */
 #else
@@ -403,6 +415,17 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         cmd.actions = net->actions;
         cmd.recipe = net->recipe;
         cmd.slot = (uint8)game->run->hotbar_index;
+        if (net->pending_say && net->say_wait <= 0)
+        {
+            net->say_tick = cmd.sequence;
+            net->say_kind = net->pending_say;
+            memcpy(net->say,net->pending_text,sizeof net->say);
+            net->pending_say = 0;
+            net->say_wait = TALK_WAIT + 0.3f;
+        }
+        cmd.say_tick = net->say_tick;
+        cmd.say_kind = net->say_kind;
+        memcpy(cmd.say,net->say,sizeof net->say);
         if (net->local)
         {
             net->inputs[cmd.sequence%INPUT_HISTORY] = cmd;
@@ -413,6 +436,20 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         else network_host_tick(game,config,cmd);
 #endif
     }
+}
+
+/* Top left, between the last two updates. */
+static Vector2 network_guest_at(const GameState *game, const GameConfig *config, uint32 slot)
+{
+    const Multiplayer *net = &game->net;
+    const Guest *g = &net->frame.guests[slot], *old = &net->previous[slot];
+    float x = g->body.x, y = g->body.y;
+    if (config->smooth_guests && net->local && old->id == g->id && fabsf(old->body.x-x)+fabsf(old->body.y-y) < 3)
+    {
+        x = old->body.x + (x-old->body.x)*net->blend;
+        y = old->body.y + (y-old->body.y)*net->blend;
+    }
+    return vector2_make(x,y);
 }
 
 /* Everyone in view is drawn, until they stand so deep that nothing of the ones
@@ -433,22 +470,19 @@ static void network_draw_players(const GameState *game, const GameConfig *config
     memset(taken, 0, sizeof taken);
     for (i = DELVE_PLAYERS; i-- > 0;)
     {
-        const Guest *g = &net->frame.guests[i], *old = &net->previous[i];
+        const Guest *g = &net->frame.guests[i];
         float x = g->body.x, y = g->body.y;
         uint16 *cell;
         if (!g->id || i == net->local) continue;
         if (x < game->light_x0-2 || x > game->light_x0+game->light_width ||
             y < game->light_y0-3 || y > game->light_y0+game->light_height) continue;
-        if (config->smooth_guests && net->local && old->id == g->id && fabsf(old->body.x-x)+fabsf(old->body.y-y) < 3)
-        {
-            x = old->body.x + (x-old->body.x)*net->blend;
-            y = old->body.y + (y-old->body.y)*net->blend;
-        }
+        at[count] = network_guest_at(game,config,i);
+        x = at[count].x;
+        y = at[count].y;
         cell = &taken[clamp_int32((int32)((y - (float)game->light_y0 + 3) * CROWD_CELL), 0, (LIGHT_MAX_H + 4) * CROWD_CELL - 1)]
                      [clamp_int32((int32)((x - (float)game->light_x0 + 2) * CROWD_CELL), 0, (LIGHT_MAX_W + 4) * CROWD_CELL - 1)];
         buried[count] = *cell == CROWD_DEPTH;
         *cell += !buried[count];
-        at[count] = vector2_make(x,y);
         seen[count++] = (uint16)i;
     }
     for (i = count; i-- > 0;)
