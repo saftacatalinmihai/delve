@@ -100,6 +100,48 @@ def run(miners, seconds, each):
                 m.command()
 
 
+def many_networks(port):
+    """IPv6: everybody of one /48 speaks from one allowance, and two /48 have two."""
+    listener = join(port, '203.0.113.9')
+    near, far = ([join(port, f'2001:db8:{home}:{i:x}::1') for i in range(10)] for home in ('a', 'b'))
+    count, due = 0, 0
+
+    def everybody_talks(now):                                       # one after the other: the page keeps sixteen lines
+        nonlocal count, due
+        if now > due:
+            due = now + 0.08
+            count += 1
+            name, miners = (('near', near), ('far', far))[count % 2]
+            miners[count // 2 % 10].command(f'{name} {count}')
+
+    def heard(name):
+        return sum(line.startswith(name) for line in listener.heard)
+    run([listener] + near + far, 10, everybody_talks)
+    first = heard('near'), heard('far')
+    # While they are silent, 12,000 other addresses come by: more than the server remembers. The /48 must not be forgotten.
+    visitor, begun = 0, time.monotonic()
+
+    def others_come_by(now):
+        nonlocal visitor
+        visits = [socket.create_connection(('127.0.0.1', port), 5) for _ in range(100)]    # answered at the next tick, all together
+        for s in visits:
+            visitor += 1
+            s.sendall(f'GET /healthz HTTP/1.1\r\nHost: x\r\nCF-Connecting-IP: 2001:db8:c:{visitor:x}::1\r\n\r\n'.encode())
+        for s in visits:
+            assert b' 200 ' in s.recv(4096)
+            s.close()
+    while visitor < 12000:
+        run([listener] + near + far, 0.1, others_come_by)
+    silent, due = time.monotonic() - begun, 0
+    run([listener] + near + far, 3, everybody_talks)
+    then = heard('near') - first[0], heard('far') - first[1]
+    print(f'IPv6, twice ten players with a /64 each of one /48: {first[0]} and {first[1]} lines in 10 s, {then[0]} and {then[1]} in 3 s after {silent:.0f} s of silence and {visitor} strangers', flush=True)
+    assert all(12 <= n <= 19 for n in first), first                 # twelve and one every two seconds, not twelve for each /64
+    assert all(n <= (silent + 4) / 2 + 2 for n in then), (silent, then)     # what has come back meanwhile, not a new dozen
+    for m in [listener] + near + far:
+        m.s.close()
+
+
 def join(port, ip):
     for _ in range(40):
         m = Miner(port, ip)
@@ -163,7 +205,8 @@ def measure(port):
     print(f'coming back after a flood: {again} lines in 8 s. Four people in one home: {at_home} of {len(said)} lines in a minute heard', flush=True)
     assert all(results[n][0] == results[n][1] for n in (0, 1)) and results[5][0] >= 0.9 * results[5][1] and results[5][2] < 6, results
     assert again <= 6 and at_home == len(said) == 36
-    print('talk allowance passed: honest players are heard among 20 loud ones from five addresses, a new connection brings nothing, a home can talk')
+    many_networks(port)
+    print('talk allowance passed: honest players are heard among 20 loud ones from five addresses, a new connection brings nothing, a home can talk, an IPv6 /48 is one address')
 
 
 def main():

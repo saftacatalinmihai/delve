@@ -51,7 +51,7 @@ typedef struct {
     uint8 address[16];
     double seen;
     float joins, requests, orders;         /* tokens; orders: chat and signs */
-    uint32 players, visits;                /* playing; still taking an answer */
+    uint32 players, visits, speakers;      /* playing; still taking an answer; connections whose chat and signs count here */
     uint8 used;
 } Network;
 
@@ -65,7 +65,7 @@ typedef struct {
     uint32 second, packets;
     double heard, shared, due, next_key;   /* last bytes in, last state out, deadline, earliest next key */
     double last;                           /* deadline of a whole answer; due moves with every byte taken */
-    Network *network;
+    Network *network, *speaker;            /* speaker: whose allowance its chat and signs use, see speaker_find */
     uint8 *rest;                           /* what the socket did not take, on the heap */
     uint32 rest_size, rest_sent;
     const uint8 *page;                     /* or part of the page, which lives forever */
@@ -133,7 +133,7 @@ static void network_refill(Network *n, double now)
     n->seen = now;
 }
 
-/* NULL if every place in the set belongs to somebody who is playing. */
+/* NULL if every place in the set belongs to somebody who is connected. */
 static Network *network_find(const uint8 *address, double now)
 {
     uint64 hash = 14695981039346656037ull ^ server.hash_key;
@@ -148,7 +148,7 @@ static Network *network_find(const uint8 *address, double now)
             network_refill(&set[i], now);
             return &set[i];
         }
-        if (set[i].players || set[i].visits) continue;
+        if (set[i].players || set[i].visits || set[i].speakers) continue;
         if (!oldest || !set[i].used || (oldest->used && set[i].seen < oldest->seen)) oldest = &set[i];
     }
     if (!oldest) return NULL;
@@ -157,9 +157,26 @@ static Network *network_find(const uint8 *address, double now)
     oldest->joins = (float)server.join_burst;
     oldest->requests = (float)server.request_burst;
     oldest->orders = (float)server.talk_burst;
-    oldest->players = oldest->visits = 0;
+    oldest->players = oldest->visits = oldest->speakers = 0;
     oldest->used = 1;
     return oldest;
+}
+
+/* Whose allowance somebody at this address speaks from. An IPv6 home has up to
+   256 networks of the kind address_find makes, a rented server or a free tunnel
+   65,536: they all speak as one, their /48. The caller must hold own, or this
+   could throw it out. If there is no place for the /48, own has to do. */
+static Network *speaker_find(const uint8 *address, Network *own, double now)
+{
+    static const uint8 four[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };    /* IPv4 inside IPv6 */
+    uint8 shared[16];
+    Network *speaker;
+    if (!memcmp(address, four, sizeof four)) return own;
+    memcpy(shared, address, 6);
+    memset(shared + 6, 0, 10);
+    shared[15] = 1;                        /* not the first network of the /48: that one ends in zero */
+    speaker = network_find(shared, now);
+    return speaker ? speaker : own;
 }
 
 static int token_take(float *tokens, double rate, uint32 burst)
@@ -182,6 +199,7 @@ static void conn_drop(Conn *c)
     }
     if (c->network && c->network->players && (c->state == CONN_PLAYER || c->state == CONN_CLOSING)) c->network->players--;
     if (c->network && c->state == CONN_REPLY) c->network->visits--;
+    if (c->speaker) c->speaker->speakers--;
     if (c->rest || c->page) server.conns_waiting--;
     close(c->fd);                          /* leaves the epoll set by itself */
     free(c->rest);
@@ -370,18 +388,18 @@ static void server_share(double now)
     sample(&server.send_us, server_now() - start);
 }
 
-/* What everybody hears counts for the address it comes from: all its players
-   together may say or write talk_burst things at once, and talk_rate a second
-   for good. Anything more never becomes an order, so it takes nothing from the
-   room's allowance, nor from what the filter may ask in a day. */
+/* What everybody hears counts for the address it comes from (speaker_find): all
+   its players together may say or write talk_burst things at once, and talk_rate
+   a second for good. Anything more never becomes an order, so it takes nothing
+   from the room's allowance, nor from what the filter may ask in a day. */
 static int player_command(Conn *c, const uint8 *data, uint32 size, double now)
 {
     RoomSession *s = &sessions[c->guest];
     const uint32 before = room_command_latest(s)->say_tick;
     if (!room_command_bytes((unsigned)c->guest, data, size, now)) return 0;
     if (room_command_latest(s)->say_tick == before) return 1;
-    network_refill(c->network, now);
-    if (token_take(&c->network->orders, server.talk_rate, server.talk_burst)) return 1;
+    network_refill(c->speaker, now);
+    if (token_take(&c->speaker->orders, server.talk_rate, server.talk_burst)) return 1;
     s->queue[s->queued - 1u].say_tick = before;
     server.talk_rejects++;
     return 1;
@@ -700,6 +718,8 @@ static void join(Conn *c, const char *head, uint32 size, uint32 used, double now
     c->state = CONN_PLAYER;
     c->network = network;
     network->players++;
+    c->speaker = speaker_find(address, network, now);
+    c->speaker->speakers++;
     c->heard = c->shared = now;
     c->guest = -1;
     /* What came after the request stays for the frame reader. */
@@ -1099,7 +1119,7 @@ static void usage(void)
            "  --ws-rate R --ws-burst N                joins per second and address (0.25, 8)\n"
            "  --global-ws-rate R --global-ws-burst N  joins per second in total (2, 24)\n"
            "  --http-rate R --http-burst N            page requests per second and address (1, 20)\n"
-           "  --talk-rate R --talk-burst N            lines and signs per second and address (0.5, 12)\n"
+           "  --talk-rate R --talk-burst N            lines and signs per second and address, or IPv6 /48 (0.5, 12)\n"
            "  --save PATH            persistent Marshal v4 world, with PATH.prev as its backup\n"
            "  --save-interval S      seconds between checkpoints while someone plays (5)\n"
            "  --upstream IPv4:PORT   join a native Delve host instead of running the mine here\n"
