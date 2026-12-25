@@ -37,7 +37,21 @@ Pass `--save /path/to/world.marshal` (and optionally `--save-interval 5.0`, rang
 ### Durable vs. transient state
 
 - **Durable (`world.marshal`):** Uses Delve's existing self-describing Marshal v4 layout (`SAVE_VERSION = 4`), validated by `save_bind`, 64-bit FNV-1a `snapshot_checksum`, and semantic world invariants before binding. Preserves mined and placed terrain (`tiles`, `surface_y`), floor (`floor`, `portal_x`, `portal_y`, `run_seed`, `rng_state`), shared inventory (`inventory`, `gold`, `tonics`), shared upgrades and progression (`gear`, `level`, `xp`, `seals`, `wardens`, `kills`, `run_time`), live enemies (including the Hollow Warden), and ground pickups.
-- **Transient (memory only):** Guest IDs, WebSocket sessions, command inputs, the shared wire state, bolts, and particles are never persisted. After any restart, `active_sessions == 0`, no ghost guests exist, and fresh players spawn cleanly into the preserved mine.
+- **Durable, but worth no more than a walk (`world.marshal.players`):** Where each player left their miner: position, health, facing, tool in hand, the seed and floor it was on, and when. See [Players who come back](#players-who-come-back).
+- **Transient (memory only):** Guest IDs, WebSocket sessions, command inputs, the shared wire state, bolts, and particles are never persisted. After any restart, `active_sessions == 0`, no ghost guests exist, and new players spawn cleanly into the preserved mine.
+- **Lost by a refresh:** the explored part of the map, the weapon in hand (back to the blade) and the settings (sound, zoom). They only ever lived in the page.
+
+### Players who come back
+
+A browser gets a random 128-bit token in a cookie and continues with the same miner after a refresh, a lost connection, a restart of the server, or days later.
+
+- The cookie comes only with the answer to the WebSocket, never with the page, which may be cached: a cached cookie would make many people the same miner. On an `https` origin it is `__Host-delve` (`Secure`), on plain `http` it is `delve`. Both are `HttpOnly`, `SameSite=Lax` and last 400 days from the last join. The blog is on the same site, so its iframe and the game's own page share it.
+- Only a token this server gave out and still knows counts. Anything else is a new player with a new token, never an error. The token is a secret: it is not logged, not on `/healthz`, and nothing made from it reaches other players.
+- The miner continues in place if the seed and floor are the same and nobody has filled the spot. If somebody has, it starts at the ledge, still as hurt as it was. If the others went deeper meanwhile, it starts there like anybody else. The tool stays in hand in every case.
+- The newest connection owns the miner. After a refresh the old connection is often still open; the new one starts from its miner. The old one is not thrown out, because it may be a second tab, but it is no longer remembered.
+- Somebody is remembered after holding buttons for a second in total. At most 8,192 players are kept, and a new one replaces the longest unseen. Without `--save` all this lasts until the server stops. `--upstream` has none of it.
+
+The file is a Marshal handle of its own (`players_version`, `players`) followed by an 8-byte checksum of it, mode `0600` because of the tokens. It is written after the world by the same thread, only if something changed. If it is missing, everybody starts at the ledge. If it is damaged or of another version, it is moved to `world.marshal.players.corrupt.<epoch>` and the same happens. It never keeps the mine from opening. Deleting it while the server is stopped is always safe.
 
 ### Atomic two-generation commits
 
@@ -79,11 +93,11 @@ Every commit uses two independent inodes in the same directory:
 The save format is independent of the wire protocol. A world written by this server loads in the previous one and the other way round.
 
 1. Build and test from a clean checkout. Rebuilding does not deploy.
-2. Archive the staged binaries, `run-gateway.sh` and `data/world.marshal*`.
+2. Archive the staged binaries, `run-gateway.sh` and `data/world.marshal*`, which includes the players' file. Keep that archive private.
 3. Replace the staged binaries together. The page and the server must have the same protocol (`delve-server --schema`); an open tab from an older version reloads itself once.
 4. `systemctl --user restart delve-public.service`, then check `/healthz` and join with two browsers.
 
-To roll back, stop the service, restore the archived binaries and `run-gateway.sh`, keep the **current** `data/world.marshal*`, and start it again.
+To roll back, stop the service, restore the archived binaries and `run-gateway.sh`, keep the **current** `data/world.marshal*`, and start it again. A server from before `world.marshal.players` ignores that file and the cookie, and the next one that knows them picks both up again.
 
 ### Carrying a world out of a running server
 
@@ -100,6 +114,7 @@ LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
 - Two-player browser & touch check (against a fresh `--peaceful` gateway): `uv run --with playwright python tests/online.py http://127.0.0.1:8787/`
 - End-to-end persistence, restart, SIGKILL/interrupted-write, corruption-recovery, fail-closed, and carry-forward migration test: `uv run --with playwright python tests/persistence_test.py`
 - Cross-origin HTTPS blog preview verification: run `build/https-blog.py` + `uv run --with playwright python build/blog-test.py`
-- Entry, rate limits, silent clients, hostile requests and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
+- Players who come back, in a real browser (refresh, reopened, server restarted or killed, second profile, two tabs, inside another host's page): `uv run --with playwright python tests/return_test.py [chromium|firefox|webkit]`. Firefox needs `xvfb-run -a` in front.
+- Entry, rate limits, silent clients, hostile requests and cookies, and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
 - A crowd over real WebSockets, against a disposable local gateway only: `make build/crowd`, then `build/crowd PORT MINERS SECONDS`
 - What a crowd costs without sockets, with every snapshot decoded and compared: `make build/bench_wire`, then `build/bench_wire 1000 crowd human 20`

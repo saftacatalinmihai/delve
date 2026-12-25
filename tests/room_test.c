@@ -569,6 +569,247 @@ static void test_upstream_mode(void)
     ms_close(native_host.net.stream);
 }
 
+/* ---- players who come back ---- */
+static const uint64 ANNA[2] = { 0x1111u, 0xA11Au }, BORIS[2] = { 0x2222u, 0xB0B0u };
+
+/* One tick. Returns nonzero when there is a new state to hand out. */
+static int step(double *now)
+{
+    room_tick(*now += 1.0 / 60);
+    return room_share(&share_bytes, &share_length);
+}
+
+static Player *body_of(int guest) { return &room.net.frame.guests[guest + 1].body; }
+
+/* Hold a button for some ticks, the third tool in hand. */
+static void play(int guest, uint32 ticks, double *now)
+{
+    static Command cmd;
+    Command last = *room_command_latest(&sessions[guest]);
+    uint32 i;
+    cmd = (Command){0};
+    cmd.sequence = last.sequence;
+    cmd.right = 1;
+    cmd.speed = 1;                       /* barely moving */
+    cmd.slot = 2;
+    for (i = 0; i < ticks; i++)
+    {
+        cmd.sequence++;
+        assert(room_command((unsigned)guest, &cmd, *now));
+        step(now);
+    }
+}
+
+/* Somewhere out in the rock: a small hollow with a floor, far from the ledge. */
+static void hollow_out(int guest, int32 x, int32 y)
+{
+    int32 i;
+    for (i = 0; i < 9; i++) room.tiles[y + i / 3][x + i % 3] = TK_AIR;
+    for (i = 0; i < 3; i++) room.tiles[y + 3][x + i] = TK_STONE;
+    body_of(guest)->x = (float)x + 1.25f;
+    body_of(guest)->y = (float)(y + 3) - PLAYER_HEIGHT - 0.001f;
+    body_of(guest)->vx = body_of(guest)->vy = 0;
+}
+
+static int arrive(const uint64 token[2], double *now)
+{
+    int guest = room_join();
+    assert(guest >= 0);
+    room_resume((unsigned)guest, token);
+    step(now);
+    return guest;
+}
+
+static int at_the_ledge(int guest) { return fabsf(body_of(guest)->x - WORLD_WIDTH / 2) < 5; }
+
+static void test_players_come_back(void)
+{
+    Client *mine = &clients[0], *other = &clients[1];
+    double now = 1;
+    int32 full;
+    int a, b, c, t;
+    Player was;
+    memset(clients, 0, sizeof clients);
+    assert(room_set_limit(4) && room_start(NULL, 0, 1));
+    full = health_limit(room.run, &rules);
+    b = arrive(BORIS, &now);
+
+    /* looking in is not worth remembering, nor is anybody without a token */
+    a = arrive(ANNA, &now);
+    assert(room_token_known(ANNA) && at_the_ledge(a));             /* while here */
+    room_leave((unsigned)a);
+    assert(!room_token_known(ANNA) && !remembered_count);
+    assert(!room_token_known((const uint64[2]){0, 0}));
+    a = room_join();
+    step(&now);
+    play(a, ROOM_PLAYED_TICKS + 1u, &now);
+    room_leave((unsigned)a);
+    assert(!remembered_count);
+
+    /* place, health, facing and tool come back, and everybody sees where */
+    a = arrive(ANNA, &now);
+    play(a, ROOM_PLAYED_TICKS, &now);
+    hollow_out(a, 200, 300);
+    body_of(a)->health = 3;
+    for (t = 0; t < 60; t++) step(&now);                           /* silent for a second: the hand keeps its tool */
+    body_of(a)->facing_left = 1;
+    was = *body_of(a);
+    assert(was.on_ground && was.health == 3);
+    room_leave((unsigned)a);
+    assert(room_token_known(ANNA) && remembered_count == 1);
+    while (!step(&now)) {}
+    receive(other, (unsigned)b);
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->x == was.x && body_of(a)->y == was.y && body_of(a)->health == 3 && body_of(a)->facing_left);
+    assert(room.net.frame.guests[a + 1].tool.slot == 2 && !room.net.frame.guests[a + 1].processed);
+    while (!step(&now)) {}
+    assert(receive(other, (unsigned)b) && other->kind == WIRE_SNAPSHOT);     /* an arrival far from the ledge needs no key */
+    assert_miners(other, (unsigned)b);
+    assert(receive(mine, (unsigned)a) && mine->own.body.health == 3 && mine->own.tool.slot == 2);
+    assert_miners(mine, (unsigned)a);
+    assert(body_of(a)->x == was.x && fabsf(body_of(a)->y - was.y) < 0.01f);
+
+    /* hurt while standing idle after a return: leaving again must not heal */
+    body_of(a)->health = 1;
+    room_leave((unsigned)a);
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->health == 1 && body_of(a)->x == was.x);
+
+    /* a refresh whose old connection is still there: the new one starts from the living miner */
+    body_of(a)->health = 2;
+    hollow_out(a, 220, 310);
+    c = arrive(ANNA, &now);
+    assert(c != a && body_of(c)->x == body_of(a)->x && body_of(c)->health == 2);
+    assert(sessions[a].session_id);                                /* and nobody is thrown out */
+    hollow_out(a, 240, 320);
+    hollow_out(c, 260, 330);
+    was = *body_of(c);
+    play(a, 200, &now);
+    room_leave((unsigned)c);
+    room_leave((unsigned)a);                                       /* the old one must not have the last word */
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->x == was.x);
+
+    /* both arrive before the next tick */
+    room_leave((unsigned)a);
+    a = room_join();
+    room_resume((unsigned)a, ANNA);
+    c = room_join();
+    room_resume((unsigned)c, ANNA);
+    room_leave((unsigned)a);
+    step(&now);
+    assert(body_of(c)->x == was.x && body_of(c)->health == 2);
+    room_leave((unsigned)c);
+
+    /* somebody filled the place: back to the ledge, but no better for it */
+    room.tiles[332][261] = TK_STONE;
+    a = arrive(ANNA, &now);
+    assert(at_the_ledge(a) && body_of(a)->health == 2 && room.net.frame.guests[a + 1].tool.slot == 2);
+    hollow_out(a, 200, 300);
+    room_leave((unsigned)a);
+
+    /* the others went deeper: a normal start with the same tool */
+    room.run->floor++;
+    floor_enter(&room, &rules);
+    a = arrive(ANNA, &now);
+    assert(at_the_ledge(a) && body_of(a)->health == full && room.net.frame.guests[a + 1].tool.slot == 2);
+    hollow_out(a, 200, 300);
+    room_leave((unsigned)a);
+
+    /* what a file could claim */
+    {
+        static const float bad[] = { NAN, INFINITY, -INFINITY, -1, -1e30f, 1e30f, WORLD_WIDTH, WORLD_WIDTH - 0.5f };
+        Remembered good = remembered[0], *r = &remembered[0];
+        uint32 i;
+        for (i = 0; i < 2u * ARRAY_COUNT(bad); i++)
+        {
+            *r = good;
+            if (i % 2u) r->x = bad[i / 2u]; else r->y = bad[i / 2u] == -1 ? -21 : bad[i / 2u];
+            a = arrive(ANNA, &now);
+            assert(at_the_ledge(a) && body_of(a)->health > 0);
+            assert(!sessions[a].back);
+            room_leave((unsigned)a);
+        }
+        *r = good;
+        r->health = 0;
+        a = arrive(ANNA, &now);
+        assert(at_the_ledge(a) && body_of(a)->health == full);
+        room_leave((unsigned)a);
+        *r = good;
+        r->health = 9999;
+        r->slot = 200;
+        r->facing_left = 77;
+        a = arrive(ANNA, &now);
+        assert(body_of(a)->x == good.x && body_of(a)->health == full && body_of(a)->facing_left == 1);
+        assert(room.net.frame.guests[a + 1].tool.slot < HOTBAR_COUNT);
+        room_leave((unsigned)a);
+        *r = good;
+        r->seed++;
+        a = arrive(ANNA, &now);
+        assert(at_the_ledge(a));
+        room_leave((unsigned)a);
+    }
+    room_stop();
+    assert(!remembered_count && !room_token_known(ANNA));
+}
+
+/* The longest unseen makes way, whoever holds its number now. */
+static void test_remembering_is_bounded(void)
+{
+    double now = 1;
+    uint64 t0, join_us = 0, leave_us = 0, token[2] = { 7, 0 };
+    uint32 i;
+    int a, b;
+    assert(room_set_limit(4) && room_start(NULL, 0, 1));
+    for (i = 0; i < ROOM_REMEMBERED; i++)
+    {
+        remembered[i] = (Remembered){ .token = { i + 1000u, 5 }, .seen = 5000u + i, .seed = room.run->run_seed, .floor = 1, .health = 4, .x = 9, .y = -3 };
+    }
+    remembered_count = ROOM_REMEMBERED;
+    memcpy(remembered[77].token, ANNA, sizeof ANNA);
+    remembered[77].seen = 1;
+    remembered[78].seen = 2;
+    a = room_join();
+    room_resume((unsigned)a, ANNA);                                /* she is the longest unseen, but already back */
+    b = room_join();
+    room_resume((unsigned)b, BORIS);
+    step(&now);
+    assert(body_of(a)->x == 9);
+    play(b, ROOM_PLAYED_TICKS, &now);
+    room_leave((unsigned)b);
+    assert(remembered_count == ROOM_REMEMBERED && room_token_known(BORIS) && room_token_known(ANNA));
+    body_of(a)->x = 12;
+    body_of(a)->y = -3;
+    room_leave((unsigned)a);
+    assert(remembered_count == ROOM_REMEMBERED && room_token_known(ANNA) && room_token_known(BORIS));
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->x == 12);
+    room_leave((unsigned)a);
+    /* a visitor who only looked in pushes nobody out */
+    memcpy(remembered[500].token, token, sizeof token);
+    remembered[500].seen = 1;
+    a = arrive((const uint64[2]){ 8, 8 }, &now);
+    room_leave((unsigned)a);
+    assert(room_token_known(token));
+
+    for (i = 0; i < 2000u; i++)
+    {
+        token[1] = i + 1u;
+        t0 = room_now_us();
+        room_token_known(token);                                   /* what a join asks: nobody by that name, everyone is looked at */
+        a = room_join();
+        room_resume((unsigned)a, token);
+        join_us += room_now_us() - t0;
+        step(&now);
+        sessions[a].played = ROOM_PLAYED_TICKS;
+        t0 = room_now_us();
+        room_leave((unsigned)a);
+        leave_us += room_now_us() - t0;
+    }
+    printf("with %u players remembered: %.1f us to join, %.1f us to leave as a newcomer\n", ROOM_REMEMBERED, (double)join_us / 2000, (double)leave_us / 2000);
+    room_stop();
+}
+
 static int find_quarantine_file(const char *dir_path, const char *prefix)
 {
     DIR *dir = opendir(dir_path);
@@ -892,6 +1133,156 @@ static void test_persistence_and_recovery(void)
     }
 }
 
+/* Removes them too. */
+static uint32 take_quarantined(const char *dir_path, const char *prefix)
+{
+    DIR *dir = opendir(dir_path);
+    struct dirent *ent;
+    char path[600];
+    uint32 found = 0;
+    assert(dir != NULL);
+    while ((ent = readdir(dir)) != NULL)
+    {
+        if (strncmp(ent->d_name, prefix, strlen(prefix))) continue;
+        snprintf(path, sizeof path, "%s/%s", dir_path, ent->d_name);
+        assert(unlink(path) == 0);
+        found++;
+    }
+    closedir(dir);
+    return found;
+}
+
+/* The file beside the world. It may be anything; the mine must not care. */
+static void test_remembered_file(void)
+{
+    char dir_tmpl[] = "/tmp/delve_room_players_XXXXXX", *dir = mkdtemp(dir_tmpl), world[300], file[320], aside[340], command[400];
+    static uint8 whole[1u << 20], bytes[1u << 20], tiles[WORLD_HEIGHT][WORLD_WIDTH];
+    uint32 rng = 31u, i, j;
+    double now = 1;
+    size_t size;
+    struct stat st;
+    RoomStats before, after;
+    Player was;
+    int a, b, null_fd, stderr_fd;
+
+    assert(dir != NULL);
+    snprintf(world, sizeof world, "%s/world.marshal", dir);
+    snprintf(file, sizeof file, "%s.players", world);
+    snprintf(aside, sizeof aside, "%s.players.corrupt.", "world.marshal");
+    assert(room_set_limit(4) && room_set_save_path(world) && room_set_save_interval(0.2) && room_start(NULL, 0, 1));
+    b = arrive(BORIS, &now);
+    room_leave((unsigned)b);
+    room_tick(now += 1);
+    assert(room_save_now() && stat(file, &st) != 0);               /* nobody to remember, nothing to write */
+
+    /* over a restart, as at every release */
+    a = arrive(ANNA, &now);
+    play(a, ROOM_PLAYED_TICKS, &now);
+    hollow_out(a, 200, 300);
+    body_of(a)->health = 3;
+    was = *body_of(a);
+    room_leave((unsigned)a);
+    room_stop();
+    assert(stat(file, &st) == 0 && (st.st_mode & 0777) == 0600);
+    assert(room_start(NULL, 0, 1) && remembered_count == 1);
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->x == was.x && body_of(a)->y == was.y && body_of(a)->health == 3 && room.net.frame.guests[a + 1].tool.slot == 2);
+
+    /* over a crash: whoever is playing is written with the mine, not only when they leave */
+    hollow_out(a, 220, 310);
+    assert(room_save_now());
+    size = read_bytes_file(file, whole, sizeof whole);
+    room_leave((unsigned)a);
+    room_stop();
+    write_bytes_file(file, whole, size);
+    assert(room_start(NULL, 0, 1));
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->x == 221.25f);
+    room_leave((unsigned)a);
+
+    /* the last one to leave is written soon, although the mine then stands still */
+    for (i = 0; i < 100u; i++) { step(&now); nanosleep(&(struct timespec){ 0, 1000000 }, NULL); }
+    assert(stat(file, &st) == 0);
+    a = arrive(ANNA, &now);
+    room_leave((unsigned)a);
+    assert(unlink(file) == 0);
+    for (i = 0; i < 200u && stat(file, &st) != 0; i++) { step(&now); nanosleep(&(struct timespec){ 0, 1000000 }, NULL); }
+    assert(i < 200u);
+
+    /* a disk that takes the mine but not the players */
+    assert(unlink(file) == 0 && mkdir(file, 0700) == 0);
+    room_stats(&before);
+    a = arrive(ANNA, &now);
+    room_leave((unsigned)a);
+    assert(room_save_now());
+    room_stats(&after);
+    assert(after.saves_written > before.saves_written && after.save_failures == before.save_failures);
+    assert(rmdir(file) == 0 && room_save_now() && stat(file, &st) == 0);   /* and it is made up for */
+    memcpy(tiles, room.tiles, sizeof tiles);
+    room_stop();
+    size = read_bytes_file(file, whole, sizeof whole);
+
+    /* any number of players, with any tokens: both once made files that could not be read again */
+    {
+        static Remembered many[ROOM_REMEMBERED];
+        const uint32 counts[] = { 1, 2, 24, 25, 26, 60, 400, 1000, ROOM_REMEMBERED - 1u, ROOM_REMEMBERED };
+        for (i = 0; i < 100u; i++)
+        {
+            const uint32 count = counts[i % ARRAY_COUNT(counts)];
+            for (j = 0; j < count; j++)
+                many[j] = (Remembered){ .token = { (uint64)rng_next(&rng) << 32 | rng_next(&rng), (uint64)rng_next(&rng) << 32 | rng_next(&rng) }, .seen = j, .seed = ~j, .floor = j, .x = (float)j, .y = -(float)j, .health = (int32)j, .slot = (uint8)j, .facing_left = 1 };
+            memset(remembered, 0, sizeof remembered);
+            assert(remembered_write(file, many, count) && remembered_read(file, command, sizeof command));
+            assert(remembered_count == count && !memcmp(many, remembered, count * sizeof *many));
+        }
+        write_bytes_file(file, whole, size);
+    }
+
+    /* missing, empty, cut short, scribbled over, from the future */
+    assert(unlink(file) == 0 && room_start(NULL, 0, 1) && !remembered_count);
+    room_stop();
+    assert(find_quarantine_file(dir, aside) == 0);
+    fflush(stderr);
+    stderr_fd = dup(2);
+    null_fd = open("/dev/null", O_WRONLY);
+    dup2(null_fd, 2);
+    for (i = 0; i < 600u; i++)
+    {
+        size_t length = size;
+        memcpy(bytes, whole, size);
+        if (i < 40u) length = i * size / 40u;
+        else for (j = 0; j < 1u + i % 4u; j++) bytes[rng_next(&rng) % size] ^= (uint8)(1u + rng_next(&rng) % 255u);
+        write_bytes_file(file, bytes, length);
+        assert(room_start(NULL, 0, 1));
+        assert(!memcmp(tiles, room.tiles, sizeof tiles));
+        assert(!remembered_count && take_quarantined(dir, aside) == 1u);
+        a = arrive(ANNA, &now);
+        assert(body_of(a)->health > 0);
+        room_stop();
+        assert(unlink(file) == 0 || errno == ENOENT);
+    }
+    dup2(stderr_fd, 2);
+    close(null_fd);
+    close(stderr_fd);
+    {
+        MarshalHandleHeader *h = marshal_handle_create_root(4096, "DelvePlayers", MARSHAL_STRUCT_UNIT_NONE, "Future players");
+        marshal_uint32_root_set_create(h, "players_version", REMEMBERED_VERSION + 1u);
+        uint64 checksum;
+        size = marshal_handle_write_buffer_size(h);
+        marshal_handle_write_buffer(h, bytes);
+        marshal_handle_free(h);
+        checksum = snapshot_checksum(bytes, size);
+        memcpy(bytes + size, &checksum, sizeof checksum);
+        write_bytes_file(file, bytes, size + sizeof checksum);
+        assert(room_start(NULL, 0, 1) && !remembered_count && stat(file, &st) != 0);
+        assert(!memcmp(tiles, room.tiles, sizeof tiles));
+        room_stop();
+    }
+    assert(room_set_save_path(NULL));
+    snprintf(command, sizeof command, "rm -r '%s'", dir);
+    assert(system(command) == 0);
+}
+
 /* Two stones side by side, and one is picked up: the other one is still itself. */
 static void test_loot_matching(void)
 {
@@ -979,6 +1370,9 @@ int main(void)
     test_damaged_messages();
     test_upstream_mode();
     test_persistence_and_recovery();
-    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, upstream, persistence & recovery)");
+    test_players_come_back();
+    test_remembering_is_bounded();
+    test_remembered_file();
+    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, upstream, persistence & recovery, returning players and their file)");
     return 0;
 }

@@ -195,6 +195,46 @@ static void test_reconnect_repeats_nothing(void)
     assert(room.net.frame.guests[guest + 1].processed > 100 && !client_closed);
 }
 
+/* A new page takes up the tool, and stands where the old one stood. A page that
+   only lost its connection keeps its own choice, whatever the server knows. */
+static void test_refresh_and_blip(void)
+{
+    static const uint64 token[2] = { 3, 4 };
+    const Guest *g;
+    uint32 step, gold = 0;
+    float x = 0;
+    world_start();
+    burst = 0;
+    room_resume((unsigned)guest, token);
+    for (step = 0; step < 900; step++)
+    {
+        ClientInput in = {0};
+        g = &room.net.frame.guests[guest + 1];
+        clock_now = 1 + step / 60.0;
+        server_step();
+        client_hear();
+        if (step == 30) *client_tool() = 3;
+        if (step > 30 && step < 200) in.use = 1;
+        if (step == 210) { in.recipe = TONIC + 1; in.actions = ACT_DASH; }
+        if (step == 300 || step == 600)
+        {
+            gold = room.run->gold;
+            x = g->body.x;
+            assert(gold < 100000 && g->tool.slot == 3);
+            room_leave((unsigned)guest);
+            network_drop();
+            if (step == 300) client_start();        /* refresh */
+            else client_reconnect();
+            guest = room_join();
+            client_serial = 0;
+            if (step == 300) room_resume((unsigned)guest, token);
+        }
+        client_frame(in, 1.0f / 60);
+        if (step == 400 || step == 700) assert(*client_tool() == 3 && g->tool.slot == 3 && room.run->gold == gold && g->dash_cooldown == 0);
+        if (step == 400) assert(g->body.x == x);
+    }
+}
+
 int main(void)
 {
     static const double fps[] = { 30, 60, 144 }, batches[] = { 0, 0.1, 0.2 };
@@ -207,8 +247,9 @@ int main(void)
         test_lift_keeps_the_aim(fps[f], NET_BOW);
     }
     test_reconnect_repeats_nothing();
+    test_refresh_and_blip();
     network_drop();
     room_stop();
-    puts("client tests passed (clicks, jumps, dashes and orders at 30-144 frames/s through bursts of 0-200 ms; lifting a finger keeps the aim; reconnect repeats nothing)");
+    puts("client tests passed (clicks, jumps, dashes and orders at 30-144 frames/s through bursts of 0-200 ms; lifting a finger keeps the aim; reconnect repeats nothing; a refresh keeps place and tool)");
     return 0;
 }

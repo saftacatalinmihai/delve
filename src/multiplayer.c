@@ -316,6 +316,7 @@ static int network_receive(GameState *game, GameConfig *config)
     game->bolt_count = f->bolt_count;
     memcpy(game->bolts,f->bolts,f->bolt_count*sizeof(Bolt));
     r->run_seed = f->seed;
+    if (!r->floor) r->hotbar_index = self->tool.slot;      /* first sight of this mine: the tool of the last visit */
     r->floor = f->floor;
     r->gold = f->gold;
     r->kills = f->kills;

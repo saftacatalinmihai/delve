@@ -55,6 +55,8 @@ void client_start(void)
 
 void client_reconnect(void) { delve_web_reset(); }
 
+uint32_t *client_tool(void) { return &client.run->hotbar_index; }
+
 int client_receive(const uint8_t *bytes, uint32_t length)
 {
     memcpy(delve_web_rx_buf(), bytes, length);

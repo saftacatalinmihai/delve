@@ -4,6 +4,7 @@ build/
 *.marshal.prev
 *.marshal.prev.tmp
 *.marshal.corrupt.*
+*.marshal.players*
 vendor/emsdk/
 vendor/raylib/
 __pycache__/

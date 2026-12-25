@@ -6,6 +6,7 @@ typedef struct { int jump, use, actions, recipe; } ClientInput;
 
 void client_start(void);
 void client_reconnect(void);            /* what the page does when its socket closes */
+uint32_t *client_tool(void);            /* the slot the player has picked */
 int client_receive(const uint8_t *bytes, uint32_t length);
 int client_frame(ClientInput in, float dt);     /* zero while there is no mine */
 

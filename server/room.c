@@ -10,7 +10,10 @@
    <path>.prev on independent inodes). Interrupted writes are ignored, a
    damaged latest snapshot recovers from <path>.prev after quarantining the
    damaged file, and incompatible or unrecoverable existing saves fail closed
-   without overwriting the last good world. */
+   without overwriting the last good world.
+
+   Where each miner stood is kept apart, in <path>.players, for browsers that
+   come back with their token. Losing that file only costs people a walk. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -28,6 +31,9 @@
 #define ROOM_INPUT_SECONDS 0.4               /* a silent client stands still; it normally speaks every 0.1 s */
 #define ROOM_SAVE_PATH_MAX 460u
 #define ROOM_DEFAULT_SAVE_INTERVAL 5.0
+#define ROOM_REMEMBERED 8192u                /* players; a new one replaces the longest unseen */
+#define ROOM_PLAYED_TICKS 60u                /* with a button down: from then on somebody is worth remembering */
+#define REMEMBERED_VERSION 1u                /* of <path>.players */
 
 typedef struct {
     uint64 sim_ticks;
@@ -48,6 +54,30 @@ typedef struct {
 
 #define ROOM_QUEUE 4u
 
+/* A miner whose player is away. The token is that player's secret: never log it
+   or let anything made from it reach another player. */
+typedef struct {
+    uint64 token[2];
+    uint64 seen;             /* time() */
+    uint32 seed, floor;      /* the mine it stood in */
+    float x, y;
+    int32 health;
+    uint8 slot, facing_left, reserved[2];
+} Remembered;
+
+static const SaveField REMEMBERED_FIELDS[] = {
+    { "token",       MARSHAL_TYPE_UINT64, 2u, offsetof(Remembered, token) },
+    { "seen",        MARSHAL_TYPE_UINT64, 1u, offsetof(Remembered, seen) },
+    { "seed",        MARSHAL_TYPE_UINT32, 1u, offsetof(Remembered, seed) },
+    { "floor",       MARSHAL_TYPE_UINT32, 1u, offsetof(Remembered, floor) },
+    { "x",           MARSHAL_TYPE_REAL32, 1u, offsetof(Remembered, x) },
+    { "y",           MARSHAL_TYPE_REAL32, 1u, offsetof(Remembered, y) },
+    { "health",      MARSHAL_TYPE_INT32,  1u, offsetof(Remembered, health) },
+    { "slot",        MARSHAL_TYPE_UINT8,  1u, offsetof(Remembered, slot) },
+    { "facing_left", MARSHAL_TYPE_UINT8,  1u, offsetof(Remembered, facing_left) },
+    { "reserved",    MARSHAL_TYPE_UINT8,  2u, offsetof(Remembered, reserved) },
+};
+
 typedef struct {
     uint32 session_id;       /* built-in room */
     MsStream *peer;          /* or a trusted native host */
@@ -58,6 +88,10 @@ typedef struct {
     uint32 held;             /* ticks the input has been repeated since it arrived */
     uint8 has_input, fresh;
     WireSelf self;           /* what this client last heard about itself */
+    Remembered me;           /* no token: a newer connection has it, or there never was one */
+    uint32 record;           /* where me was last put in remembered */
+    uint32 played;           /* ticks with a button down, up to ROOM_PLAYED_TICKS */
+    uint8 back;              /* me is from an earlier visit; the next tick puts the miner there */
 } RoomSession;
 
 typedef struct {
@@ -87,11 +121,16 @@ typedef struct {
     uint64          writes_failed;
     uint32          last_save_us;
     char            path[512];
+    Remembered     *remembered;
+    uint32          remembered_count;    /* zero: nothing new to write */
 } RoomSaver;
 
 static GameState room;
 static GameConfig rules;
 static RoomSession sessions[ROOM_MAX_GUESTS];
+static Remembered remembered[ROOM_REMEMBERED];
+static uint32 remembered_count;
+static int remembered_changed;
 
 /* What every client knows, and the record of the ticks it has not heard about. */
 static WireState shared;
@@ -162,10 +201,10 @@ static int room_fsync_dir(const char *path)
     return ok;
 }
 
-static int room_file_write_fsync(const char *tmp_path, const uint8 *bytes, uint64 size)
+static int room_file_write_fsync(const char *tmp_path, const uint8 *bytes, uint64 size, mode_t mode)
 {
     uint64 written = 0u;
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, mode);
     int ok;
     if (fd < 0) return 0;
     while (written < size)
@@ -254,7 +293,7 @@ static int room_save_commit(const char *path, const uint8 *bytes, uint64 size, i
         (size_t)snprintf(prev_tmp_path, sizeof prev_tmp_path, "%s.prev.tmp", path) >= sizeof prev_tmp_path)
         return 0;
 
-    if (!room_file_write_fsync(tmp_path, bytes, size)) return 0;
+    if (!room_file_write_fsync(tmp_path, bytes, size, 0644)) return 0;
     if (rotate_prev && stat(path, &st) == 0 && st.st_size > 0)
     {
         if (!room_file_copy_atomic(path, prev_path, prev_tmp_path))
@@ -492,6 +531,126 @@ static void room_stamp_and_checksum(uint8 *bytes, uint64 size, uint64 run_offset
     }
 }
 
+/* ---- players who come back ----
+   Their browser keeps a random token in a cookie (server.c). Here is what goes
+   with it, and only while the mine and the floor stay the same: most players
+   are back within seconds, after a refresh or a restart of the server. */
+static int token_same(const uint64 *a, const uint64 *b) { return a[0] == b[0] && a[1] == b[1]; }
+
+/* remembered_count if there is nobody by that token. */
+static uint32 remembered_find(const uint64 token[2])
+{
+    uint32 i;
+    for (i = 0; i < remembered_count; i++) if (token_same(remembered[i].token, token)) break;
+    return i;
+}
+
+static void room_remember(unsigned guest)
+{
+    RoomSession *s = &sessions[guest];
+    const Player *body = &room.net.frame.guests[guest + 1u].body;
+    uint32 at = s->record, i;
+    if (!(s->me.token[0] | s->me.token[1]) || s->back || s->played < ROOM_PLAYED_TICKS) return;
+    s->me.seen = (uint64)time(NULL);
+    s->me.seed = room.run->run_seed;
+    s->me.floor = room.run->floor;
+    s->me.x = body->x;
+    s->me.y = body->y;
+    s->me.health = body->health;
+    s->me.facing_left = body->facing_left;
+    if (at >= remembered_count || !token_same(remembered[at].token, s->me.token)) at = remembered_find(s->me.token);
+    if (at == ROOM_REMEMBERED) for (at = 0, i = 1; i < ROOM_REMEMBERED; i++) if (remembered[i].seen < remembered[at].seen) at = i;
+    if (at == remembered_count) remembered_count++;
+    remembered[at] = s->me;
+    s->record = at;
+    remembered_changed = world_dirty = 1;
+}
+
+static void room_remember_everyone(void)
+{
+    uint32 i;
+    for (i = 0; i < guest_limit; i++) room_remember(i);
+}
+
+/* The miner has just been spawned like any other. Put it back where it stood,
+   unless the others went deeper or filled the place. Hurt stays hurt. */
+static void room_return(unsigned guest)
+{
+    RoomSession *s = &sessions[guest];
+    Player *body = &room.net.frame.guests[guest + 1u].body;
+    s->back = 0;
+    s->played = ROOM_PLAYED_TICKS;
+    if (s->me.seed != room.run->run_seed || s->me.floor != room.run->floor || s->me.health <= 0) return;
+    if (s->me.health < body->health) body->health = s->me.health;
+    if (!(s->me.x >= 0 && s->me.x <= WORLD_WIDTH - PLAYER_WIDTH && s->me.y >= -20 && s->me.y <= WORLD_HEIGHT - PLAYER_HEIGHT) ||
+        world_box_overlaps_solid(&room, s->me.x, s->me.y, PLAYER_WIDTH, PLAYER_HEIGHT)) return;
+    body->x = s->me.x;
+    body->y = s->me.y;
+    body->vx = body->vy = 0;
+    body->on_ground = 0;
+    body->facing_left = s->me.facing_left != 0;
+}
+
+/* A Marshal handle and a checksum of all its bytes. */
+static int remembered_write(const char *path, const Remembered *list, uint32 count)
+{
+    char tmp_path[512];
+    MarshalStructMember members[ARRAY_COUNT(REMEMBERED_FIELDS)];
+    MarshalHandleHeader *h = marshal_handle_create_root(count * sizeof *list + 4096u, "DelvePlayers", MARSHAL_STRUCT_UNIT_NONE,
+                                                        "Where the players who are away left their miners. Tokens are secrets.");
+    MarshalTypeID type;
+    MarshalAllocationID id;
+    uint8 *bytes = NULL, *data;
+    uint64 size, checksum;
+    uint32 i;
+    int ok;
+    if (!h) return 0;
+    for (i = 0; i < (uint32)ARRAY_COUNT(REMEMBERED_FIELDS); i++)
+        save_member_make(&members[i], REMEMBERED_FIELDS[i].type, REMEMBERED_FIELDS[i].vector, REMEMBERED_FIELDS[i].name);
+    marshal_uint32_root_set_create(h, "players_version", REMEMBERED_VERSION);
+    type = marshal_struct_allocate(h, "Remembered", NULL, MARSHAL_STRUCT_UNIT_NONE, ARRAY_COUNT(REMEMBERED_FIELDS), members);
+    /* The pointer comes before the players. A root that grows with more than 1 KB behind it
+       sends Marshal astray: marshal_handle_parse_grow_all then steps by the new size, not the old. */
+    id = MARSHAL_ALLOCATION_NULL;
+    ok = save_pointer_set(h, "players", type, id);
+    data = ok ? marshal_allocation_allocate(h, count, type, &id, NULL, 0, FALSE) : NULL;
+    if (data) memcpy(data, list, count * sizeof *list);
+    ok = data && save_pointer_set(h, "players", type, id);
+    size = (uint64)marshal_handle_write_buffer_size(h);
+    if (ok) bytes = (uint8 *)malloc((size_t)size + sizeof checksum);
+    if (bytes)
+    {
+        marshal_handle_write_buffer(h, bytes);
+        checksum = snapshot_checksum(bytes, size);
+        memcpy(bytes + size, &checksum, sizeof checksum);
+        size += sizeof checksum;
+    }
+    marshal_handle_free(h);
+    ok = bytes && (size_t)snprintf(tmp_path, sizeof tmp_path, "%s.tmp", path) < sizeof tmp_path &&
+         room_file_write_fsync(tmp_path, bytes, size, 0600) && rename(tmp_path, path) == 0 && room_fsync_dir(path);
+    free(bytes);
+    return ok;
+}
+
+/* After the mine, on whichever thread writes it. What fails stays in line for the next time. */
+static void room_saver_write_remembered(void)
+{
+    char path[512];
+    if (!saver.remembered_count) return;
+    snprintf(path, sizeof path, "%s.players", configured_save_path);
+    if (remembered_write(path, saver.remembered, saver.remembered_count)) saver.remembered_count = 0;
+    else fprintf(stderr, "[room] ERROR: failed to write %s (%s). The mine itself is not affected.\n", path, strerror(errno));
+}
+
+/* With the writer idle: hand it everything that is new. */
+static void room_saver_take_remembered(void)
+{
+    if (!remembered_changed) return;
+    memcpy(saver.remembered, remembered, remembered_count * sizeof *remembered);
+    saver.remembered_count = remembered_count;
+    remembered_changed = 0;
+}
+
 static void *room_saver_thread(void *unused)
 {
     (void)unused;
@@ -514,6 +673,7 @@ static void *room_saver_thread(void *unused)
         if (!ok)
             fprintf(stderr, "[room] ERROR: failed to persist world snapshot to %s (%s)\n",
                     saver.path, strerror(errno));
+        room_saver_write_remembered();
 
         pthread_mutex_lock(&saver.lock);
         if (ok)
@@ -542,7 +702,7 @@ static int room_saver_start(const char *path)
         pthread_mutex_destroy(&saver.lock);
         return 0;
     }
-    saver.bytes = (uint8 *)malloc(SAVE_BUFFER_BYTES);
+    saver.bytes = (uint8 *)malloc(SAVE_BUFFER_BYTES + sizeof remembered);
     if (!saver.bytes)
     {
         pthread_cond_destroy(&saver.wake);
@@ -550,6 +710,7 @@ static int room_saver_start(const char *path)
         return 0;
     }
     saver.capacity = SAVE_BUFFER_BYTES;
+    saver.remembered = (Remembered *)(saver.bytes + SAVE_BUFFER_BYTES);
     snprintf(saver.path, sizeof saver.path, "%s", path);
     if (pthread_create(&saver.thread, NULL, room_saver_thread, NULL) != 0)
     {
@@ -583,6 +744,7 @@ static int room_saver_queue(int clean_exit)
         saver.size = room.save_size;
         saver.checksum_offset = chk_off;
         room_stamp_and_checksum(saver.bytes, saver.size, run_off, chk_off, clean_exit);
+        room_saver_take_remembered();
         saver.busy = 1;
         accepted = 1;
         pthread_cond_signal(&saver.wake);
@@ -598,6 +760,7 @@ static int room_save_sync(int clean_exit)
     if (!save_enabled || !room.save_bytes || !room.save_size) return 0;
     run_off = (uint64)((uint8 *)room.run - room.save_bytes);
     chk_off = (uint64)((uint8 *)&room.run->checksum - room.save_bytes);
+    room_remember_everyone();
     if (saver.running)
     {
         pthread_mutex_lock(&saver.lock);
@@ -651,6 +814,11 @@ static int room_save_sync(int clean_exit)
         fprintf(stderr, "[room] ERROR: synchronous save to %s failed (%s)\n",
                 configured_save_path, strerror(errno));
     }
+    if (saver.running)       /* and idle: this thread is the one that gives it work */
+    {
+        room_saver_take_remembered();
+        room_saver_write_remembered();
+    }
     return ok;
 }
 
@@ -676,6 +844,7 @@ static void room_saver_stop(void)
 static void room_try_checkpoint(double now)
 {
     if (!save_enabled || !saver.running) return;
+    room_remember_everyone();
     if (room_saver_queue(0))
     {
         world_dirty = 0;
@@ -755,7 +924,7 @@ void room_stop(void)
         {
             pthread_mutex_lock(&saver.lock);
             while (saver.busy) pthread_cond_wait(&saver.wake, &saver.lock);
-            if (saver.retry_needed)
+            if (saver.retry_needed || saver.remembered_count)
             {
                 world_dirty = 1;
                 saver.retry_needed = 0;
@@ -767,6 +936,8 @@ void room_stop(void)
     room_saver_stop();
     for (i = 0; i < ROOM_MAX_GUESTS; ++i) if (sessions[i].peer) ms_close(sessions[i].peer);
     memset(sessions, 0, sizeof sessions);
+    remembered_count = 0;
+    remembered_changed = 0;
     recorded = world_serial = known_epoch = 0u;
     must_rekey = 0;
     key_length = rock_length = rock_edit_count = 0u;
@@ -898,6 +1069,73 @@ cleanup:
     return ok;
 }
 
+static int remembered_read(const char *path, char *reason, size_t reason_cap)
+{
+    const size_t cap = sizeof remembered + 65536u;
+    uint8 *bytes = (uint8 *)malloc(cap);
+    FILE *file = bytes ? fopen(path, "rb") : NULL;
+    MarshalHandleHeader header, *view;
+    MarshalAccessReturnCode version_code = MARSHAL_ARC_SUCCESS, code = MARSHAL_ARC_SUCCESS;
+    MarshalAllocationID id;
+    MarshalTypeID type;
+    uint32 dimensions[MARSHAL_LIMIT_ALLOCATION_DIMENSIONS_FOLD_MAX], version;
+    uint dimension_count;
+    uint8 *data = NULL;
+    uint64 checksum;
+    size_t length = 0, size = 0;
+    int ok = 0;
+    if (file)
+    {
+        length = fread(bytes, 1, cap, file);
+        fclose(file);
+    }
+    /* This instead of Marshal's own check, which lets some damage through that later crashes, and
+       refuses good files: after the root it reads on inside the players, where a token is random. */
+    if (length > sizeof checksum)
+    {
+        length -= sizeof checksum;
+        memcpy(&checksum, bytes + length, sizeof checksum);
+        if (checksum != snapshot_checksum(bytes, length)) length = 0;
+    }
+    else length = 0;
+    if (!length)
+    {
+        free(bytes);
+        snprintf(reason, reason_cap, "damaged");
+        return 0;
+    }
+    view = marshal_handle_create_static(&header, bytes, length, MARSHAL_VL_NONE);
+    if ((version = marshal_uint32_root_get(view, "players_version", 0u, &version_code)) != REMEMBERED_VERSION || version_code != MARSHAL_ARC_SUCCESS)
+        snprintf(reason, reason_cap, "players_version %u (expected %u)", version, REMEMBERED_VERSION);
+    else
+    {
+        id = marshal_pointer_root_get(view, "players", &code);
+        if (code == MARSHAL_ARC_SUCCESS && id != MARSHAL_ALLOCATION_NULL) data = marshal_allocation_get(view, id, &size, &type, dimensions, &dimension_count);
+        if (!data || size % sizeof *remembered || size > sizeof remembered || !save_fields_match(view, type, REMEMBERED_FIELDS, ARRAY_COUNT(REMEMBERED_FIELDS)))
+            snprintf(reason, reason_cap, "another layout");
+        else
+        {
+            memcpy(remembered, data, size);
+            ok = 1;
+        }
+    }
+    free(bytes);
+    remembered_count = ok ? (uint32)(size / sizeof *remembered) : 0u;
+    return ok;
+}
+
+/* Whatever is wrong with this file, the mine opens. */
+static void room_load_remembered(void)
+{
+    char path[512], aside[512], reason[128];
+    struct stat st;
+    snprintf(path, sizeof path, "%s.players", configured_save_path);
+    if (lstat(path, &st) != 0) return;
+    if (remembered_read(path, reason, sizeof reason)) fprintf(stderr, "[room] %u players may come back to where they were\n", remembered_count);
+    else if (room_quarantine_file(path, aside, sizeof aside)) fprintf(stderr, "[room] WARNING: %s: %s; moved to %s, everybody starts at the ledge\n", path, reason, aside);
+    else fprintf(stderr, "[room] WARNING: %s: %s; it will be replaced, everybody starts at the ledge\n", path, reason);
+}
+
 int room_start(const char *remote, uint16_t number, int peaceful)
 {
     room_stop();
@@ -930,6 +1168,7 @@ int room_start(const char *remote, uint16_t number, int peaceful)
             room_stop();
             return 0;
         }
+        room_load_remembered();
         room.run->boot_hash = save_boot_hash();
         room.run->clean_exit = 0u;
         room.run->frame_open = 0u;
@@ -1098,9 +1337,45 @@ int room_join(void)
     return -1;
 }
 
+int room_token_known(const uint64 token[2])
+{
+    uint32 i;
+    if (!(token[0] | token[1])) return 0;
+    for (i = 0; i < guest_limit; i++) if (token_same(sessions[i].me.token, token)) return 1;
+    return remembered_find(token) < remembered_count;
+}
+
+/* After room_join: this visitor holds that token. After a refresh the old
+   connection is often still here. The new one starts from its miner and is the
+   one to be remembered from now on. The old one plays on, but it may be a second
+   tab: throwing it out would make two tabs reconnect against each other forever. */
+void room_resume(unsigned i, const uint64 token[2])
+{
+    RoomSession *s;
+    uint32 j, at;
+    if (!built_in || i >= guest_limit || !sessions[i].session_id || !(token[0] | token[1])) return;
+    s = &sessions[i];
+    for (j = 0; j < guest_limit; j++)
+    {
+        if (!token_same(sessions[j].me.token, token)) continue;
+        room_remember(j);
+        sessions[j].me.token[0] = sessions[j].me.token[1] = 0;
+    }
+    at = remembered_find(token);
+    if (at < remembered_count)
+    {
+        s->me = remembered[at];
+        s->me.slot %= HOTBAR_COUNT;
+        s->record = at;
+        s->back = 1;
+    }
+    memcpy(s->me.token, token, sizeof s->me.token);
+}
+
 void room_leave(unsigned i)
 {
     if (i >= guest_limit) return;
+    room_remember(i);
     if (sessions[i].peer) ms_close(sessions[i].peer);
     memset(&sessions[i], 0, sizeof sessions[i]);
 }
@@ -1152,6 +1427,7 @@ static void room_command_next(RoomSession *s)
     s->queued--;
     memmove(s->queue, s->queue + 1, s->queued * sizeof s->queue[0]);
     s->fresh = 1;
+    s->me.slot = s->input.slot;
 }
 
 static int room_input_live(const RoomSession *s, double now)
@@ -1167,7 +1443,11 @@ static uint32 room_local_input(const void *context, uint32 slot, Command *out)
     s = &sessions[slot - 1u];
     if (!s->session_id) return 0;
     if (room_input_live(s, ctx->now)) *out = s->input;
-    else memset(out, 0, sizeof *out);
+    else
+    {
+        memset(out, 0, sizeof *out);
+        out->slot = s->me.slot;
+    }
     return s->session_id;
 }
 
@@ -1282,6 +1562,12 @@ void room_tick(double now)
             RoomSession *s = &sessions[i];
             if (s->fresh) { s->fresh = 0; s->held = 0; }
             else if (room_input_live(s, now)) s->held++;
+            if (s->back) room_return(i);
+            else if (s->played < ROOM_PLAYED_TICKS && room_input_live(s, now) && (s->input.left | s->input.right | s->input.held | s->input.use))
+            {
+                /* Find a place now, or a thousand newcomers would all search the list at the same save. */
+                if (++s->played == ROOM_PLAYED_TICKS) room_remember(i);
+            }
         }
         if (recorded == WIRE_TICKS) must_rekey = 1;      /* nobody asked for the last snapshot */
         else if (world_serial)

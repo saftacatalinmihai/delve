@@ -412,6 +412,41 @@ static Text header_find(const char *head, uint32 size, const char *name)
     return value;
 }
 
+/* The token in the one cookie of this name: 32 small hex digits, as we wrote it.
+   Anything else, two of them included, is nobody we know. */
+static int cookie_token(const char *head, uint32 size, const char *name, uint64 token[2])
+{
+    const char *end = head + size, *digits = NULL;
+    uint32 length = (uint32)strlen(name), found = 0, i;
+    Text line;
+    for (line = header_find(head, size, "Cookie"); line.at; line = header_find(line.at + line.size, (uint32)(end - line.at) - line.size, "Cookie"))
+    {
+        const char *p = line.at, *last = line.at + line.size;
+        while (p < last)
+        {
+            const char *to = (const char *)memchr(p, ';', (size_t)(last - p));
+            if (!to) to = last;
+            while (p < to && (*p == ' ' || *p == '\t')) p++;
+            if ((size_t)(to - p) > length && !memcmp(p, name, length) && p[length] == '=')
+            {
+                found++;
+                if (to - p == (ptrdiff_t)length + 33) digits = p + length + 1;
+            }
+            p = to < last ? to + 1 : last;
+        }
+    }
+    if (found != 1 || !digits) return 0;
+    token[0] = token[1] = 0;
+    for (i = 0; i < 32u; i++)
+    {
+        char c = digits[i];
+        uint32 v = c >= '0' && c <= '9' ? (uint32)(c - '0') : c >= 'a' && c <= 'f' ? (uint32)(c - 'a') + 10u : 16u;
+        if (v > 15u) return 0;
+        token[i / 16u] = token[i / 16u] << 4 | v;
+    }
+    return 1;
+}
+
 /* Does a comma-separated list contain this item? Parameters (;q=1) are ignored. */
 static int list_has(Text list, const char *item)
 {
@@ -542,8 +577,9 @@ static void join(Conn *c, const char *head, uint32 size, uint32 used, double now
 {
     Text origin = header_find(head, size, "Origin"), protocol = header_find(head, size, "Sec-WebSocket-Protocol");
     Text key = header_find(head, size, "Sec-WebSocket-Key"), version = header_find(head, size, "Sec-WebSocket-Version");
-    char accept[32], text[256];
+    char accept[32], text[512], cookie[160];
     uint8 digest[20], address[16], joined[96];
+    uint64 token[2] = { 0, 0 };
     Network *network;
     uint32 i;
     int allowed = 0, exporting, n, one = 1, buffer = 131072;
@@ -605,8 +641,22 @@ static void join(Conn *c, const char *head, uint32 size, uint32 used, double now
     memcpy(joined + 24, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 36);
     sha1(joined, 60, digest);
     base64(digest, 20, accept);
+    /* Who this is, for the next visit. Only here, never on the page: that may be
+       cached, and then many people would be the same miner. A browser takes a
+       __Host- cookie from nobody but this very host, and only over HTTPS. */
+    cookie[0] = 0;
+    if (!exporting && !server.upstream)
+    {
+        int secure = origin.size > 6u && !memcmp(origin.at, "https:", 6);
+        const char *name = secure ? "__Host-delve" : "delve";
+        if ((cookie_token(head, size, name, token) && room_token_known(token)) ||
+            getrandom(token, sizeof token, GRND_NONBLOCK) == (ssize_t)sizeof token)
+            snprintf(cookie, sizeof cookie, "Set-Cookie: %s=%016llx%016llx; Path=/; %sHttpOnly; SameSite=Lax; Max-Age=34560000\r\n",
+                     name, (unsigned long long)token[0], (unsigned long long)token[1], secure ? "Secure; " : "");
+        else token[0] = token[1] = 0;
+    }
     n = snprintf(text, sizeof text, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                 "Sec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: %s\r\n\r\n", accept, exporting ? server.export_protocol : server.protocol);
+                 "Sec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: %s\r\n%s\r\n", accept, exporting ? server.export_protocol : server.protocol, cookie);
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (!exporting) setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof buffer);
     c->state = CONN_PLAYER;
@@ -643,6 +693,7 @@ static void join(Conn *c, const char *head, uint32 size, uint32 used, double now
         player_close(c, 1013, "Mine full", now);
         return;
     }
+    room_resume((unsigned)c->guest, token);
     player_conns[c->guest] = c;
     server.players++;
     server.joined++;
