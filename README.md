@@ -76,8 +76,11 @@ A line has at most 60 characters and shows for a few seconds. A sign stays on it
 tile until somebody takes it away, digs out its ground, builds in its place or the
 party goes deeper. There are at most 64 per floor and 8 per miner; one more replaces
 the oldest. Everybody may change every sign. Text is plain ASCII, the letters the
-pixel font has: browsers take the accents off first. There is no word filter. A
-player may speak about once a second. `show_chat` (**NETWORK**) hides the lines.
+pixel font has: browsers take the accents off first. A player may speak about once a
+second. The public mine judges texts before it shows them
+([server/README.md](server/README.md#the-filter-for-chat-and-signs)); solo and LAN
+games have no filter. Whoever wrote a text that never appears is told after four
+seconds. `show_chat` (**NETWORK**) hides the lines.
 Signs also work alone. They are kept in a small file next to the run
 (`<save>.signs`), so the format of the run itself has not changed.
 

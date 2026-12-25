@@ -1,0 +1,38 @@
+# Judges chat and signs for the public mine, see "The filter for chat and signs" in README.md.
+# To install: copy to ~/.config/systemd/user/, then systemctl --user enable --now delve-talk-filter
+
+[Unit]
+Description=Delve talk-filter: judges chat and signs before anybody sees them
+# Not without its key. And delve-public is not named here on purpose: the game does not
+# start, stop or wait with this service, it falls back on its own word list.
+ConditionFileNotEmpty=%h/.config/delve/gemini.key
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/delve/build/public-pilot/build/talk-filter \
+  --socket %t/delve-talk-filter/socket \
+  --key %h/.config/delve/gemini.key \
+  --count %S/delve-talk-filter/requests-today \
+  --line-limit 0.6 \
+  --sign-limit 0.3 \
+  --daily-cap 200000
+RuntimeDirectory=delve-talk-filter
+RuntimeDirectoryMode=0700
+StateDirectory=delve-talk-filter
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+TimeoutStopSec=5
+# It may never take anything from the game: a corner of the memory, a quarter of one core, and the game goes first.
+MemoryMax=64M
+TasksMax=16
+CPUQuota=25%
+Nice=5
+# No core file with the key in it.
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
