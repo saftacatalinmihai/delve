@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "../server/room.c"
+#include "../server/talk_gate.c"
 #include "crowd_script.h"
 
 static int count_open_fds(int *sockets_out)
@@ -1576,6 +1577,351 @@ static void test_talk(void)
     assert(!system(TextFormat("rm -r %s", path)));
 }
 
+/* ---- talk that is judged first ----
+   This test plays talk-filter: it answers when and what it wants. */
+static int judge_door = -1, judge_line = -1;
+
+static void judge_open(void)
+{
+    struct sockaddr_un at;
+    memset(&at, 0, sizeof at);
+    at.sun_family = AF_UNIX;
+    snprintf(at.sun_path, sizeof at.sun_path, "%s", gate.path);
+    unlink(gate.path);
+    judge_door = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+    assert(judge_door >= 0 && !bind(judge_door, (struct sockaddr *)&at, sizeof at) && !listen(judge_door, 4));
+}
+
+static void judge_send(uint32 id, uint32 verdict)
+{
+    FilterAnswer a;
+    memset(&a, 0, sizeof a);
+    a.magic = FILTER_MAGIC;
+    a.id = id;
+    a.verdict = (uint8)verdict;
+    assert(send(judge_line, &a, sizeof a, MSG_NOSIGNAL) == (ssize_t)sizeof a);
+}
+
+static void judge_hang_up(void) { close(judge_line); judge_line = -1; }
+
+/* The next question, or zero. */
+static uint32 judge_hear(char *text)
+{
+    FilterQuestion q;
+    if (recv(judge_line, &q, sizeof q, MSG_DONTWAIT) != (ssize_t)sizeof q) return 0;
+    assert(q.magic == FILTER_MAGIC && q.id && (q.kind == FILTER_LINE || q.kind == FILTER_SIGN) && q.text[0]);
+    if (text) strcpy(text, q.text);
+    return q.id;
+}
+
+static void turn(double *now) { room_tick(*now += 1.0 / 60); gate_update(*now); }
+
+/* The server finds the program within a second or so. */
+static void judge_meet(double *now)
+{
+    uint32 i;
+    if (judge_line >= 0) judge_hang_up();
+    for (i = 0; i < 90u && judge_line < 0; i++) { turn(now); judge_line = accept(judge_door, NULL, NULL); }
+    assert(judge_line >= 0 && !gate.ready);
+    judge_send(0, 0);
+    turn(now);
+    assert(gate.ready);
+}
+
+/* An order past the limits, as if the miner had waited long enough. */
+static void speak(uint32 guest, uint32 kind, const char *text)
+{
+    Command c = {0};
+    c.sequence = c.say_tick = 1u;
+    c.say_kind = (uint8)kind;
+    snprintf(c.say, sizeof c.say, "%s", text);
+    room.net.talk_wait[guest + 1u] = 0;
+    room.net.talk_budget = TALK_PER_SECOND;
+    talk_order(&room, guest + 1u, &c, 0);
+}
+
+static const char *last_line(void) { return room.talk.said ? room.talk.lines[(room.talk.said - 1u) % TALK_LINES].text : ""; }
+
+static void test_talk_gate(void)
+{
+    char folder[] = "/tmp/delve_gate_XXXXXX", door[100], text[100], world[200];
+    static const char words_path[] = "server/talk-words.txt";
+    double now = 1, before;
+    uint32 a, b, c, i, said, seed = 1;
+    int32 x, y;
+    const TalkSign *sign;
+    Player *body;
+    assert(mkdtemp(folder));
+    snprintf(door, sizeof door, "%s/door", folder);
+    snprintf(world, sizeof world, "%s/world.marshal", folder);
+    assert(room_set_limit(200) && room_set_save_path(world) && room_start(NULL, 0, 1));
+    gate_start(door, words_path);
+    assert(gate.words.count > 100u);
+    for (i = 0; i < 3u; i++) assert(room_join() == (int)i);
+    for (i = 0; i < 40u; i++) turn(&now);
+    body = &room.net.frame.guests[1].body;
+
+    /* Nobody there: the list alone, in the same turn. Lines go out, signs do not. */
+    speak(0, TALK_SAY, "hello");
+    speak(0, TALK_SAY, "f.u.c.k");
+    speak(1, TALK_SIGN, "chest below");
+    gate_update(now);
+    assert(!gate.count && room.talk.said == 1u && !strcmp(last_line(), "hello") && !talk_sign_count(&room.talk));
+
+    /* There, but it has not said a word yet: the same. */
+    judge_open();
+    for (i = 0; i < 90u && judge_line < 0; i++) { turn(&now); judge_line = accept(judge_door, NULL, NULL); }
+    speak(0, TALK_SAY, "anybody?");
+    gate_update(now);
+    assert(!gate.count && room.talk.said == 2u);
+    judge_send(0, 0);
+    turn(&now);
+    assert(gate.ready);
+
+    /* A line waits for its verdict, and shows only if that is good. */
+    speak(0, TALK_SAY, "one");
+    turn(&now);
+    assert((a = judge_hear(text)) && !strcmp(text, "one") && !judge_hear(NULL));
+    turn(&now);
+    assert(gate.count == 1u && room.talk.said == 2u);
+    judge_send(a, FILTER_PASS);
+    turn(&now);
+    assert(!gate.count && room.talk.said == 3u && !strcmp(last_line(), "one"));
+    speak(0, TALK_SAY, "two");
+    speak(0, TALK_SIGN, "two");
+    turn(&now);
+    assert((a = judge_hear(NULL)) && (b = judge_hear(NULL)));
+    judge_send(a, FILTER_REFUSE);
+    judge_send(b, FILTER_REFUSE);
+    turn(&now);
+    assert(!gate.count && room.talk.said == 3u && !talk_sign_count(&room.talk));
+
+    /* Unsure means that nobody could be asked: a line goes out, a sign does not. */
+    speak(0, TALK_SAY, "three");
+    speak(0, TALK_SIGN, "three");
+    turn(&now);
+    judge_send(judge_hear(NULL), FILTER_UNSURE);
+    judge_send(judge_hear(NULL), FILTER_UNSURE);
+    turn(&now);
+    assert(!gate.count && room.talk.said == 4u && !talk_sign_count(&room.talk));
+
+    /* Verdicts in any order: what one miner says keeps its order, and holds up nobody else. */
+    speak(0, TALK_SAY, "first");
+    speak(1, TALK_SAY, "from another");
+    speak(0, TALK_SAY, "second");
+    turn(&now);
+    a = judge_hear(NULL); b = judge_hear(NULL); c = judge_hear(NULL);
+    judge_send(c, FILTER_PASS);
+    judge_send(b, FILTER_PASS);
+    judge_send(b, FILTER_REFUSE);                       /* twice, and somebody nobody asked about */
+    judge_send(987654u, FILTER_PASS);
+    turn(&now);
+    assert(gate.count == 2u && room.talk.said == 5u && !strcmp(last_line(), "from another"));
+    judge_send(a, FILTER_PASS);
+    turn(&now);
+    assert(!gate.count && room.talk.said == 7u && !strcmp(last_line(), "second") && !strcmp(room.talk.lines[5].text, "first"));
+
+    /* A sign stands where it was written, not where its miner is by now. Everybody hears of it. */
+    speak(0, TALK_SIGN, "careful");
+    assert(sign_place(&room, body, &x, &y));
+    turn(&now);
+    a = judge_hear(NULL);
+    body->x += 9;
+    judge_send(a, FILTER_PASS);
+    turn(&now);
+    assert(talk_sign_count(&room.talk) == 1u && (sign = sign_at(&room.talk, x, y)) && !strcmp(sign->text, "careful"));
+    turn(&now);
+    assert(!judge_hear(NULL));                          /* it has been judged and need not be again */
+    body->x -= 9;
+
+    /* Changed and taken away while the change waits: in this order. */
+    speak(0, TALK_SIGN, "careful!");
+    speak(0, TALK_SIGN, "");
+    turn(&now);
+    a = judge_hear(NULL);
+    assert(a && !judge_hear(NULL) && gate.count == 2u && !strcmp(sign->text, "careful"));
+    judge_send(a, FILTER_PASS);
+    turn(&now);
+    assert(!gate.count && !talk_sign_count(&room.talk));
+
+    /* The ground is dug away before the verdict comes. */
+    speak(0, TALK_SIGN, "no ground");
+    turn(&now);
+    a = judge_hear(NULL);
+    b = room.tiles[y + 1][x];
+    room.tiles[y + 1][x] = TK_AIR;
+    judge_send(a, FILTER_PASS);
+    turn(&now);
+    assert(!gate.count && !talk_sign_count(&room.talk));
+    room.tiles[y + 1][x] = (uint8)b;
+
+    /* The miner leaves, and somebody else gets the slot, before or after the verdict. A sign of theirs still goes up. */
+    said = room.talk.said;
+    speak(1, TALK_SAY, "bye");
+    speak(1, TALK_SIGN, "gone fishing");
+    turn(&now);
+    a = judge_hear(NULL); b = judge_hear(NULL);
+    room_leave(1);
+    judge_send(a, FILTER_PASS);
+    gate_update(now);
+    assert(room.talk.said == said && gate.count == 1u);
+    judge_send(b, FILTER_PASS);
+    turn(&now);
+    assert(talk_sign_count(&room.talk) == 1u);
+    assert(room_join() == 1);
+    turn(&now);
+    speak(1, TALK_SAY, "I am new");
+    turn(&now);
+    a = judge_hear(NULL);
+    room_leave(1);
+    assert(room_join() == 1);
+    judge_send(a, FILTER_PASS);
+    turn(&now);
+    turn(&now);
+    assert(!gate.count && room.talk.said == said);
+
+    /* A new floor: nothing from the old one, however good. */
+    speak(0, TALK_SAY, "wait");
+    speak(0, TALK_SIGN, "old floor");
+    turn(&now);
+    a = judge_hear(NULL); b = judge_hear(NULL);
+    speak(2, TALK_SIGN, "in the last tick of it");
+    room.run->floor++;
+    floor_enter(&room, &rules);
+    judge_send(a, FILTER_PASS);
+    judge_send(b, FILTER_PASS);
+    turn(&now);
+    assert(!gate.count && room.talk.said == said && !talk_sign_count(&room.talk) && !judge_hear(NULL));
+
+    /* It dies with questions open: the list, at once. The next one is found again. */
+    speak(0, TALK_SAY, "still here");
+    speak(1, TALK_SAY, "pula");
+    speak(2, TALK_SIGN, "sign");
+    turn(&now);
+    assert(gate.count == 3u);
+    judge_hang_up();
+    turn(&now);
+    assert(!gate.ready && !gate.count && room.talk.said == ++said && !strcmp(last_line(), "still here") && !talk_sign_count(&room.talk));
+    judge_meet(&now);
+
+    /* Stuck: two seconds for what is on its way, and nothing for what comes later, although its door is open. */
+    speak(0, TALK_SAY, "slow");
+    turn(&now);
+    before = now;
+    while (gate.count) turn(&now);
+    assert(now - before > 1.9 && now - before < 2.1 && room.talk.said == ++said && gate.late == 1u);
+    for (i = 0; i < 100u; i++) turn(&now);              /* connected again, without a word */
+    assert(gate.fd >= 0 && !gate.ready);
+    speak(0, TALK_SAY, "quick");
+    gate_update(now);
+    assert(!gate.count && room.talk.said == ++said);
+    while ((judge_line = accept(judge_door, NULL, NULL)) >= 0) judge_hang_up();
+    judge_meet(&now);
+
+    /* A crowd that talks as much as it may, to a judge who never answers, never fills the table. */
+    for (i = 0; i < 600u; i++)
+    {
+        room.net.talk_budget = fminf(TALK_PER_SECOND, i ? room.net.talk_budget : TALK_PER_SECOND);
+        for (a = 0; a < 3u && room.net.talk_budget >= 1.0f; a++)
+        {
+            float budget = room.net.talk_budget;
+            speak(a, a == 2u ? TALK_SIGN : TALK_SAY, "spam");
+            room.net.talk_budget = budget - 1.0f;
+        }
+        turn(&now);
+        if (gate.fd >= 0 && !gate.ready && (judge_line = accept(judge_door, NULL, NULL)) >= 0) judge_send(0, 0);
+        assert(gate.count <= 64u);
+    }
+    assert(!gate.full);
+    /* More than that is dropped, not written past the end. */
+    judge_meet(&now);
+    for (i = 0; i < 2u * GATE_WAITING; i++) { speak(i % 3u, TALK_SAY, "too much"); gate_take(now); }
+    assert(gate.count == GATE_WAITING && gate.full >= GATE_WAITING);
+    judge_hang_up();
+    turn(&now);
+    assert(!gate.count);
+
+    /* Anything at all from the other side: thrown out, or ignored. */
+    for (i = 0; i < 3000u; i++)
+    {
+        uint8 junk[40];
+        FilterAnswer *answer = (FilterAnswer *)(void *)junk;
+        uint32 k, size;
+        if (i % 7u == 0) speak(i % 3u, i & 1u ? TALK_SAY : TALK_SIGN, "junk");
+        if (judge_line < 0) judge_line = accept(judge_door, NULL, NULL);
+        for (k = 0; k < sizeof junk; k++) junk[k] = (uint8)((seed = seed * 1664525u + 1013904223u) >> 16);
+        size = (seed >> 8) % 3u ? (uint32)sizeof *answer : seed % (sizeof junk + 1u);
+        if ((seed >> 10) % 4u) answer->magic = FILTER_MAGIC;
+        if ((seed >> 12) % 2u) answer->id %= 2u;
+        if ((seed >> 13) % 2u) answer->id = gate.question - (seed >> 20) % 3u;
+        if ((seed >> 14) % 4u) answer->verdict %= 5u;
+        if (judge_line >= 0 && send(judge_line, junk, size, MSG_NOSIGNAL | MSG_DONTWAIT) < 0) judge_hang_up();
+        turn(&now);
+        assert(gate.count <= GATE_WAITING && talk_valid(&room.talk));
+    }
+    close(judge_door);
+    judge_door = -1;
+    if (judge_line >= 0) judge_hang_up();
+    for (i = 0; i < 200u; i++) turn(&now);
+    assert(gate.fd < 0 && !gate.count);
+
+    /* Signs from before there was a filter: judged once, a few at a time, and the refused ones go. */
+    signs_clear(&room.talk);
+    for (i = 0; i < 9u; i++)
+    {
+        room.tiles[30][100 + 2 * i] = TK_AIR;
+        room.tiles[31][100 + 2 * i] = TK_STONE;
+        sign_put(&room, (int32)(100u + 2u * i), 30, i, i == 7u ? "muie" : TextFormat("sign %u", i));
+    }
+    world_dirty = 1;                                    /* a tick would have said so */
+    assert(talk_sign_count(&room.talk) == 9u);
+    room_leave(0); room_leave(1); room_leave(2);
+    turn(&now);
+    room_stop();                                        /* that saves them */
+    assert(room_start(NULL, 0, 1) && talk_sign_count(&room.talk) == 9u);
+    gate_start(door, words_path);
+    for (i = 0; i < 9u; i++) turn(&now);                /* nobody plays and nobody judges: the list takes one away */
+    assert(talk_sign_count(&room.talk) == 8u && !sign_at(&room.talk, 114, 30));
+    for (i = 0; i < 9u; i++) { turn(&now); assert(!gate.count); }
+    judge_open();
+    judge_meet(&now);
+    for (c = 0, i = 0; i < 40u; i++)
+    {
+        for (b = 0; (a = judge_hear(text)); b++)
+        {
+            c++;
+            judge_send(a, !strcmp(text, "sign 3") ? FILTER_REFUSE : !strcmp(text, "sign 5") ? FILTER_UNSURE : FILTER_PASS);
+        }
+        assert(b <= GATE_OLD_SIGNS);
+        turn(&now);
+    }
+    assert(c == 8u && talk_sign_count(&room.talk) == 7u && !sign_at(&room.talk, 106, 30) && sign_at(&room.talk, 110, 30));
+    for (now += GATE_SIGN_AGAIN, i = 0; i < 9u; i++) turn(&now);
+    assert((a = judge_hear(text)) && !strcmp(text, "sign 5") && !judge_hear(NULL));     /* the only one still open */
+    judge_send(a, FILTER_REFUSE);
+    turn(&now);
+    assert(talk_sign_count(&room.talk) == 6u && gate.old_signs_removed == 3u);
+    room_stop();
+    assert(room_start(NULL, 0, 1) && talk_sign_count(&room.talk) == 6u);                /* gone from the file too */
+    judge_hang_up();
+    close(judge_door);
+    if (gate.fd >= 0) close(gate.fd);
+
+    /* No word list and no program: silence is safer than anything goes, but old signs stay. */
+    gate_start(door, "/nowhere");
+    unlink(door);
+    assert(room_join() == 0);
+    for (i = 0; i < 9u; i++) turn(&now);
+    speak(0, TALK_SAY, "hello");
+    turn(&now);
+    assert(!gate.count && !room.talk.said && talk_sign_count(&room.talk) == 6u);
+    room_stop();
+    memset(&gate, 0, sizeof gate);
+    gate.fd = -1;
+    assert(room_set_save_path(""));
+    assert(!system(TextFormat("rm -r %s", folder)));
+}
+
 int main(void)
 {
     test_coder();
@@ -1590,11 +1936,12 @@ int main(void)
     test_slow_clients_rock_and_floors();
     test_damaged_messages();
     test_talk();
+    test_talk_gate();
     test_upstream_mode();
     test_persistence_and_recovery();
     test_players_come_back();
     test_remembering_is_bounded();
     test_remembered_file();
-    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, talk, upstream, persistence & recovery, returning players and their file)");
+    puts("room tests passed (coder, commands, limits, everyone visible, slot reuse, validation, silence, bursts, odd keys, slow clients, rock, floors, damaged messages, talk, talk that is judged first, upstream, persistence & recovery, returning players and their file)");
     return 0;
 }

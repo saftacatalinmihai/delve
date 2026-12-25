@@ -115,7 +115,7 @@ serve: web
 $(BUILD)/multiplayer_test: tests/multiplayer.c $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) $< $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,--wrap=recvfrom -o $@ -lraylib -lm -lzstd
 
-$(BUILD)/room_test: tests/room_test.c tests/crowd_script.h server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
+$(BUILD)/room_test: tests/room_test.c tests/crowd_script.h server/room.c server/talk_gate.c server/talk_filter.h server/talk-words.txt src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
 	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) $(STREAM_LIB) -o $@ -lraylib -lpthread -lm -lzstd
 
 # Two whole games in one program, the browser's and the room's; the linker keeps one copy of what they share.
@@ -142,7 +142,7 @@ $(OBJ)/pic/%.o: $(VENDOR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(VENDOR_CFLAGS) -fPIC -c $< -o $@
 server: $(BUILD)/delve-server
-$(BUILD)/delve-server: server/server.c $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
+$(BUILD)/delve-server: server/server.c server/talk_gate.c server/talk_filter.h $(BUILD)/talk-words.txt $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST server/server.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-rpath,'$$ORIGIN' -o $@.tmp -lraylib -lpthread -lm -lzstd -lz && mv $@.tmp $@
 $(BUILD)/talk-words.txt: server/talk-words.txt | $(BUILD)
 	cp $< $@

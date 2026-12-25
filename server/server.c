@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #endif
 #include "room.c"
+#include "talk_gate.c"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -76,7 +77,7 @@ typedef struct { uint32 at, count; uint32 v[SERVER_SAMPLES]; } Samples;
 
 static struct {
     /* settings */
-    const char *bind, *html, *save, *upstream, *stats_path, *origins[16], *ancestors[16];
+    const char *bind, *html, *save, *upstream, *stats_path, *talk_filter, *talk_words, *origins[16], *ancestors[16];
     uint32 origin_count, ancestor_count, port, max_per_network, join_burst, all_join_burst, request_burst;
     double join_rate, all_join_rate, request_rate, save_interval;
     int trust_cf, peaceful, listen_fd;
@@ -921,6 +922,7 @@ static void server_run(void)
             server_collect(now, server.conns_waiting ? 5 : 250);
             now = server_now();
             room_tick(now);
+            gate_update(now);
             due = now;
         }
         else
@@ -939,6 +941,7 @@ static void server_run(void)
             server_collect(now, 0);
             start = server_now();
             room_tick(now);
+            gate_update(now);
             sample(&server.step_us, server_now() - start);
             server_share(now);
         }
@@ -1005,6 +1008,14 @@ static void stats_write(void)
     STAT("full_rejects", server.full_rejects);
     STAT("saves_written", s.saves_written);
     STAT("save_failures", s.save_failures);
+    STAT("talk_orders", gate.orders);
+    STAT("talk_passed", gate.passed);
+    STAT("talk_refused", gate.refused);
+    STAT("talk_unjudged_lines_shown", gate.unjudged_lines);
+    STAT("talk_unjudged_signs_refused", gate.unjudged_signs);
+    STAT("talk_old_signs_removed", gate.old_signs_removed);
+    STAT("talk_filter_late", gate.late);
+    STAT("talk_gate_full", gate.full);
     #undef STAT
     fprintf(f, "  \"limit\": %u\n}\n", guest_limit);
     fclose(f);
@@ -1066,6 +1077,8 @@ static void usage(void)
            "  --save PATH            persistent Marshal v4 world, with PATH.prev as its backup\n"
            "  --save-interval S      seconds between checkpoints while someone plays (5)\n"
            "  --upstream IPv4:PORT   join a native Delve host instead of running the mine here\n"
+           "  --talk-filter PATH     ask talk-filter on this socket about chat and signs, see server/README.md\n"
+           "  --talk-words PATH      word list for when it does not answer (talk-words.txt next to this program)\n"
            "  --peaceful             no random enemies\n"
            "  --stats PATH           write timings and counters there on exit\n"
            "  --schema               print the protocol version and exit\n", ROOM_MAX_GUESTS, ROOM_DEFAULT_LIMIT);
@@ -1079,9 +1092,19 @@ static double option_number(const char *name, const char *text, double low, doub
     return v;
 }
 
+/* The path of a file next to this program. */
+static const char *file_beside(char path[PATH_MAX], const char *name)
+{
+    ssize_t n = readlink("/proc/self/exe", path, PATH_MAX - 16);
+    if (n <= 0) fail("where am I?");
+    path[n] = 0;
+    strcpy(strrchr(path, '/') + 1, name);
+    return path;
+}
+
 int main(int argc, char **argv)
 {
-    static char save_path[PATH_MAX], html_path[PATH_MAX], host[16];
+    static char save_path[PATH_MAX], html_path[PATH_MAX], words_path[PATH_MAX], host[16];
     struct sigaction action;
     struct rlimit files;
     struct epoll_event event;
@@ -1128,11 +1151,15 @@ int main(int argc, char **argv)
         else if (!strcmp(name, "--save-interval")) server.save_interval = option_number(name, value, 0.1, 3600);
         else if (!strcmp(name, "--upstream")) server.upstream = value;
         else if (!strcmp(name, "--stats")) server.stats_path = value;
+        else if (!strcmp(name, "--talk-filter")) server.talk_filter = value;
+        else if (!strcmp(name, "--talk-words")) server.talk_words = value;
         else fail("unknown or repeated option %s (try --help)", name);
         if (!value) fail("%s needs a value", name);
     }
 
     if (server.save && server.upstream) fail("--save cannot be combined with --upstream");
+    if (server.talk_filter && server.upstream) fail("--talk-filter cannot be combined with --upstream");
+    if (server.talk_filter && strlen(server.talk_filter) >= sizeof ((struct sockaddr_un *)0)->sun_path) fail("--talk-filter path is too long");
     if (server.save)
     {
         /* The file may not exist yet, but its directory must. */
@@ -1153,14 +1180,8 @@ int main(int argc, char **argv)
         if (inet_pton(AF_INET, host, &address_check) != 1) fail("--upstream needs IPv4:PORT");
         upstream_port = (uint32)option_number("--upstream port", colon + 1, 1, 65535);
     }
-    if (!server.html)
-    {
-        ssize_t n = readlink("/proc/self/exe", html_path, sizeof html_path - 16);
-        if (n <= 0) fail("where am I?");
-        html_path[n] = 0;
-        strcpy(strrchr(html_path, '/') + 1, "Delve.html");
-        server.html = html_path;
-    }
+    if (!server.html) server.html = file_beside(html_path, "Delve.html");
+    if (!server.talk_words) server.talk_words = file_beside(words_path, "talk-words.txt");
     if (!server.origin_count)
     {
         snprintf(server.own_origin, sizeof server.own_origin, "http://%s:%u", server.bind, server.port);
@@ -1213,6 +1234,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     if (!room_start(server.upstream ? host : NULL, (uint16)upstream_port, server.peaceful)) fail("cannot start the mine");
+    if (server.talk_filter) gate_start(server.talk_filter, server.talk_words);
     if (listen(server.listener, clamp_int32((int32)guest_limit * 2, 512, 4096)) ||
         fcntl(server.listener, F_SETFL, fcntl(server.listener, F_GETFL) | O_NONBLOCK)) fail("listen: %s", strerror(errno));
     server.epoll = epoll_create1(EPOLL_CLOEXEC);
