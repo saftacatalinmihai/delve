@@ -4884,6 +4884,12 @@ void app_frame(AppState *state)
 #endif
         if (now-game->net.rate_time >= 1)
         {
+            /* A tab in the background hears but draws nothing. Lines from before are old, and whoever said them may be gone. */
+            if (now-game->net.rate_time > 3)
+            {
+                game->heard = game->talk.serial;
+                memset(game->line_left,0,sizeof game->line_left);
+            }
             MsStats stats = ms_stats(state->stream);
             uint64 bytes = state->server ? stats.received_bytes : stats.sent_bytes;
             game->net.rate = (float)((bytes-game->net.last_bytes)/(now-game->net.rate_time)/1000);
