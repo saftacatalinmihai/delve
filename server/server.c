@@ -101,9 +101,9 @@ static uint32 conn_free_count;
 static Conn *player_conns[ROOM_MAX_GUESTS];
 static Network networks[SERVER_NETWORKS];
 static uint8 inbox[SERVER_HEAD_MAX + SERVER_READ_MAX];
-static volatile sig_atomic_t quitting;
+static volatile sig_atomic_t quitting, wiping;
 
-static void on_signal(int signal_number) { (void)signal_number; quitting = 1; }
+static void on_signal(int signal_number) { if (signal_number == SIGUSR1) wiping = 1; else quitting = 1; }
 
 static double server_now(void)
 {
@@ -914,6 +914,7 @@ static void server_run(void)
     while (!quitting)
     {
         double now = server_now(), start;
+        if (wiping) { wiping = 0; room_signs_clear(); }
         if (!server.players)
         {
             /* An empty mine stands still; wake for visitors. */
@@ -930,8 +931,8 @@ static void server_run(void)
                 until.tv_sec = (time_t)due;
                 until.tv_nsec = (long)((due - (double)until.tv_sec) * 1e9);
                 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL);
-                if (quitting) break;
                 now = server_now();
+                if (now < due) continue;                       /* a signal woke us, not the clock */
             }
             sample(&server.late_us, fmax(0, now - due));
             due = fmax(now - 0.05, due + tick);
@@ -1208,6 +1209,7 @@ int main(int argc, char **argv)
     action.sa_handler = on_signal;
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGINT, &action, NULL);
+    sigaction(SIGUSR1, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     if (!room_start(server.upstream ? host : NULL, (uint16)upstream_port, server.peaceful)) fail("cannot start the mine");

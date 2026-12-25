@@ -946,7 +946,7 @@ void room_stop(void)
         {
             pthread_mutex_lock(&saver.lock);
             while (saver.busy) pthread_cond_wait(&saver.wake, &saver.lock);
-            if (saver.retry_needed || saver.remembered_count)
+            if (saver.retry_needed || saver.remembered_count || saver.signs_new)
             {
                 world_dirty = 1;
                 saver.retry_needed = 0;
@@ -1702,6 +1702,9 @@ int room_share(const uint8 **bytes, uint32 *length)
     *bytes = snapshot_bytes;
     return 1;
 }
+
+/* For the operator: kill -USR1. Nobody has to leave. */
+void room_signs_clear(void) { signs_clear(&room.talk); world_dirty = 1; }
 
 uint32 room_world_serial(void) { return world_serial; }
 

@@ -79,6 +79,7 @@ Every commit uses two independent inodes in the same directory:
 ### Operator recovery & intentional reset
 
 - **Inspect health:** `curl -s http://127.0.0.1:8787/healthz` reports `persistent`, `saves_written`, `save_failures`, and `recovered`.
+- **Take down every sign:** `systemctl --user kill -s USR1 delve-public.service` (`kill -USR1` on the process). Nobody is disconnected, and the empty signs are saved with the next checkpoint. Give it a few seconds after a start, and never send it to a version without this line: there it ends the server.
 - **Manual restore from a backup copy:**
   1. Stop the gateway: `systemctl --user stop delve-public.service`
   2. Archive current files before touching anything: `mkdir -p backup && cp -a world.marshal* backup/`
