@@ -1535,6 +1535,27 @@ static void test_talk(void)
     assert(!strcmp(hears[0].lines[(hears[0].said - 1u) % TALK_LINES].text, "line 39"));
     assert(!strcmp(hears[0].lines[(hears[0].said - 16u) % TALK_LINES].text, "line 24"));
 
+    /* A text longer than its field is refused, not copied. */
+    {
+        uint8 said[5u + SAY_MAX + 1u] = { CMD_SAY, 1, 0, TALK_SAY, SAY_MAX }, heard[9u + 255u] = { WIRE_TALK, 0, 0, 9, 0, 9, 1, 0, SAY_MAX };
+        Command c = {0};
+        Talk t = {0};
+        memset(said + 5, 'x', SAY_MAX + 1u);
+        memset(heard + 9, 'x', 255);
+        assert(wire_command_read(&c, said, 5u + SAY_MAX) && wire_talk_read(&t, heard, 9u + SAY_MAX));
+        said[4]++;
+        heard[8] = 255;
+        assert(!wire_command_read(&c, said, sizeof said) && !wire_talk_read(&t, heard, sizeof heard) && !t.lines[1].serial);
+    }
+    /* The room as a whole speaks no faster than it may. */
+    {
+        Command c = { .sequence = 1, .say_tick = 1, .say_kind = TALK_SAY, .say = "x" };
+        i = room.talk.said;
+        room.net.talk_budget = 2;
+        for (length = 1; length <= 4u; length++) { room.net.talk_wait[length] = 0; talk_order(&room, length, &c, 0); }
+        assert(room.talk.said == i + 2u);
+    }
+
     /* The largest message there is, and damaged ones. */
     for (i = 0; i < TALK_LINES; i++) say(&room.talk, 1000, longest);
     for (i = 0; i < TALK_SIGNS; i++) { memcpy(room.talk.signs[i].text, longest, SAY_MAX + 1u); room.talk.signs[i].serial = 0xFFFFFFF0u; }
