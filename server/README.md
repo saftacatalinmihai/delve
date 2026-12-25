@@ -15,7 +15,7 @@ Open `http://127.0.0.1:8787/` in two independent browsers. Omit `--save` to run 
 
 - **One C program, one thread.** `server/server.c` serves the page, the WebSockets and the mine. It sleeps until the next 60 Hz tick, collects what arrived, steps the simulation, and every third tick sends everyone the same snapshot. A connection costs one descriptor. Disk writes happen on the room's own thread.
 - **Everybody sees everybody.** There is no area of interest and no cap on visible miners. See [How 1,000 miners fit](#how-1000-miners-fit).
-- **Limits & hardening:** Default `--limit` is `16` players (configurable `1..1024`). The server enforces exact `Origin` matching (`--origin`), `Sec-WebSocket-Protocol` matching, optional `Content-Security-Policy: frame-ancestors` (`--frame-ancestor`), `--trust-cf-ip` for `CF-Connecting-IP` behind a loopback Cloudflare Tunnel, a cap on players per address (`--max-per-ip`, default `4`), token buckets on joins and page requests, gzip + ETag for `Delve.html`, `/healthz`, and a clean WebSocket `1001` on shutdown. It speaks plain HTTP/1.1 and belongs behind TLS.
+- **Limits & hardening:** Default `--limit` is `16` players (configurable `1..1024`). The server enforces exact `Origin` matching (`--origin`), `Sec-WebSocket-Protocol` matching, optional `Content-Security-Policy: frame-ancestors` (`--frame-ancestor`), `--trust-cf-ip` for `CF-Connecting-IP` behind a loopback Cloudflare Tunnel, a cap on players per address (`--max-per-ip`, default `4`), token buckets per address on joins, page requests, and chat and signs, gzip + ETag for `Delve.html`, `/healthz`, and a clean WebSocket `1001` on shutdown. It speaks plain HTTP/1.1 and belongs behind TLS.
 
 To join an existing trusted native game instead, start **the same build** of Delve with `--host 7777 32` on a firewalled LAN and append `--upstream 127.0.0.1:7777` (or its LAN IPv4:port). `--save` cannot be combined with `--upstream` because the native host owns the world and save file. Never expose the unauthenticated UDP port to the Internet.
 
@@ -94,7 +94,7 @@ With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` h
 - **Never stored:** texts are in no log, file or statistic. To recognise a repeated text the program keeps two hashes in memory.
 - **The word list comes first** (`talk-words.txt`): a hit is refused without asking Jev. The server reads the same file for the time when the program is away.
 - **Signs are judged more strictly than lines,** because they stay. Signs that stand when the program starts are looked at too, four at a time, and the refused ones are taken down.
-- **Whoever wrote a refused text** sees "Message not shown" after four seconds, without a reason. The page notices by itself that its text never came back, so there is no message for it in the protocol.
+- **Whoever wrote a text that nobody sees** reads "Message not shown" after four seconds, without a reason. The page notices by itself that its text never came back. It cannot know whether a word, a limit or an outage was the cause.
 
 | | A new line | A new sign | An old sign |
 | --- | --- | --- | --- |
@@ -104,6 +104,10 @@ With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` h
 
 No player can switch the judging off by what he writes. When a text gets no usable answer, the program asks about a harmless one of its own, and only if that fails too, Jev counts as down. It then gets a rest of 1, 2, 4... up to 30 seconds between two such probes. "Too many requests" (429, 529) is no outage: requests pause for a quarter of a second, or as long as the service asks, but never for more than five, and the text is tried again after it.
 
+### What the operator owes the players
+
+From TypeSafe's [customer agreement](https://typesafe.ai/legal/mca) and [data processing addendum](https://typesafe.ai/legal/data-processing), December 2026: it does not train models on what we send without our consent, but it may keep it to find abuse and to obey the law. We must tell the players that their text is processed there (the text field does), have the right to send it, and not send personal data of children under 13, or under the age that the law sets, unless that is needed and allowed. The customer must be 18.
+
 ### Running it
 
 `delve-talk-filter.service` is a user unit for it. It is not part of the game's service, and the game neither needs nor stops with it. Put `talk-filter` and `talk-words.txt` next to `delve-server`, and add `--talk-filter "${XDG_RUNTIME_DIR}/delve-talk-filter/socket"` to `run-gateway.sh`. The order of starting does not matter.
@@ -112,7 +116,8 @@ No player can switch the judging off by what he writes. When a text gets no usab
 - **Numbers:** `systemctl --user kill -s USR1 delve-talk-filter`, then `journalctl --user -u delve-talk-filter -n 3`: asked, passed, refused by whom, why unsure, requests and tokens, today's requests, median time. Send it to this unit only. The server's own counts (`talk_*`) are in its `--stats` file. `/healthz` says nothing about any of it.
 - **Other words:** edit `talk-words.txt`, then `systemctl --user restart delve-talk-filter`. The server reads the file again when the program is back, and the signs are looked at again. Nobody has to leave.
 - **Other limits:** `--line-limit` and `--sign-limit` in the unit, from 0 (refuse everything) to 1. Lower is stricter. Then `systemctl --user daemon-reload` and restart it. `tests/filter_accuracy.py` shows what a limit does to 400 labelled lines.
-- **Cost:** about 1,000 tokens per text, or 10 cents per 1,000 texts. `--daily-cap 200000` means at most about 21 dollars a day (UTC), and a restart does not reset it. One address can cause five requests a second and needs 11 hours to use that up. Five addresses together can cause 20, which is all the mine accepts, and need less than three hours. From then on until midnight UTC lines go by the word list alone and new signs are refused.
+- **Cost:** at most 6 dollars a day at the standard price of 0.042 dollars per million input tokens (output is free, and half of it until the end of 2026). The formula is `cap = 6 / (tokens per text x 0.042 / 1,000,000)`. The default `--daily-cap 60000` is good for texts of up to 2,380 tokens with all six questions. That is an estimate on the safe side: the numbers above say `tokens` and `requests`, divide them after the first day. A restart does not reset the count, a new day (UTC) does. Once it is reached, lines go by the word list alone and new signs are refused.
+- **Who can use up the cap:** one address may say or write 12 things at once and then one every two seconds (`--talk-rate 0.5 --talk-burst 12` of `delve-server`), which is 43,200 in a whole day. Two addresses need 17 hours, five need seven. Words of the list, repeated texts and refused requests do not count.
 - **Off:** `systemctl --user stop delve-talk-filter` leaves the word list for lines and allows no new signs, at once. To judge nothing at all, take `--talk-filter` out of `run-gateway.sh` and restart the game.
 
 ## Public pilot with Cloudflare Tunnel & zero-reset cutover
@@ -149,7 +154,7 @@ LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
 - Cross-origin HTTPS blog preview verification: run `build/https-blog.py` + `uv run --with playwright python build/blog-test.py`
 - Players who come back, in a real browser (refresh, reopened, server restarted or killed, second profile, two tabs, inside another host's page), from the root of the repo: `LD_LIBRARY_PATH=build/sdk/src xvfb-run -a uv run --with playwright==1.63.0 python tests/return_test.py firefox`. For `chromium` and `webkit` without `xvfb-run -a`. Another Playwright looks for other builds of Firefox and WebKit than those installed.
 - Chat and signs between a desktop and a phone, with a server restart: `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_test.py`
-- The filter: words, Jev's answers and the program against a pretended Jev: `make test-talk-filter`. In the page: `make online talk-filter`, then `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_filter_page_test.py`. The server's side is in `room_test`. How good it is, with the real key and about 350 requests: `python3 tests/filter_accuracy.py`
+- The filter: words, Jev's answers and the program against a pretended Jev: `make test-talk-filter`. In the page: `make online talk-filter`, then `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_filter_page_test.py`. The server's side is in `room_test`, and what one address may say in `python3 tests/talk_allowance_test.py`. How good it is, with the real key and about 460 requests: `python3 tests/filter_accuracy.py`
 - Entry, rate limits, silent clients, hostile requests and cookies, and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
 - A crowd over real WebSockets, against a disposable local gateway only: `make build/crowd`, then `build/crowd PORT MINERS SECONDS`
 - What a crowd costs without sockets, with every snapshot decoded and compared: `make build/bench_wire`, then `build/bench_wire 1000 crowd human 20`

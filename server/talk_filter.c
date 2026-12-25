@@ -41,6 +41,7 @@
 #define FILTER_PATIENCE  1.5            /* seconds for a verdict; the server waits a little longer */
 #define FILTER_HOLD_MAX  5.0            /* seconds without a request after "too many requests", whatever the service asks for */
 #define FILTER_REST_MAX  30.0           /* seconds between two probes while Jev is down */
+#define FILTER_DAY_MAX   60000u         /* requests: 6 dollars, if each has 2380 tokens at 0.042 dollars per million */
 #define FILTER_BODY_MAX  16384u         /* a longer answer is not an answer */
 #define FILTER_RECENT    4096u          /* texts whose score is remembered */
 #define FILTER_SAMPLES   1024u
@@ -832,7 +833,7 @@ static void usage(void)
            "  --words PATH        the word list (talk-words.txt next to this program)\n"
            "  --line-limit P      refuse a line when a bad answer is at least this likely (0.6)\n"
            "  --sign-limit P      the same for signs, which stay (0.3)\n"
-           "  --daily-cap N       requests per day, UTC (200000)\n"
+           "  --daily-cap N       requests per day, UTC (60000)\n"
            "  --url URL           for tests: another service, https or http://127.0.0.1:PORT\n\n"
            "SIGUSR1 prints what happened so far, in numbers.\n");
 }
@@ -847,7 +848,7 @@ int main(int argc, char **argv)
     filter.url = FILTER_URL;
     filter.limit[0] = 600u;                                         /* chosen with tests/filter_accuracy.py */
     filter.limit[1] = 300u;
-    filter.daily_cap = 200000u;
+    filter.daily_cap = FILTER_DAY_MAX;
     filter.lanes = FILTER_FLIGHTS;
     for (a = 1; a < argc; a++)
     {
