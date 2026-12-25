@@ -3499,12 +3499,22 @@ static void minimap_draw(const GameState *game, int screen_width, float top, flo
 #define TB_DASH   1024u
 #define TB_FORGE  2048u
 #define TB_MINE   4096u
+#define TB_MAP    8192u
+#define TB_MUTE   16384u    /* TB_MAP << 1 */
 
 static Rectangle action_button(int i,int w,int h)
 {
     float width = fminf(72, (float)w/4-6);
     float y = w >= 680 ? h-55 : 74;
     return rectangle_make(w*.5f+(i-2)*(width+4)+2,y,width,44);
+}
+
+/* Map and Mute, on the left: beside the action buttons, or under the party's size. */
+static Rectangle view_button(int i,int w,int h)
+{
+    int compact = w < 840 || h < 540;
+    float y = w < 500 ? 196 : w < 680 ? 74 : compact ? 93 : 127;
+    return rectangle_make(8+i*48,y,44,44);
 }
 
 #define TB_SLOT0  16u        /* TB_SLOT0 << slot */
@@ -3703,6 +3713,8 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
         }
         for (int j=0; j<4 && !hit; j++)
             if (CheckCollisionPointRec(start,action_button(j,screen_width,screen_height))) hit = TB_WEAPON << j;
+        for (int j=0; j<2 && !hit; j++)
+            if (CheckCollisionPointRec(start,view_button(j,screen_width,screen_height))) hit = TB_MAP << j;
         if (button_only) { quick = hit; continue; }
         input.held |= hit;
         if (hit == 0u && !input.aiming)
@@ -3752,7 +3764,7 @@ static void touch_stick_draw(Vector2 center, float radius, Vector2 direction, in
     DrawCircleV(knob,radius*.43f-2,color_make(25,41,62,255));
     mrui_draw_centered_text(label,knob.x,knob.y, radius>61 ? 14 : 10,active ? accent : brass);
 }
-static void touch_controls_draw(const GameState *game, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
+static void touch_controls_draw(const GameState *game, int muted, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
 {
     TouchLayout layout = touch_layout_make(screen_width, screen_height);
     float r = layout.radius * 0.38f;
@@ -3770,6 +3782,14 @@ static void touch_controls_draw(const GameState *game, int screen_width, int scr
         Color tint = empty || cooling ? color_make(154,174,192,255) : i==3 ? GOLD : WHITE;
         mrui_draw_centered_text(label,box.x+box.width*.5f,box.y+box.height*.5f,box.width<70?10:12,tint);
         if (cooling) DrawRectangle(box.x+4,box.y+box.height-6,(box.width-8)*(1-game->dash_cooldown/1.15f),3,SKYBLUE);
+    }
+    for (int i=0; i<2; i++)
+    {
+        Rectangle box = view_button(i,screen_width,screen_height);
+        int on = i ? muted : game->show_map, pressed = game->touch_held & (TB_MAP << i);
+        DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
+        if (on) DrawRectangleRoundedLinesEx(box,.18f,4,2,GOLD);
+        mrui_draw_centered_text(i ? (muted ? "Muted" : "Mute") : "Map",box.x+22,box.y+22,10,on ? GOLD : WHITE);
     }
     DrawTriangle(vector2_make(layout.jump.x, layout.jump.y - r * 1.1f), vector2_make(layout.jump.x - r * 1.1f, layout.jump.y + r * 0.7f),
                  vector2_make(layout.jump.x + r * 1.1f, layout.jump.y + r * 0.7f), arrow);
@@ -4827,7 +4847,7 @@ void app_frame(AppState *state)
         else if (game->forge_open)
             forge_input(game,screen_width,screen_height,clicked ? press_at : mouse,clicked);
         else if (IsKeyPressed(KEY_H) || (game->run->show_help && clicked)) game->run->show_help = !game->run->show_help;
-        else if (IsKeyPressed(KEY_M)) game->show_map = !game->show_map;
+        else if (IsKeyPressed(KEY_M) || (touch.pressed & TB_MAP)) game->show_map = !game->show_map;
     }
     int paused = was_modal || game->title || game->forge_open || game->run->show_help;
     if (paused) game->wait_release = 1;
@@ -4839,7 +4859,7 @@ void app_frame(AppState *state)
         {
             if (IsKeyPressed(KEY_ONE + (int)slot)) game->run->hotbar_index = slot;
         }
-        if (IsKeyPressed(KEY_V))
+        if (IsKeyPressed(KEY_V) || (touch.pressed & TB_MUTE))
         {
             marshal_boolean_root_set(h,"mute",!config.mute);
             announce(game,config.mute ? "Sound on" : "Muted");

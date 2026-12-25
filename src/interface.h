@@ -261,7 +261,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, int w, int
     }
     if (game->touch_mode)
     {
-        touch_controls_draw(game,w,h,direction,move,mining);
+        touch_controls_draw(game,config->mute,w,h,direction,move,mining);
         if (r->run_time < 7 && !r->seals && !r->kills && !game->forge_open &&
             game->notice_time<=0 && !game->touch_held && (w>=720 || (h>=600 && !game->show_map)) && r->mode==GM_PLAYING)
         {
