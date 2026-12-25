@@ -307,6 +307,24 @@ def test_rate_limit():
     s.s.settimeout(5)
     fake.mode = 'normal'
     back = until_judged(s, 6)
+
+    # As long as it says so the pauses double: after 0.25, 0.5, 1, 2 and 4 seconds, not again and again.
+    fake.mode = 'error 429'
+    fake.requests.clear()
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        s.judge(fresh())
+        time.sleep(0.02)
+    assert 4 <= len(fake.requests) <= 7, len(fake.requests)
+    # When that is over each text that gets through lets one more go, up to eight at once as before.
+    fake.mode = 'normal'
+    until_judged(s, 6)
+    assert all(s.judge(fresh())[0] == PASS for _ in range(8))
+    fake.mode = 'wait 0.5'
+    begun = time.monotonic()
+    for _ in range(8):
+        s.ask(fresh())
+    assert [s.hear()[1] for _ in range(8)] == [PASS] * 8 and time.monotonic() - begun < 0.95, time.monotonic() - begun
     assert 'does not answer' not in f.said() and f.said().count('a limit on requests') == 1
     assert f.stop() == 0
     print(f'rate limit: a text waits {pause:.1f} s at most, {len(judged)} of {len(ids)} judged at a quarter of the rate needed ({refused} requests refused), longest gap {gap:.1f} s')
@@ -331,6 +349,14 @@ def test_cap():
     Path(f.count).write_bytes(b'\xff\x00 rubbish')
     f = Filter(fake.url, folder=f.folder)
     assert Server(f).judge(fresh())[0] == PASS
+    assert f.stop() == 0
+    # The program's own questions count too: at the cap it does not even ask whether Jev is back.
+    fake = Fake()
+    fake.mode = 'error 500'
+    f = Filter(fake.url, '--daily-cap', 2)
+    assert Server(f).judge(fresh())[0] == UNSURE
+    time.sleep(3.5)                             # it would ask again after one second, and after two more
+    assert len(fake.requests) == 2 and fake.requests[1] == PROBE and Path(f.count).read_text().split()[1] == '2', fake.requests
     assert f.stop() == 0
 
 
