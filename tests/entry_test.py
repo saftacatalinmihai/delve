@@ -405,7 +405,7 @@ def test_cookies():
                         b'delve=' + b'a' * 7000, b'delve=' + t + b'; delve=' + t, b'delve=' + t + b'; delve=' + other, b'delve=; delve=' + t,
                         b'delve=' + t + b'\r\nCookie: delve=' + t, b'__Host-delve=' + t, b'delve=' + other, b'\x01\x02\x7f' * 50, b'a' * 7000, b'; ' * 3000):
                 s, head, token = upgrade(port, b'Cookie: ' + bad + b'\r\n')
-                assert head.startswith('HTTP/1.1 101') and token and token != mine and token not in given, (bad[:80], head)
+                assert head.startswith('HTTP/1.1 101') and token and token != mine and token not in given and token.encode() not in bad, (bad[:80], head)
                 given.add(token)
                 s.close()
             rng = random.Random(7)
@@ -413,7 +413,7 @@ def test_cookies():
                 guess = b'delve=%032x' % rng.getrandbits(128) if rng.random() < 0.5 else bytes(
                     c for c in rng.choices(b'delve=; \t0123456789abcdef__Host-\xff\x00"', k=rng.randrange(120)))
                 s, head, token = upgrade(port, b'Cookie: ' + guess + b'\r\n')
-                assert head.startswith('HTTP/1.1 101') and token and token != mine and token not in given, (guess, head)
+                assert head.startswith('HTTP/1.1 101') and token and token != mine and token not in given and token.encode() not in guess, (guess, head)
                 given.add(token)
                 s.close()
                 me.sendall(b'\x8a\x80\0\0\0\0')          # a pong: still here

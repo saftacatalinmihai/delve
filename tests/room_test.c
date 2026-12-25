@@ -716,6 +716,25 @@ static void test_players_come_back(void)
     hollow_out(a, 200, 300);
     room_leave((unsigned)a);
 
+    /* everybody has a place of their own, also those who come for the first time while others are away */
+    {
+        static const uint64 CLARA[2] = { 0x3333u, 0xC1A2u };
+        const uint64 *who[] = { ANNA, BORIS, CLARA };
+        uint32 i, round;
+        room_leave((unsigned)b);
+        for (round = 0; round < 2u; round++)
+            for (i = 0; i < 3u; i++)
+            {
+                a = arrive(who[i], &now);
+                if (round) assert(body_of(a)->x == 301.25f + 20 * (float)i && body_of(a)->health == 3 + (int32)i);
+                else play(a, ROOM_PLAYED_TICKS, &now);
+                hollow_out(a, 300 + 20 * (int32)i, 300);
+                body_of(a)->health = 3 + (int32)i;
+                room_leave((unsigned)a);
+                assert(remembered_count == (round ? 3u : i + 1u));
+            }
+    }
+
     /* what a file could claim */
     {
         static const float bad[] = { NAN, INFINITY, -INFINITY, -1, -1e30f, 1e30f, WORLD_WIDTH, WORLD_WIDTH - 0.5f };
@@ -782,6 +801,9 @@ static void test_remembering_is_bounded(void)
     body_of(a)->y = -3;
     room_leave((unsigned)a);
     assert(remembered_count == ROOM_REMEMBERED && room_token_known(ANNA) && room_token_known(BORIS));
+    for (i = 0; i < ROOM_REMEMBERED; i++)                          /* 77 is hers and 78 was next in line: nobody else had to go */
+        assert(room_token_known((const uint64[2]){ i + 1000u, 5 }) == (i != 77u && i != 78u));
+    assert(remembered[remembered_find(ANNA)].seen + 60u > (uint64)time(NULL));     /* and she is not the next again */
     a = arrive(ANNA, &now);
     assert(body_of(a)->x == 12);
     room_leave((unsigned)a);
@@ -1198,6 +1220,24 @@ static void test_remembered_file(void)
     assert(room_start(NULL, 0, 1));
     a = arrive(ANNA, &now);
     assert(body_of(a)->x == 221.25f);
+
+    /* the same for the regular checkpoints, which the writer thread makes */
+    hollow_out(a, 240, 320);
+    room_stats(&before);
+    do                                                             /* the first one may have begun before she moved */
+    {
+        step(&now);
+        nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+        room_stats(&after);
+        assert(now < 100);
+    } while (after.saves_written < before.saves_written + 2u);
+    size = read_bytes_file(file, whole, sizeof whole);
+    room_leave((unsigned)a);
+    room_stop();
+    write_bytes_file(file, whole, size);
+    assert(room_start(NULL, 0, 1));
+    a = arrive(ANNA, &now);
+    assert(body_of(a)->x == 241.25f);
     room_leave((unsigned)a);
 
     /* the last one to leave is written soon, although the mine then stands still */

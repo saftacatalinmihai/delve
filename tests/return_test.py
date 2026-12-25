@@ -1,7 +1,10 @@
 """A real browser comes back: refresh, closed and opened again, server restarted, another
 profile, two tabs, and inside a page of another host of the same site.
 
-  LD_LIBRARY_PATH=build/sdk/src uv run --with playwright python tests/return_test.py [chromium|firefox|webkit]
+  LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/return_test.py [chromium|webkit]
+  LD_LIBRARY_PATH=build/sdk/src xvfb-run -a uv run --with playwright==1.63.0 python tests/return_test.py firefox
+
+From the root of the repo. Another Playwright looks for other builds of Firefox and WebKit than those installed.
 
 Where a miner stands, how hurt it is and what it holds is read from the server's own
 state (the loopback-only export), never from the page. Every server is a throwaway one, and
@@ -230,7 +233,18 @@ def test_returning(browser, tmp):
 
     page.wait_for_timeout(1500)                          # at least one save while playing
     restart(gateway, page, signal.SIGKILL)
-    same(miner(gateway, page), before, 'server killed')
+    same(miner(gateway, page), before, 'server killed under an open page')
+
+    page.keyboard.press('2', delay=120)                  # news that only a save while playing can keep
+    page.wait_for_timeout(1500)
+    before = miner(gateway, page)
+    assert before['tool'] == 1, before
+    gateway.stop(signal.SIGKILL)
+    page.close()
+    gateway.start()
+    page = watch(home.new_page())
+    page.goto(url)
+    same(miner(gateway, play(page)), before, 'server killed while playing, then a new page')
 
     # somebody else
     other = browser.launch_persistent_context(f'{tmp}/boris', **options)
@@ -258,7 +272,7 @@ def test_returning(browser, tmp):
     page.bring_to_front()
     page.keyboard.press('1', delay=120)
     page.wait_for_timeout(300)
-    assert miner(gateway, page)['tool'] == 0 and miner(gateway, second)['tool'] == 2
+    assert miner(gateway, page)['tool'] == 0 and miner(gateway, second)['tool'] == before['tool'] != 0
     second.close()
     page.wait_for_timeout(300)
     page.close()                                         # the older tab goes last and must not have the last word
@@ -271,27 +285,40 @@ def test_returning(browser, tmp):
     now = miner(gateway, play(page))
     assert abs(now['x'] - LEDGE) < 5 and now['tool'] == 0, now
     print('   cookies cleared: a new miner at the ledge')
+
+    # the map belongs to one floor of one mine. Its far corner is never in sight from the ledge: mark it and see
+    corner = 'Module.delveSeen()[0]'
+    page.evaluate(f'() => {{ {corner} = 1; }}')
+    page.reload()
+    assert play(page).evaluate(corner) == 1, 'the map was lost'
+    page.evaluate('() => { localStorage.delveMap = localStorage.delveMap.replace(/:[0-9]+ /, ":9 "); Storage.prototype.setItem = () => {}; }')
+    page.reload()
+    assert play(page).evaluate(corner) == 0, 'the map of another floor'
+    page.evaluate(f'() => {{ {corner} = 1; }}')
+    gateway.save = f'{tmp}/another.marshal'
+    restart(gateway, page)
+    assert page.evaluate(corner) == 0, 'the map of another mine'
+    print('   map: kept by a refresh, dark on another floor and in another mine')
     home.close()
     gateway.stop()
 
 
 def test_hurt(browser, tmp):
-    """A slime waits seven tiles left of the ledge. A refresh must not heal what it did."""
+    """A slime waits seven tiles left of the ledge and comes to whoever stands still. (Who runs can pass under
+    it and get away.) A refresh must not heal what it did."""
     gateway = Gateway(f'{tmp}/slime.marshal')
     window = browser.launch(**LAUNCH[browser.name])
     page = watch(window.new_page(viewport={'width': 844, 'height': 390}))
     page.goto(f'http://127.0.0.1:{gateway.port}/')
     play(page)
     full = miner(gateway, page)['health']
-    page.keyboard.down('a')
-    for _ in range(300):
-        if miner(gateway, page)['health'] < full:
-            break
+    end = time.monotonic() + 40                          # the longest wait in 3,000 mines was 12 s
+    while miner(gateway, page)['health'] == full:
+        assert time.monotonic() < end, 'no slime came'
         page.wait_for_timeout(50)
-    page.keyboard.up('a')
     page.keyboard.down('d')                              # away from it, and long enough to be remembered
     page.keyboard.press('Space', delay=250)
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(1500)
     page.keyboard.up('d')
     before = miner(gateway, page)['health']
     page.reload()

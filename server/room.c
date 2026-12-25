@@ -91,7 +91,7 @@ typedef struct {
     Remembered me;           /* no token: a newer connection has it, or there never was one */
     uint32 record;           /* where me was last put in remembered */
     uint32 played;           /* ticks with a button down, up to ROOM_PLAYED_TICKS */
-    uint8 back;              /* me is from an earlier visit; the next tick puts the miner there */
+    uint8 back;              /* me is from an earlier visit; the next tick puts the miner there. Until then played is 0 */
 } RoomSession;
 
 typedef struct {
@@ -550,7 +550,7 @@ static void room_remember(unsigned guest)
     RoomSession *s = &sessions[guest];
     const Player *body = &room.net.frame.guests[guest + 1u].body;
     uint32 at = s->record, i;
-    if (!(s->me.token[0] | s->me.token[1]) || s->back || s->played < ROOM_PLAYED_TICKS) return;
+    if (!(s->me.token[0] | s->me.token[1]) || s->played < ROOM_PLAYED_TICKS) return;
     s->me.seen = (uint64)time(NULL);
     s->me.seed = room.run->run_seed;
     s->me.floor = room.run->floor;

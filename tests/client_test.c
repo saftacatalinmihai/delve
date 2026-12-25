@@ -235,6 +235,36 @@ static void test_refresh_and_blip(void)
     }
 }
 
+/* The map of where you have been lasts as long as this floor of this mine. */
+static void test_map_belongs_to_one_floor(void)
+{
+    uint32 step;
+    world_start();
+    burst = 0;
+    for (step = 0; step <= 400; step++)
+    {
+        ClientInput in = {0};
+        clock_now = 1 + step / 60.0;
+        server_step();
+        client_hear();
+        client_frame(in, 1.0f / 60);
+        if (!step || step % 100u) continue;
+        /* the far corner is never in sight: kept over a lost connection, gone on another floor and in another mine */
+        assert(client_map()[0] == (step == 200));
+        client_map()[0] = 1;
+        if (step == 100)
+        {
+            room_leave((unsigned)guest);
+            network_drop();
+            client_reconnect();
+            guest = room_join();
+            client_serial = 0;
+        }
+        if (step == 200) { room.run->floor++; floor_enter(&room, &rules); }
+        if (step == 300) { room.run->run_seed++; floor_enter(&room, &rules); }
+    }
+}
+
 int main(void)
 {
     static const double fps[] = { 30, 60, 144 }, batches[] = { 0, 0.1, 0.2 };
@@ -248,8 +278,9 @@ int main(void)
     }
     test_reconnect_repeats_nothing();
     test_refresh_and_blip();
+    test_map_belongs_to_one_floor();
     network_drop();
     room_stop();
-    puts("client tests passed (clicks, jumps, dashes and orders at 30-144 frames/s through bursts of 0-200 ms; lifting a finger keeps the aim; reconnect repeats nothing; a refresh keeps place and tool)");
+    puts("client tests passed (clicks, jumps, dashes and orders at 30-144 frames/s through bursts of 0-200 ms; lifting a finger keeps the aim; reconnect repeats nothing; a refresh keeps place and tool; a map belongs to one floor)");
     return 0;
 }
