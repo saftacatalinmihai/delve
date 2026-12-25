@@ -119,7 +119,7 @@ LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
 - End-to-end persistence, restart, SIGKILL/interrupted-write, corruption-recovery, fail-closed, and carry-forward migration test: `uv run --with playwright python tests/persistence_test.py`
 - Cross-origin HTTPS blog preview verification: run `build/https-blog.py` + `uv run --with playwright python build/blog-test.py`
 - Players who come back, in a real browser (refresh, reopened, server restarted or killed, second profile, two tabs, inside another host's page), from the root of the repo: `LD_LIBRARY_PATH=build/sdk/src xvfb-run -a uv run --with playwright==1.63.0 python tests/return_test.py firefox`. For `chromium` and `webkit` without `xvfb-run -a`. Another Playwright looks for other builds of Firefox and WebKit than those installed.
-- Chat and signs between a desktop and a phone, with a server restart: `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright python tests/talk_test.py`
+- Chat and signs between a desktop and a phone, with a server restart: `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_test.py`
 - Entry, rate limits, silent clients, hostile requests and cookies, and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
 - A crowd over real WebSockets, against a disposable local gateway only: `make build/crowd`, then `build/crowd PORT MINERS SECONDS`
 - What a crowd costs without sockets, with every snapshot decoded and compared: `make build/bench_wire`, then `build/bench_wire 1000 crowd human 20`

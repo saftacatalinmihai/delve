@@ -1,6 +1,6 @@
 """Chat and signs between real browsers: a desktop and a phone in one mine.
 
-    LD_LIBRARY_PATH=build/sdk/src uv run --with playwright python tests/talk_test.py
+    LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_test.py
 
 Starts its own server on a free port with a disposable world. Screenshots go to build/talk-*.png.
 """
@@ -51,7 +51,7 @@ def main():
 
             def press(page, key):
                 page.keyboard.down(key)
-                page.wait_for_timeout(120)
+                page.wait_for_timeout(400)     # longer than a frame, also on a busy machine
                 page.keyboard.up(key)
 
             def said(page):
