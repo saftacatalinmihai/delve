@@ -140,6 +140,12 @@ def test_verdicts():
     assert s.judge('p=0.65 maybe', SIGN)[:3] == (REFUSE, ASKS + 1, 650)
     assert s.judge('p=0.80')[0] == REFUSE and s.judge('p=0.799')[0] == PASS and s.judge('p=0.50', SIGN)[0] == REFUSE and s.judge('p=0.499', SIGN)[0] == PASS
     assert fake.requests.count('p=0.65 maybe') == 1
+    # Every question has its own limit, a threat 0.1 later than the others, and that holds for remembered texts too, whichever way round.
+    for text, line, sign in (('attack=0.85', PASS, REFUSE), ('attack=0.9', REFUSE, REFUSE), ('attack=0.85 crude=0.82', REFUSE, REFUSE), ('harm=0.49 crude=0.4', PASS, PASS)):
+        for a, b in (('', ' again'), (' again', '')):
+            assert s.judge(text + a)[0] == line and s.judge(text + b, SIGN)[0] == sign, text
+        assert fake.requests.count(text) == fake.requests.count(text + ' again') == 1
+    assert s.judge('attack=0.85 crude=0.82')[:3] == (REFUSE, ASKS + 1, 820) and s.judge('attack=0.85 crude=0.82', SIGN)[:3] == (REFUSE, ASKS + 2, 850)
     # The list does not ask anybody.
     before = len(fake.requests)
     assert s.judge('f.u.c.k this')[:2] == (REFUSE, LIST) and s.judge('Pul4', SIGN)[:2] == (REFUSE, LIST) and s.judge('call 0722 555 013')[:2] == (REFUSE, LIST) and len(fake.requests) == before
@@ -154,7 +160,7 @@ def test_verdicts():
             break
         time.sleep(0.1)
     log = f.said()
-    assert 'refused by the list 3, by the model 3' in log and 'tokens' in log, log
+    assert 'refused by the list 3, by the model 15' in log and 'tokens' in log, log
     assert not any(word in log for word in (KEY, 'maybe', MARK, 'Pul4', 'say', '0722')), log
     assert KEY not in Path(f'/proc/{f.process.pid}/cmdline').read_text()
     assert os.stat(f'/proc/{f.process.pid}/environ').st_uid == 0, 'our other programs could read its memory'

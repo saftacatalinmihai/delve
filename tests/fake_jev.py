@@ -3,6 +3,7 @@
     fake = Fake(); fake.url; fake.mode = 'slow'; fake.requests      # list of the texts it was asked about
 
 It answers by the text: "p=0.65" somewhere in it makes the likeliest yes 0.65, and anything else is harmless.
+"attack=0.45 crude=0.42" gives single questions their own.
 fake.mode changes how it answers, see answer(). As a program, to try things by hand: python tests/fake_jev.py [MODE]
 """
 import json
@@ -74,6 +75,9 @@ class Fake:
         p = re.search(r'p=([0-9.]+)', text)
         answers = {q: dict(type='noul', noul=0.004) for q in QUESTIONS}
         answers['crude']['noul'] = float(p[1]) if p else 0.02
+        for q, value in re.findall(r'([a-z]+)=([0-9.]+)', text):
+            if q in answers:
+                answers[q]['noul'] = float(value)
         return dict(model='jev-1.16.0', answers=answers, usage=dict(input_tokens=800, output_tokens=90))
 
     def answer(self, h, text):

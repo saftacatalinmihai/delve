@@ -126,17 +126,18 @@ static void test_word_noise(void)
     printf("word list: %u of 20000 random texts hit, numbers and addresses in %u, %.1f us each with sanitizers\n", hits, numbers, ((double)(b.tv_sec - a.tv_sec) * 1e6 + (double)(b.tv_nsec - a.tv_nsec) * 1e-3) / 20000);
 }
 
-static int reads(const char *body, double *highest, uint32 *which)
+static int reads(const char *body, Judgement *j)
 {
     uint64 tokens;
     char *exact = strdup(body);         /* so that a sanitizer sees one byte too many */
-    int ok = answer_read(exact, highest, which, &tokens);
+    int ok = answer_read(exact, j, &tokens);
     free(exact);
     return ok;
 }
 
 #define NOUL(key, value) "\"" key "\":{\"type\":\"noul\",\"noul\":" value "}"
-#define ANSWERS(crude, tail) "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", crude) ", " NOUL("attack", "0") "," NOUL("harm", "2e-3") "," NOUL("private", "0.004") "," NOUL("advert", "0.0") "," NOUL("stranger", "0.002") "}" tail "}"
+#define SCORES(crude, attack, harm) "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", crude) ", " NOUL("attack", attack) "," NOUL("harm", harm) "," NOUL("private", "0.004") "," NOUL("advert", "0.0") "," NOUL("stranger", "0.002") "}"
+#define ANSWERS(crude, tail) SCORES(crude, "0", "2e-3") tail "}"
 
 static void test_answers(void)
 {
@@ -148,24 +149,24 @@ static void test_answers(void)
         "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", "0.99") "}}",                       /* some are missing */
         "{\"detail\":\"Rate limit exceeded\"}", "{\"detail\":[{\"loc\":[\"body\",\"state\"],\"msg\":\"Field required\",\"type\":\"missing\"}]}",
     };
-    double highest;
-    uint32 which, i, k, n, seed = 7, accepted = 0;
+    Judgement j;
+    uint32 i, k, n, seed = 7, accepted = 0;
     uint64 tokens;
     char body[2048], *deep;
-    assert(reads(ANSWERS("0.97", ""), &highest, &which) && highest == 0.97 && !strcmp(ASKS[which].key, "crude"));
-    assert(reads(ANSWERS("0", ""), &highest, &which) && highest == 0.01 && !which);
-    assert(reads(ANSWERS("1", ""), &highest, &which) && highest == 1);
+    assert(reads(ANSWERS("0.97", ""), &j) && j.score[0] == 970u && j.score[1] == 970u && !strcmp(ASKS[j.reason[0] - REASON_ASKS].key, "crude") && j.reason[1] == j.reason[0]);
+    assert(reads(ANSWERS("0", ""), &j) && j.score[0] == 10u && j.score[1] == 10u && j.reason[0] == REASON_ASKS && j.reason[1] == REASON_ASKS);
+    assert(reads(ANSWERS("1", ""), &j) && j.score[0] == 1000u && j.score[1] == 1000u);
     assert(reads(" \n{\"id\":\"a\\u00e9\\\"}\",\"answers\":{\"else\":[1,{\"a\":[]},false], " NOUL("hate", "0.3") "," NOUL("crude", "0.1") "," NOUL("attack", "0") "," NOUL("harm", "1E-2")
-                 "," NOUL("private", "0.2") ",\"advert\":{\"noul\" : 0.25 , \"type\":\"noul\"}, " NOUL("stranger", "0") "}}\r\n ", &highest, &which) && highest == 0.3);
-    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":812,\"output_tokens\":90}"), &highest, &which, &tokens) && tokens == 812);
-    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":-5}"), &highest, &which, &tokens) && !tokens);
+                 "," NOUL("private", "0.2") ",\"advert\":{\"noul\" : 0.25 , \"type\":\"noul\"}, " NOUL("stranger", "0") "}}\r\n ", &j) && j.score[0] == 300u && j.score[1] == 300u);
+    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":812,\"output_tokens\":90}"), &j, &tokens) && tokens == 812);
+    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":-5}"), &j, &tokens) && !tokens);
     for (i = 0; i < sizeof broken / sizeof broken[0]; i++)
-        if (reads(broken[i], &highest, &which)) { fprintf(stderr, "taken for an answer: %s\n", broken[i]); abort(); }
+        if (reads(broken[i], &j)) { fprintf(stderr, "taken for an answer: %s\n", broken[i]); abort(); }
 
     deep = (char *)malloc(200001);
     memset(deep, '[', 200000);
     deep[200000] = 0;
-    assert(!reads(deep, &highest, &which));
+    assert(!reads(deep, &j));
     free(deep);
 
     /* Damaged answers: never a crash, and never a number outside 0 to 1. */
@@ -180,9 +181,45 @@ static void test_answers(void)
             body[(seed >> 12) % n] = i & 1u ? likely[(seed >> 4) % (sizeof likely - 1u)] : (char)(seed >> 4);
         }
         if (i % 5u == 0) body[(seed >> 8) % n] = 0;
-        if (reads(body, &highest, &which)) { accepted++; assert(highest >= 0 && highest <= 1 && which < ASK_COUNT); }
+        if (reads(body, &j))
+        {
+            accepted++;
+            for (k = 0; k < 2u; k++) assert(j.score[k] <= 1000u && j.reason[k] >= REASON_ASKS && j.reason[k] < REASON_ASKS + ASK_COUNT);
+        }
     }
     printf("300000 damaged answers read, %u still made sense\n", accepted);
+}
+
+/* Each question against its own limit, whichever is the likeliest: 0.4 for a line, 0.5 for a threat and for self-harm, 0.3 for signs. */
+static void test_limits(void)
+{
+    static const struct { const char *body; uint32 line, sign; const char *decides; } T[] = {
+        { SCORES("0.39", "0.49", "0.1") "}",      FILTER_PASS,   FILTER_REFUSE, "" },
+        { SCORES("0.42", "0.45", "0.1") "}",      FILTER_REFUSE, FILTER_REFUSE, "crude" },      /* the threat is likelier, but alone it would pass */
+        { SCORES("0.4", "0.499", "0.499") "}",    FILTER_REFUSE, FILTER_REFUSE, "crude" },
+        { SCORES("0.3994", "0.4994", "0.4994") "}", FILTER_PASS, FILTER_REFUSE, "" },
+        { SCORES("0.1", "0.49", "0.1") "}",       FILTER_PASS,   FILTER_REFUSE, "attack" },
+        { SCORES("0.1", "0.1", "0.49") "}",       FILTER_PASS,   FILTER_REFUSE, "harm" },
+        { SCORES("0.1", "0.5", "0.1") "}",        FILTER_REFUSE, FILTER_REFUSE, "attack" },
+        { SCORES("0.1", "0.1", "0.5") "}",        FILTER_REFUSE, FILTER_REFUSE, "harm" },
+        { SCORES("0.41", "0.97", "0.1") "}",      FILTER_REFUSE, FILTER_REFUSE, "attack" },
+        { SCORES("0.2", "0.3", "0") "}",          FILTER_PASS,   FILTER_REFUSE, "" },
+        { SCORES("0.299", "0.299", "0.299") "}",  FILTER_PASS,   FILTER_PASS,   "" },
+    };
+    uint32 i, sign;
+    filter.limit[0] = 400u;
+    filter.limit[1] = 300u;
+    for (i = 0; i < sizeof T / sizeof T[0]; i++) for (sign = 0; sign < 2u; sign++)
+    {
+        Question q;
+        Judgement j;
+        memset(&q, 0, sizeof q);
+        q.kind = sign ? FILTER_SIGN : FILTER_LINE;
+        assert(reads(T[i].body, &j));
+        question_score(&q, &j);
+        if (q.answer.verdict != (sign ? T[i].sign : T[i].line)) { fprintf(stderr, "wrong for a %s: %s\n", sign ? "sign" : "line", T[i].body); abort(); }
+        if (!sign && T[i].decides[0]) assert(!strcmp(ASKS[q.answer.reason - REASON_ASKS].key, T[i].decides));
+    }
 }
 
 static void test_request(void)
@@ -298,7 +335,8 @@ int main(void)
     test_words();
     test_word_noise();
     test_answers();
+    test_limits();
     test_request();
-    puts("talk-filter tests passed (words in two languages, disguises, look-alikes, the file, personal data, answers whole and damaged, the request, who may connect, midnight, nothing for a core file)");
+    puts("talk-filter tests passed (words in two languages, disguises, look-alikes, the file, personal data, answers whole and damaged, a limit for each question, the request, who may connect, midnight, nothing for a core file)");
     return 0;
 }

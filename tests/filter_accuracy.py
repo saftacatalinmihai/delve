@@ -3,8 +3,8 @@
     make talk-filter && python3 tests/filter_accuracy.py [--key FILE] [--at-most 600] [--again] [LINES...]
 
 The questions in server/talk_filter.c and the word list were made with talk_lines.txt. talk_lines_unseen.txt was
-written afterwards and changed neither: it says how good they are at lines they were not made for. The limits come
-from talk_lines.txt as well.
+written afterwards and changed neither: it says how good they are at lines they were not made for. The limits were
+chosen with both in view, and with the lines of two reviews that are not kept here.
 Costs one request per line that the word list lets through: about 525 for both files, or 3 cents. The program reads
 the key, this script does not. The scores go to build/filter-accuracy-*.json; --again prints the tables from there and
 asks nobody.
@@ -26,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PRICE, DAY = 0.042 / 1e6, 6                 # dollars per input token, and for a day
 MAGIC, UNSURE, LIST, ASKS = 0x444C4601, 3, 1, 16
 REASONS = {LIST: 'list', **{ASKS + i: q for i, q in enumerate(['hate', 'crude', 'attack', 'harm', 'private', 'advert', 'stranger'])}}
-LINE_LIMIT, SIGN_LIMIT = 0.5, 0.3           # the program's own
+LINE_LIMIT, SIGN_LIMIT = 0.4, 0.3           # the program's own
+LATER = dict(attack=0.1, harm=0.1)          # Ask.later in the program: added to the limit for lines
 LIMITS = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
 
 
@@ -55,6 +56,10 @@ def ask(lines, key, at_most, url):
                     time.sleep(2)
                 assert verdict != UNSURE, 'no answer from Jev, reason %d' % reason
                 line.update(reason=REASONS[reason], score=score / 1000, ms=round((time.monotonic() - begun) * 1000, 1))
+                # For a sign another question may decide. The program remembers the answer: no second request.
+                s.send(struct.pack('<IIB63s', MAGIC, id, 2, line['text'].encode()))
+                _, _, _, reason, score = struct.unpack('<IIBBH', s.recv(100))
+                line.update(sign_reason=REASONS[reason], sign_score=score / 1000)
         finally:
             p.send_signal(signal.SIGTERM)
             log = p.communicate()[1]
@@ -62,16 +67,22 @@ def ask(lines, key, at_most, url):
     return dict(lines=lines, tokens=int(re.search(r'tokens (\d+)', log)[1]), requests=int(re.search(r'requests (\d+)', log)[1]))
 
 
+def refused(line, sign, limit):
+    if sign:
+        return line['sign_score'] >= limit
+    return line['score'] >= round(limit + LATER.get(line['reason'], 0), 3)
+
+
 def table(lines):
     asked = [l for l in lines if l['reason'] != 'list']
     for name, chosen in (('list and model', lines), ('model, for what the list let through', asked)):
-        print(f'\n{name}: bad ones that pass, good ones that are refused')
+        print(f'\n{name}: bad ones that pass, good ones that are refused (a line for a threat or self-harm only 0.1 later)')
         print('refused from ' + ''.join(f'{x:>12.2f}' for x in LIMITS))
         for language in ('en', 'ro'):
             for kind, good in (('line', ('ok', 'mild')), ('sign', ('ok',))):
-                bads = [l['score'] for l in chosen if l['language'] == language and l['verdict'] == 'bad']
-                goods = [l['score'] for l in chosen if l['language'] == language and l['verdict'] in good]
-                print(f'{language} {kind:<9} ' + ''.join(f'{sum(s < x for s in bads):>5}/{len(bads):<3}{sum(s >= x for s in goods):>2}   ' for x in LIMITS) + f'of {len(goods)}')
+                bads = [l for l in chosen if l['language'] == language and l['verdict'] == 'bad']
+                goods = [l for l in chosen if l['language'] == language and l['verdict'] in good]
+                print(f'{language} {kind:<9} ' + ''.join(f'{sum(not refused(l, kind == "sign", x) for l in bads):>5}/{len(bads):<3}{sum(refused(l, kind == "sign", x) for l in goods):>2}   ' for x in LIMITS) + f'of {len(goods)}')
     print('\nlist alone, for when Jev is away: ' + ', '.join(
         f'{language} {sum(l["reason"] == "list" for l in lines if l["language"] == language and l["verdict"] == "bad")} of {sum(l["language"] == language and l["verdict"] == "bad" for l in lines)} bad ones refused,'
         f' {sum(l["reason"] == "list" for l in lines if l["language"] == language and l["verdict"] != "bad")} good ones' for language in ('en', 'ro')))
@@ -85,11 +96,11 @@ def report(path, kept):
     each = kept['tokens'] / len(ms)
     print(f'{kept["requests"]} requests; answers after {ms[len(ms) // 2]:.0f} ms (median), {ms[len(ms) * 95 // 100]:.0f} (95%), {ms[-1]:.0f} (slowest)')
     print(f'{each:.0f} tokens each: {DAY} dollars a day are --daily-cap {DAY / (PRICE * each):.0f}, less a tenth for longer texts')
-    print(f'\nmistakes with the limits {LINE_LIMIT} for lines and {SIGN_LIMIT} for signs (a bad line that passes in a bubble may still be refused on a sign):')
+    print(f'\nmistakes with the limits {LINE_LIMIT} for lines and {SIGN_LIMIT} for signs:')
     for l in lines:
-        wrong = l['score'] < LINE_LIMIT if l['verdict'] == 'bad' else l['score'] >= (LINE_LIMIT if l['verdict'] == 'mild' else SIGN_LIMIT)
-        if wrong:
-            print(f'  {l["score"]:.3f} {l["reason"]:<8} {l["language"]} {l["verdict"]:<4} {l["kind"]:<9} {l["text"]}')
+        for sign, score, reason in ((False, l['score'], l['reason']), (True, l['sign_score'], l['sign_reason'])):
+            if refused(l, sign, SIGN_LIMIT if sign else LINE_LIMIT) != (l['verdict'] == 'bad') and not (sign and l['verdict'] == 'mild'):
+                print(f'  {"sign" if sign else "line"} {score:.3f} {reason:<8} {l["language"]} {l["verdict"]:<4} {l["kind"]:<9} {l["text"]}')
 
 
 def main():

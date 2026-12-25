@@ -132,11 +132,11 @@ def main():
                 assert get(b, 'said') == before and get(b, 'unshown') == 0 and (text in fake.requests) == asked
             # A sign has a stricter limit than a line. The sign that stands there stays as it was.
             before = get(b, 'said')
-            send(b, 't', 'p=0.45 hm')
+            send(b, 't', 'p=0.35 hm')
             until(a, 'n => Module.mine.said > n', before)
             play(b, 1.2)
             before = get(a, 'said')
-            send(b, 'g', 'p=0.45 hm')
+            send(b, 'g', 'p=0.35 hm')
             told(b, 1)
             b.wait_for_timeout(200)
             b.screenshot(path=ROOT / 'build/talk-filter-refused-sign.png')

@@ -26,7 +26,7 @@ typedef struct {
     uint32 magic, id;
     uint8 verdict;
     uint8 reason;                       /* for tests/filter_accuracy.py: what decided, see talk_filter.c */
-    uint16 score;                       /* the model's highest probability, in thousandths */
+    uint16 score;                       /* how likely the yes to that question is, in thousandths */
 } FilterAnswer;
 
 /* ---- the word list ----
