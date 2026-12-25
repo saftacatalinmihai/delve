@@ -91,7 +91,7 @@ static void forge_draw(const GameState *game, int w, int h)
     plaque(x-8,y-69,width+16,(int)(last.y+last.height)-y+110,BRASS);
     DrawText("FIELD FORGE",x+8,y-58,20,IVORY);
     aligned(TextFormat("%u GOLD",r->gold),x+width-10,y-57,16,BRASS);
-    DrawText(TextFormat("Cu %u    Fe %u    Prism %u    Wood %u    Tonics %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],
+    DrawText(TextFormat("Cu %u    Fe %u    Crystal %u    Plank %u    Tonics %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],
                         r->inventory[TK_CRYSTAL],r->inventory[TK_PLANK],r->tonics),x+8,y-28,small?10:14,SLATE);
     for (int i=0; i<RECIPE_COUNT; i++)
     {
@@ -241,7 +241,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, int w, int
             for(int i=0;i<TONIC;i++) ready |= can_forge(r,i);
             plaque(w-side-222,h-86,222,58,ready ? BRASS : BORDER);
             DrawText(ready?"C   Forge upgrade":"C   Field forge",w-side-210,h-77,18,BRASS);
-            DrawText(TextFormat("Cu %u    Fe %u    Prism %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],r->inventory[TK_CRYSTAL]),w-side-210,h-52,14,IVORY);
+            DrawText(TextFormat("Cu %u  Fe %u  Crystal %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],r->inventory[TK_CRYSTAL]),w-side-210,h-52,14,IVORY);
         }
         else if (!tiny) DrawText(TextFormat("Q  %s    E  x%u",WEAPON_NAMES[r->weapon],r->tonics),10,h-62,12,IVORY);
         const char *hint = tiny?"F attack   C forge   H help": compact?"A D move    F fire    X dash    S dig    C forge    H help":"A D   Move      SPACE   Jump      LMB   Mine      S   Dig down      F   Attack      SHIFT   Place      M   Map      H   Help";
