@@ -91,7 +91,7 @@ static void forge_draw(const GameState *game, int w, int h)
     plaque(x-8,y-69,width+16,(int)(last.y+last.height)-y+110,BRASS);
     DrawText("FIELD FORGE",x+8,y-58,20,IVORY);
     aligned(TextFormat("%u GOLD",r->gold),x+width-10,y-57,16,BRASS);
-    DrawText(TextFormat("Cu %u    Fe %u    Prism %u    Wood %u    Tonics %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],
+    DrawText(TextFormat("Cu %u    Fe %u    Crystal %u    Plank %u    Tonics %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],
                         r->inventory[TK_CRYSTAL],r->inventory[TK_PLANK],r->tonics),x+8,y-28,small?10:14,SLATE);
     for (int i=0; i<RECIPE_COUNT; i++)
     {
@@ -220,7 +220,14 @@ static void hud_draw(const GameState *game, const GameConfig *config, int w, int
     DrawLineEx(Vector2Subtract(center,Vector2Scale(dir,8)),tip,2,MINT);
     for(int k=-1;k<=1;k+=2) DrawLineEx(tip,Vector2Add(center,Vector2Scale(normal,k*6)),2,MINT);
     if (!compact) DrawText(game->touch_mode && r->seals<3 ? "Drag AIM toward the chest" : r->seals==0 ? "Hold LMB on the sun chest" : r->seals<3 ? "Follow the arrow   /   S to dig" : r->seals==3 ? "Dodge the fire, strike the eye" : "Step into the violet gate",x+11,y+23,12,SLATE);
-    if (game->show_map) minimap_draw(game,w,time);
+    if (game->show_map)
+    {
+        /* Under the objective, and under what else fills the narrow screens' right side. */
+        int top = side+(compact?60:83)+12;
+        if (game->touch_mode && w<680) top = w<500 ? 184 : 130;
+        else if (w<540) top = 115;      /* the Warden's health */
+        minimap_draw(game,w,top,time);
+    }
     if (!game->touch_mode)
     {
         DrawRectangleGradientV(0,h-140,w,140,color_make(9,12,24,0),color_make(9,12,24,242));
@@ -234,7 +241,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, int w, int
             for(int i=0;i<TONIC;i++) ready |= can_forge(r,i);
             plaque(w-side-222,h-86,222,58,ready ? BRASS : BORDER);
             DrawText(ready?"C   Forge upgrade":"C   Field forge",w-side-210,h-77,18,BRASS);
-            DrawText(TextFormat("Cu %u    Fe %u    Prism %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],r->inventory[TK_CRYSTAL]),w-side-210,h-52,14,IVORY);
+            DrawText(TextFormat("Cu %u  Fe %u  Crystal %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],r->inventory[TK_CRYSTAL]),w-side-210,h-52,14,IVORY);
         }
         else if (!tiny) DrawText(TextFormat("Q  %s    E  x%u",WEAPON_NAMES[r->weapon],r->tonics),10,h-62,12,IVORY);
         const char *hint = tiny?"F attack   C forge   H help": compact?"A D move    F fire    X dash    S dig    C forge    H help":"A D   Move      SPACE   Jump      LMB   Mine      S   Dig down      F   Attack      SHIFT   Place      M   Map      H   Help";
@@ -254,9 +261,9 @@ static void hud_draw(const GameState *game, const GameConfig *config, int w, int
     }
     if (game->touch_mode)
     {
-        touch_controls_draw(game,w,h,direction,move,mining);
+        touch_controls_draw(game,config->mute,w,h,direction,move,mining);
         if (r->run_time < 7 && !r->seals && !r->kills && !game->forge_open &&
-            game->notice_time<=0 && !game->touch_held && (w>=720 || h>=600) && r->mode==GM_PLAYING)
+            game->notice_time<=0 && !game->touch_held && (w>=720 || (h>=600 && !game->show_map)) && r->mode==GM_PLAYING)
         {
             int cy = w>=720 && (compact || w>=850) ? 37 : 212;
             plaque(w/2-130,cy-13,260,26,BORDER);

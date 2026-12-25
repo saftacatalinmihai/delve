@@ -653,6 +653,7 @@ typedef struct {
     uint8 kind;
 } Bolt;
 #define HOSTILE 3u
+#define HOSTILE_RANGE (7*3.2f)   /* tiles: a wisp's bolt speed times its life */
 
 /* Everything about the run that is not an array: lives in the save handle. */
 typedef struct {
@@ -988,10 +989,9 @@ static void world_generate(GameState *game, const GameConfig *config)
     {
         surface = game->surface_y[x];
         for (y = 0; y < surface; y++) world_tile_set(game, x, y, TK_AIR);
-        if (game->run->floor == 1)
-            for (y = surface; y < surface + 3; y++)
-                if (world_tile_get(game,x,y) == TK_AIR)
-                    world_tile_set(game,x,y,y == surface ? TK_GRASS : TK_DIRT);
+        for (y = surface; y < surface + 3; y++)
+            if (world_tile_get(game,x,y) == TK_AIR)
+                world_tile_set(game,x,y,y == surface ? TK_GRASS : TK_DIRT);
     }
     /* 10. A short set of waypoints into the dark, independent of cave density. */
     for (i = 0; i < 3; i++)
@@ -1659,12 +1659,12 @@ static void bolts_update(GameState *game, float dt)
     }
 }
 
-/* Step across tile boundaries from the miner, not from the camera or the thumb.
+/* Step across tile boundaries from the origin (for the miner's own aim: the miner, not the
+   camera or the thumb). The direction is a unit vector.
    For a shot (no tile output), only solid faces stop the ray; for a pick,
    include things like chests and torches. */
-static int player_ray_hit(const GameState *game, Vector2 direction, float reach, Vector2 *target)
+static int tile_ray_hit(const GameState *game, Vector2 origin, Vector2 direction, float reach, Vector2 *target)
 {
-    Vector2 origin = player_center(game->player);
     int x = (int)floorf(origin.x), y = (int)floorf(origin.y);
     int sx = direction.x < 0 ? -1 : 1, sy = direction.y < 0 ? -1 : 1;
     if (direction.x == 0 && direction.y == 0) return 0;
@@ -1742,7 +1742,7 @@ static void weapon_fire(GameState *game, const GameConfig *config, float angle, 
         float distance = sqrtf(x*x + y*y);
         if (distance > fminf(4.0f, config->reach) + e->width/2) continue;
         if (distance > 1.0f && x*cosf(angle) + y*sinf(angle) < 0.24f*distance) continue;
-        if (stick_attack && player_ray_hit(game,vector2_make(x,y),1,NULL)) continue;
+        if (stick_attack && tile_ray_hit(game,player_center(game->player),vector2_make(x,y),1,NULL)) continue;
         enemy_hit(game, i, 4 + power, 11.0f * signf(x));
     }
 }
@@ -1958,7 +1958,7 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
 
 static int mine_target(const GameState *game, Vector2 direction, float reach, Vector2 *target)
 {
-    return player_ray_hit(game,direction,reach,target);
+    return tile_ray_hit(game,player_center(game->player),direction,reach,target);
 }
 
 enum { TOOL_IDLE, TOOL_USE, TOOL_MINE_ONLY };
@@ -2138,7 +2138,7 @@ static int stick_update(GameState *game, const GameConfig *config, Vector2 direc
             const float *light = game->light[y][x];
             if (light[0]+light[1]+light[2] <= .3f) continue;
         }
-        if (player_ray_hit(game,to,1,NULL)) continue;
+        if (tile_ray_hit(game,player_center(game->player),to,1,NULL)) continue;
         best = score;
         game->stick_enemy = (int32)i;
     }
@@ -2769,6 +2769,36 @@ static Texture2D art_texture_from_pixels(Color *pixels, int32 width, int32 heigh
     return texture;
 }
 
+/* raylib's built-in font draws a capital X that reads as an H at our sizes ("X Dash", "XP").
+   Redraw that one glyph in the font's texture; its width, and so every layout, stays the same. */
+static void font_x_redraw(void)
+{
+    static const char ROWS[10][7] = {
+        "......",
+        "#....#",
+        ".#..#.",
+        "..##..",
+        "..##..",
+        "..##..",
+        ".#..#.",
+        "#....#",
+        "......",
+        "......",
+    };
+    uint8 pixels[10*6*2];      /* gray, alpha */
+    Font font = GetFontDefault();
+    Rectangle at;
+    if (font.texture.id == 0u || font.texture.format != PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) return;
+    at = font.recs[GetGlyphIndex(font,'X')];
+    if (at.width != 6 || at.height != 10) return;      /* another raylib, another font */
+    for (int i=0; i<10*6; i++)
+    {
+        pixels[i*2] = 255;
+        pixels[i*2+1] = ROWS[i/6][i%6] == '#' ? 255 : 0;
+    }
+    UpdateTextureRec(font.texture,at,pixels);
+}
+
 static void art_release(GameState *game)
 {
     if (!game->art_ready) return;
@@ -2860,6 +2890,7 @@ static void art_bake(GameState *game)
     for (x = 0; x < WORLD_WIDTH * WORLD_HEIGHT; x++) game->minimap_pixels[x] = BLANK;
     game->minimap_texture = art_texture_from_pixels(game->minimap_pixels, WORLD_WIDTH, WORLD_HEIGHT, TEXTURE_FILTER_POINT);
     game->minimap_timer = 0.0f;
+    font_x_redraw();
     game->art_ready = 1;
 }
 
@@ -3040,6 +3071,28 @@ static void item_icon_draw(const GameState *game, uint8 item, float x, float y, 
     if (item == TK_TORCH) DrawCircleV(vector2_make(x + size * 0.5f, y + size * 0.3f), size * 0.16f, ColorAlpha(color_make(255, 210, 110, 255), alpha));
 }
 
+/* A wisp's shot flies straight at the nearest miner and dies on the first rock: warn of the ones
+   that can arrive. In co-op that miner may be someone else. */
+static int wisp_aim(const GameState *game, Vector2 from, Vector2 *target)
+{
+    float distance;
+    *target = player_center(game->player);
+    if (network_active(game))
+    {
+        uint32 slot;
+        for (slot = 0; slot < DELVE_PLAYERS; slot++)
+        {
+            const Guest *guest = &game->net.frame.guests[slot];
+            if (!guest->id || slot == game->net.local) continue;
+            Vector2 other = player_center(&guest->body);
+            if (Vector2DistanceSqr(from,other) < Vector2DistanceSqr(from,*target)) *target = other;
+        }
+    }
+    distance = Vector2Distance(from,*target);
+    return distance <= HOSTILE_RANGE &&
+           !tile_ray_hit(game,from,Vector2Normalize(Vector2Subtract(*target,from)),distance,NULL);
+}
+
 static void enemy_array_draw(const GameState *game, float time)
 {
     uint32 i;
@@ -3090,8 +3143,10 @@ static void enemy_array_draw(const GameState *game, float time)
                 DrawCircleV(vector2_make(c.x+look_x*rad*.28f,c.y+look_y*rad*.24f),rad*.26f,WHITE);
                 if (enemy->hop_timer < .52f)
                 {
+                    Vector2 aim = target;      /* the Warden's fan flies at any range */
                     DrawCircleLinesV(c, rad*(1+enemy->hop_timer*2),GOLD);
-                    DrawLineEx(c,Vector2Scale(target,TILE_PIXELS),1.0f,ColorAlpha(ORANGE,.7f));
+                    if (enemy->kind == EK_WARDEN || wisp_aim(game,enemy_center(enemy),&aim))
+                        DrawLineEx(c,Vector2Scale(aim,TILE_PIXELS),1.0f,ColorAlpha(ORANGE,.7f));
                 }
             } break;
             case EK_SLIME:
@@ -3423,11 +3478,11 @@ static void text_shadow_draw(const char *text, int x, int y, int size, Color col
     DrawText(text, x, y, size, color);
 }
 
-static void minimap_draw(const GameState *game, int screen_width, float time)
+static void minimap_draw(const GameState *game, int screen_width, float top, float time)
 {
     float map_width = 240.0f * mrui_clampf((float)screen_width / 1100.0f, 0.55f, 1.0f), map_height = map_width * 0.5f;
     float scale_x = map_width / (float)WORLD_WIDTH, scale_y = map_height / (float)WORLD_HEIGHT;
-    float left = (float)screen_width - map_width - 16.0f, top = 14.0f;
+    float left = (float)screen_width - map_width - 16.0f;
     Rectangle frame = rectangle_make(left - 4.0f, top - 4.0f, map_width + 8.0f, map_height + 8.0f);
     Vector2 player = player_center(game->player);
     Vector2 portal = vector2_make(left + ((float)game->run->portal_x + 1.0f) * scale_x, top + ((float)game->run->portal_y + 1.5f) * scale_y);
@@ -3469,12 +3524,22 @@ static void minimap_draw(const GameState *game, int screen_width, float time)
 #define TB_DASH   1024u
 #define TB_FORGE  2048u
 #define TB_MINE   4096u
+#define TB_MAP    8192u
+#define TB_MUTE   16384u    /* TB_MAP << 1 */
 
 static Rectangle action_button(int i,int w,int h)
 {
     float width = fminf(72, (float)w/4-6);
     float y = w >= 680 ? h-55 : 74;
     return rectangle_make(w*.5f+(i-2)*(width+4)+2,y,width,44);
+}
+
+/* Map and Mute, on the left: beside the action buttons, or under the party's size. */
+static Rectangle view_button(int i,int w,int h)
+{
+    int compact = w < 840 || h < 540;
+    float y = w < 500 ? 196 : w < 680 ? 74 : compact ? 93 : 127;
+    return rectangle_make(8+i*48,y,44,44);
 }
 
 #define TB_SLOT0  16u        /* TB_SLOT0 << slot */
@@ -3673,6 +3738,8 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
         }
         for (int j=0; j<4 && !hit; j++)
             if (CheckCollisionPointRec(start,action_button(j,screen_width,screen_height))) hit = TB_WEAPON << j;
+        for (int j=0; j<2 && !hit; j++)
+            if (CheckCollisionPointRec(start,view_button(j,screen_width,screen_height))) hit = TB_MAP << j;
         if (button_only) { quick = hit; continue; }
         input.held |= hit;
         if (hit == 0u && !input.aiming)
@@ -3722,7 +3789,7 @@ static void touch_stick_draw(Vector2 center, float radius, Vector2 direction, in
     DrawCircleV(knob,radius*.43f-2,color_make(25,41,62,255));
     mrui_draw_centered_text(label,knob.x,knob.y, radius>61 ? 14 : 10,active ? accent : brass);
 }
-static void touch_controls_draw(const GameState *game, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
+static void touch_controls_draw(const GameState *game, int muted, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
 {
     TouchLayout layout = touch_layout_make(screen_width, screen_height);
     float r = layout.radius * 0.38f;
@@ -3740,6 +3807,14 @@ static void touch_controls_draw(const GameState *game, int screen_width, int scr
         Color tint = empty || cooling ? color_make(154,174,192,255) : i==3 ? GOLD : WHITE;
         mrui_draw_centered_text(label,box.x+box.width*.5f,box.y+box.height*.5f,box.width<70?10:12,tint);
         if (cooling) DrawRectangle(box.x+4,box.y+box.height-6,(box.width-8)*(1-game->dash_cooldown/1.15f),3,SKYBLUE);
+    }
+    for (int i=0; i<2; i++)
+    {
+        Rectangle box = view_button(i,screen_width,screen_height);
+        int on = i ? muted : game->show_map, pressed = game->touch_held & (TB_MAP << i);
+        DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
+        if (on) DrawRectangleRoundedLinesEx(box,.18f,4,2,GOLD);
+        mrui_draw_centered_text(i ? (muted ? "Muted" : "Mute") : "Map",box.x+22,box.y+22,10,on ? GOLD : WHITE);
     }
     DrawTriangle(vector2_make(layout.jump.x, layout.jump.y - r * 1.1f), vector2_make(layout.jump.x - r * 1.1f, layout.jump.y + r * 0.7f),
                  vector2_make(layout.jump.x + r * 1.1f, layout.jump.y + r * 0.7f), arrow);
@@ -4797,7 +4872,7 @@ void app_frame(AppState *state)
         else if (game->forge_open)
             forge_input(game,screen_width,screen_height,clicked ? press_at : mouse,clicked);
         else if (IsKeyPressed(KEY_H) || (game->run->show_help && clicked)) game->run->show_help = !game->run->show_help;
-        else if (IsKeyPressed(KEY_M)) game->show_map = !game->show_map;
+        else if (IsKeyPressed(KEY_M) || (touch.pressed & TB_MAP)) game->show_map = !game->show_map;
     }
     int paused = was_modal || game->title || game->forge_open || game->run->show_help;
     if (paused) game->wait_release = 1;
@@ -4809,7 +4884,7 @@ void app_frame(AppState *state)
         {
             if (IsKeyPressed(KEY_ONE + (int)slot)) game->run->hotbar_index = slot;
         }
-        if (IsKeyPressed(KEY_V))
+        if (IsKeyPressed(KEY_V) || (touch.pressed & TB_MUTE))
         {
             marshal_boolean_root_set(h,"mute",!config.mute);
             announce(game,config.mute ? "Sound on" : "Muted");

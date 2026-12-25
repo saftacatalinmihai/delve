@@ -32,8 +32,31 @@ int main(void)
             assert(!world_tile_is_solid(g,col,ground-1));
         }
     }
+    /* Deeper floors: seeds whose tunnels used to cut the entrance, or the ground under the first chest. */
+    static const int32 CUT[] = { 555, 3515, 629, 3663, 1480, 3848, 1258, 2220 };
+    for (uint32 i=0;i<ARRAY_COUNT(CUT)*4;i++)
+    {
+        cfg.world_seed = CUT[i/4];
+        run_start(g,&cfg);
+        r->floor = 2+i%4;
+        floor_enter(g,&cfg);
+        int ground=g->surface_y[WORLD_WIDTH/2];
+        for (int col=WORLD_WIDTH/2-4; col<=WORLD_WIDTH/2+3; col++)
+            for (int row=ground;row<ground+3;row++) assert(world_tile_is_solid(g,col,row));
+        assert((int)shrine(g,0).y+1 == ground);
+    }
     cfg.world_seed = 106;
     run_start(g,&cfg);
+    /* A wisp warns of a shot that can arrive: in range, with no rock between. */
+    {
+        Vector2 me=player_center(p), from=vector2_make(me.x+10,me.y), aim;
+        for (int col=(int)me.x-1; col<=(int)me.x+30; col++) world_tile_set(g,col,(int)me.y,TK_AIR);
+        assert(wisp_aim(g,from,&aim) && aim.x==me.x && aim.y==me.y);
+        assert(!wisp_aim(g,vector2_make(me.x+HOSTILE_RANGE+1,me.y),&aim));
+        world_tile_set(g,(int)me.x+5,(int)me.y,TK_STONE);
+        assert(!wisp_aim(g,from,&aim));
+        run_start(g,&cfg);
+    }
     for (int i = 0; i < 3; i++) {
         r->enemy_count = 1;
         g->enemies[0].kind = EK_SLIME;
