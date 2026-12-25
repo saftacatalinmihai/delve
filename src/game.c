@@ -3560,11 +3560,16 @@ static Rectangle action_button(int i,int w,int h)
     return rectangle_make(w*.5f+(i-2)*(width+4)+2,y,width,44);
 }
 
+/* In a short upright frame, such as the blog's on a phone, the miner stands where these buttons go.
+   Only Chat and the notes stay there, one on each side of the quick slots. */
+static int view_buttons_short(int w,int h) { return w < 500 && h < 540; }
+
 /* Map, Mute and the field notes, mostly on the left: beside the action buttons, or under the party's size. */
 static Rectangle view_button(int i,int w,int h)
 {
     int compact = w < 840 || h < 540;
     float y = w < 500 ? 196 : w < 680 ? 74 : compact ? 93 : 127;
+    if (view_buttons_short(w,h)) return i==2 ? rectangle_make(fmaxf(w-52,w*.5f+98),124,fminf(44,w*.5f-106),44) : rectangle_make(0,0,0,0);
     /* No room for a third on this side: it goes past the last action button. */
     if (i==2 && w >= 500 && w < 680) return rectangle_make(w*.5f+156,y,44,44);
     return rectangle_make(8+i*48,y,44,44);
@@ -3587,6 +3592,8 @@ static TouchLayout touch_layout_make(int screen_width, int screen_height)
     /* Keep a clear gap between the right thumb and the center hotbar. */
     if (screen_width >= 680) layout.scale = fminf(layout.scale, (screen_width*.5f-156)/245);
     else if (screen_width >= 500) layout.scale = fminf(layout.scale, screen_width/694.0f);
+    /* Jump and Place stay below the quick slots, also in a frame hardly higher than wide. */
+    else layout.scale = fminf(layout.scale, fmaxf(.6f, (screen_height-170)/259.0f));
     float s = layout.scale;
     margin = 20.0f * layout.scale;
     layout.radius = 40.0f * layout.scale;
@@ -3644,6 +3651,7 @@ static Vector2 network_plaque_at(int w, int h, int touch_mode)
 static Rectangle talk_button(int w, int h)
 {
     /* Right of Map, Mute and the notes, or on narrow landscape screens right of the party's size. */
+    if (view_buttons_short(w,h)) return rectangle_make(8,124,fminf(44,w*.5f-112),44);
     if (w >= 500 && w < 680) return rectangle_make(200,119,48,44);
     return rectangle_make(152,w < 500 ? 196 : w < 840 || h < 540 ? 93 : 127,48,44);
 }
@@ -3653,6 +3661,7 @@ static Vector2 talk_list_at(int w, int h, int touch_mode)
 {
     Vector2 at = network_plaque_at(w,h,touch_mode);
     if (!touch_mode) return vector2_make(at.x,w < 840 || h < 540 ? 170 : 230);
+    if (w < 680 && h < 660) return vector2_make(w < 500 ? 8 : 208,h/2+24);      /* under the miner, never over it */
     if (w < 500) return vector2_make(8,246);
     if (w < 680) return vector2_make(256,122);
     return w < 840 || h < 540 ? vector2_make(208,72) : vector2_make(18,178);
@@ -3876,10 +3885,11 @@ static void touch_controls_draw(const GameState *game, const GameConfig *config,
     for (int i=0; i<VIEW_BUTTONS; i++)
     {
         Rectangle box = view_button(i,screen_width,screen_height);
+        if (box.width <= 0) continue;
         int on = i==0 ? game->show_map : i==1 && config->mute, pressed = game->touch_held & (TB_MAP << i);
         DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
         if (on) DrawRectangleRoundedLinesEx(box,.18f,4,2,GOLD);
-        mrui_draw_centered_text(i==0 ? "Map" : i==2 ? "?" : on ? "Muted" : "Mute",box.x+22,box.y+22,i==2?20:10,on ? GOLD : WHITE);
+        mrui_draw_centered_text(i==0 ? "Map" : i==2 ? "?" : on ? "Muted" : "Mute",box.x+box.width*.5f,box.y+22,i==2?20:10,on ? GOLD : WHITE);
     }
     DrawTriangle(vector2_make(layout.jump.x, layout.jump.y - r * 1.1f), vector2_make(layout.jump.x - r * 1.1f, layout.jump.y + r * 0.7f),
                  vector2_make(layout.jump.x + r * 1.1f, layout.jump.y + r * 0.7f), arrow);

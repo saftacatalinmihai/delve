@@ -176,7 +176,7 @@ lift your thumb between them.
 - **Release or center** the stick to stop. Turn it to change targets immediately.
   Direct taps still work. Toggle **PLACE** above MOVE to build with a
   hotbar item by tapping the world; the stick stays available for mining and combat.
-- **Map**, **Mute** and **?** (field notes: every control, and a pause) are the small buttons on the left.
+- **Map**, **Mute** and **?** (field notes: every control, and a pause) are the small buttons on the left. In a frame as small as the blog's on a phone only **?** and **Chat** fit.
 - **Chat** opens a text field. **Say** puts the line in a bubble over your miner,
   **Place sign** leaves it at your feet.
 

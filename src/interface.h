@@ -192,14 +192,14 @@ static const Prompt TOUCH_NOTES[] = {
     { "AIM", "Dig, strike, open chests" },  { "HEAL", "Drink a tonic, mend 5" },
     { "PLACE", "Then tap where to build" }, { "DASH", "Slip through danger" },
     { "SLOTS", "Pick a block to place" },   { "FORGE", "Buy gear with ore, gold" },
-    { "MAP", "See where you have been" },   { "MUTE", "Sound on or off" },
     { "CHAT", "Talk, or leave a sign" },    { "?", "Show these notes" },
+    { "MAP", "See where you have been" },   { "MUTE", "Sound on or off" },     /* last: see view_buttons_short */
 };
 
 static void notes_draw(const GameState *game, int w, int h)
 {
     const Prompt *notes = game->touch_mode ? TOUCH_NOTES : KEY_NOTES;
-    int count = game->touch_mode ? (int)ARRAY_COUNT(TOUCH_NOTES) : (int)ARRAY_COUNT(KEY_NOTES);
+    int count = game->touch_mode ? (int)ARRAY_COUNT(TOUCH_NOTES)-(view_buttons_short(w,h)?2:0) : (int)ARRAY_COUNT(KEY_NOTES);
     int columns = w>=640 ? 2 : 1, rows = count/columns, size = w>=760 && h>=500 ? 14 : 10;
     int tuning = !game->touch_mode && !network_active(game) && h>=460;
     int extra = 100+(tuning?44:0);
@@ -514,7 +514,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     DrawLineEx(Vector2Subtract(center,Vector2Scale(dir,8)),tip,2,MINT);
     for(int k=-1;k<=1;k+=2) DrawLineEx(tip,Vector2Add(center,Vector2Scale(normal,k*6)),2,MINT);
     if (!compact) DrawText(game->touch_mode && r->seals<3 ? "Drag AIM toward the chest" : r->seals==0 ? "Hold LMB on the sun chest" : r->seals<3 ? "Follow the arrow   /   S to dig" : r->seals==3 ? "Dodge the fire, strike the eye" : "Step into the violet gate",x+11,y+23,12,SLATE);
-    if (game->show_map)
+    if (game->show_map && !(game->touch_mode && view_buttons_short(w,h)))       /* no button there to close it */
     {
         /* Under the objective, and under what else fills the narrow screens' right side. */
         int top = side+(compact?60:83)+12;
@@ -578,10 +578,16 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     {
         for(uint32 i=0;i<r->enemy_count;i++) if (game->enemies[i].kind==EK_WARDEN)
         {
-            /* Below the buttons on a portrait phone, never over them. */
+            /* Below the buttons on a portrait phone, never over them. Where the miner stands right there: in the objective. */
             int cy = game->touch_mode && w<500 ? 286 : game->touch_mode && w<680 ? 160 : compact ? 83 : 42;
             int cx = game->show_map && w>=500 && w<680 ? (int)fminf(w/2,w-277) : w/2;
             int health = game->enemies[i].health, limit = warden_health(r), enraged = health < limit/2;
+            if (game->touch_mode && w<680 && (w>=500 || h<660))
+            {
+                DrawRectangle(x+11,side+48,width-22,5,BORDER);
+                DrawRectangle(x+11,side+48,(width-22)*health/limit,5,enraged ? TARGET_RED : VIOLET);
+                continue;
+            }
             plaque(cx-117,cy-17,234,37,enraged ? TARGET_RED : BORDER);
             mrui_draw_centered_text(enraged ? "HOLLOW WARDEN   ENRAGED" : "HOLLOW WARDEN",cx,cy-4,14,IVORY);
             DrawRectangle(cx-106,cy+7,212,5,BORDER);

@@ -328,7 +328,7 @@ static void talk_draw(const GameState *game, const GameConfig *config, Camera2D 
             for (later = 1; later < n; later++) if (t->lines[(t->said - later) % TALK_LINES].slot == line->slot) break;
             if (later == n) bubble_draw(line->text, at, size, w, taken, &count, IVORY, INK, fminf(1, game->line_left[i] * 2));
         }
-        else if (far++ < 3)
+        else if (far++ < (game->touch_mode && w < 680 && h < 660 ? 1 : 3))
         {
             const char *label = TextFormat("P%u", line->slot + !!game->net.frame.guests[0].id);
             float alpha = fminf(1, game->line_left[i] * 2);
