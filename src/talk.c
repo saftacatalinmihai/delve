@@ -284,7 +284,7 @@ static void talk_update(GameState *game, const GameConfig *config, float dt)
         if (talk_came_back(game, sent)) { sent->left = 0; continue; }
         sent->left -= dt;
         if (sent->left > 0) continue;
-        announce(game, sent->kind == TALK_SIGN ? "Sign not put up: try other words" : "Message not shown: try other words");
+        announce(game, sent->kind == TALK_SIGN ? "Sign not put up" : "Message not shown");       /* refused, too many at once, or nobody there to judge */
         game->notice_time = 4;
         game->unshown++;
     }
