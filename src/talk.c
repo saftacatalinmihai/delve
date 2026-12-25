@@ -43,11 +43,28 @@ static int sign_spot(const GameState *game, const Player *p, int32 *x, int32 *y)
     return 0;
 }
 
-static void sign_write(GameState *game, const Player *p, uint32 owner, const char *text)
+/* Where this miner's sign stands or would go. */
+static int sign_place(GameState *game, const Player *p, int32 *x, int32 *y)
+{
+    const TalkSign *sign = sign_near(game, p);
+    if (!sign) return sign_spot(game, p, x, y);
+    *x = sign->x;
+    *y = sign->y;
+    return 1;
+}
+
+static TalkSign *sign_at(Talk *t, int32 x, int32 y)
+{
+    uint32 i;
+    for (i = 0; i < TALK_SIGNS; i++) if (t->signs[i].text[0] && t->signs[i].x == x && t->signs[i].y == y) return &t->signs[i];
+    return NULL;
+}
+
+/* The tile was good when it was chosen. With a filter in between, that may be a second ago. */
+static void sign_put(GameState *game, int32 x, int32 y, uint32 owner, const char *text)
 {
     Talk *t = &game->talk;
-    TalkSign *sign = sign_near(game, p), *oldest = NULL, *own = NULL, *vacant = NULL;
-    int32 x, y;
+    TalkSign *sign = sign_at(t, x, y), *oldest = NULL, *own = NULL, *vacant = NULL;
     uint32 i, mine = 0;
     if (!text[0])
     {
@@ -56,7 +73,7 @@ static void sign_write(GameState *game, const Player *p, uint32 owner, const cha
     }
     if (!sign)
     {
-        if (!sign_spot(game, p, &x, &y)) return;
+        if (!sign_tile_free(game, x, y)) return;
         for (i = 0; i < TALK_SIGNS; i++)
         {
             TalkSign *s = &t->signs[i];
@@ -76,6 +93,12 @@ static void sign_write(GameState *game, const Player *p, uint32 owner, const cha
     sign->serial = ++t->serial;
 }
 
+static void sign_write(GameState *game, const Player *p, uint32 owner, const char *text)
+{
+    int32 x, y;
+    if (sign_place(game, p, &x, &y)) sign_put(game, x, y, owner, text);
+}
+
 static void say(Talk *t, uint32 slot, const char *text)
 {
     TalkLine *line = &t->lines[t->said++ % TALK_LINES];
@@ -86,18 +109,34 @@ static void say(Talk *t, uint32 slot, const char *text)
     line->serial = ++t->serial;
 }
 
+static uint32 talk_guest(const GameState *game, uint32 slot) { return slot ? game->net.frame.guests[slot].id : 1u; }
+
+static void talk_carry_out(GameState *game, const TalkOrder *order)
+{
+    if (order->kind == TALK_SIGN) sign_put(game, order->x, order->y, order->guest, order->text);
+    else if (order->guest == talk_guest(game, order->slot)) say(&game->talk, order->slot, order->text);
+}
+
 /* Like a dash, an order counts once: in the first tick that has it. */
 static void talk_order(GameState *game, uint32 slot, const Command *cmd, uint32 processed)
 {
     Multiplayer *net = &game->net;
-    char text[SAY_MAX + 1u];
+    TalkOrder order = {0};
+    int32 x = 0, y = 0;
     if (cmd->say_tick <= processed || cmd->say_tick > cmd->sequence) return;
     if (net->talk_wait[slot] > 0 || net->talk_budget < 1.0f) return;
     net->talk_wait[slot] = TALK_WAIT;
     net->talk_budget -= 1.0f;
-    talk_clean(text, cmd->say, sizeof cmd->say);
-    if (cmd->say_kind == TALK_SAY) say(&game->talk, slot, text);
-    else if (cmd->say_kind == TALK_SIGN) sign_write(game, slot ? &net->frame.guests[slot].body : game->player, slot ? net->frame.guests[slot].id : 1u, text);
+    talk_clean(order.text, cmd->say, sizeof cmd->say);
+    if (cmd->say_kind == TALK_NOTHING || (cmd->say_kind == TALK_SAY && !order.text[0])) return;
+    if (cmd->say_kind == TALK_SIGN && !sign_place(game, slot ? &net->frame.guests[slot].body : game->player, &x, &y)) return;
+    order.guest = talk_guest(game, slot);
+    order.slot = (uint16)slot;
+    order.x = (int16)x;
+    order.y = (int16)y;
+    order.kind = cmd->say_kind;
+    if (!net->talk_held) talk_carry_out(game, &order);
+    else if (net->order_count < TALK_ORDERS) net->orders[net->order_count++] = order;
 }
 
 /* A sign falls when the ground under it goes, or when somebody builds in its place. */
@@ -120,7 +159,7 @@ static void talk_send(GameState *game, uint32 kind, const char *typed)
     int32 x, y;
     talk_clean(text, typed, SAY_MAX + 1u);
     if (kind == TALK_SAY && !text[0]) return;
-    if (kind == TALK_SIGN && text[0] && !sign_near(game, game->player) && !sign_spot(game, game->player, &x, &y))
+    if (kind == TALK_SIGN && text[0] && !sign_place(game, game->player, &x, &y))
     {
         announce(game, "No room for a sign here");
         return;
@@ -129,6 +168,28 @@ static void talk_send(GameState *game, uint32 kind, const char *typed)
     if (!network_active(game)) { if (kind == TALK_SIGN) sign_write(game, game->player, 1u, text); return; }
     game->net.pending_say = (uint8)kind;
     memcpy(game->net.pending_text, text, sizeof text);
+}
+
+/* The host says nothing about a text it does not take. Whoever wrote it learns
+   that here, because it never comes back. */
+static void talk_expect(GameState *game)
+{
+    TalkSent *sent = &game->sent[game->sent_count++ % TALK_SENT];
+    sent->left = game->net.say[0] ? 4.0f : 0.0f;
+    sent->after = game->talk.serial;
+    sent->kind = game->net.say_kind;
+    memcpy(sent->text, game->net.say, sizeof sent->text);
+}
+
+static int talk_came_back(const GameState *game, const TalkSent *sent)
+{
+    const Talk *t = &game->talk;
+    uint32 i;
+    for (i = 0; i < TALK_LINES && sent->kind == TALK_SAY; i++)
+        if (t->lines[i].serial > sent->after && t->lines[i].slot == game->net.local && !strcmp(t->lines[i].text, sent->text)) return 1;
+    for (i = 0; i < TALK_SIGNS && sent->kind == TALK_SIGN; i++)
+        if (t->signs[i].serial > sent->after && !strcmp(t->signs[i].text, sent->text)) return 1;
+    return 0;
 }
 
 static void talk_open(GameState *game, uint32 kind)
@@ -216,6 +277,17 @@ static void talk_update(GameState *game, const GameConfig *config, float dt)
         if (config->show_chat && line->slot != game->net.local) sound_play(&game->sound, FX_PLACE);
     }
     game->heard = t->serial;
+    for (i = 0; i < TALK_SENT; i++)
+    {
+        TalkSent *sent = &game->sent[i];
+        if (sent->left <= 0) continue;
+        if (talk_came_back(game, sent)) { sent->left = 0; continue; }
+        sent->left -= dt;
+        if (sent->left > 0) continue;
+        announce(game, sent->kind == TALK_SIGN ? "Sign not put up: try other words" : "Message not shown: try other words");
+        game->notice_time = 4;
+        game->unshown++;
+    }
 }
 
 static void signs_draw(const GameState *game, int32 x0, int32 y0, int32 x1, int32 y1)

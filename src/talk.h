@@ -11,6 +11,8 @@
 #define TALK_OWN_SIGNS  8u          /* the same for one miner */
 #define TALK_WAIT       0.8f        /* seconds between two orders of one miner; its own game waits a little longer */
 #define TALK_PER_SECOND 20.0f       /* of all miners together: every line goes to everybody */
+#define TALK_ORDERS     20u         /* one tick never accepts more than a second's worth */
+#define TALK_SENT       4u          /* own texts that may be on their way at once */
 
 enum { TALK_NOTHING, TALK_SAY, TALK_SIGN };
 
@@ -33,6 +35,23 @@ typedef struct {
     TalkLine lines[TALK_LINES];
     TalkSign signs[TALK_SIGNS];
 } Talk;
+
+/* An order the host has accepted. */
+typedef struct {
+    uint32 guest;                   /* who gave it: slots are used again, ids are not */
+    uint16 slot;
+    int16 x, y;                     /* a sign's tile, chosen when it was written */
+    uint8 kind;                     /* TALK_* */
+    char text[SAY_MAX + 1u];
+} TalkOrder;
+
+/* A text of our own that has not come back from the host yet. */
+typedef struct {
+    float left;                     /* seconds until we give up on it; zero: nothing to wait for */
+    uint32 after;                   /* the talk's serial when it went out */
+    uint8 kind;
+    char text[SAY_MAX + 1u];
+} TalkSent;
 
 /* Printable, single spaces, none at the ends, at most SAY_MAX. text need not end within size. */
 static void talk_clean(char out[SAY_MAX + 1u], const char *text, uint32 size)

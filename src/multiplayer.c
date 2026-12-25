@@ -422,6 +422,7 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
             memcpy(net->say,net->pending_text,sizeof net->say);
             net->pending_say = 0;
             net->say_wait = TALK_WAIT + 0.3f;
+            talk_expect(game);
         }
         cmd.say_tick = net->say_tick;
         cmd.say_kind = net->say_kind;

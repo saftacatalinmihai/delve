@@ -777,6 +777,8 @@ typedef struct {
     uint32 line_who[TALK_LINES]; /* the guest id that said it: slots are used again */
     uint8 talk_open, talk_released;              /* TALK_* being typed; the key that opened it is up again */
     char talk_text[SAY_MAX + 1u];
+    TalkSent sent[TALK_SENT];    /* own texts, until they come back */
+    uint32 sent_count, unshown;  /* and how many never did */
     uint32 signs_saved;          /* signs_serial of what is on disk */
 
     /* GPU art: baked by art_bake, again after every hot reload so art edits show live */
@@ -1372,6 +1374,8 @@ static void game_state_init(GameState *game, const GameConfig *config)
     memset(&game->net, 0, sizeof game->net);
     memset(&game->talk, 0, sizeof game->talk);
     game->talk.serial = game->heard = 1u;
+    memset(game->sent, 0, sizeof game->sent);
+    game->sent_count = game->unshown = 0u;
     game->signs_saved = 0u;
     game->magic = GAME_MAGIC;
     game->layout_size = (uint32)sizeof(GameState);
@@ -4880,7 +4884,7 @@ void app_frame(AppState *state)
         }, game->net.frame.guests[game->net.local].id, game->net.count, game->run->run_seed,
            game->run->seals, game->run->gear, game->net.frame.guests[game->net.local].body.x,
            game->net.frame.guests[game->net.local].body.y, game->run->floor, game->run->kills, game->touch_mode);
-        EM_ASM({ Module.mine.said = $0; Module.mine.signs = $1; }, game->talk.serial, talk_sign_count(&game->talk));
+        EM_ASM({ Module.mine.said = $0; Module.mine.signs = $1; Module.mine.unshown = $2; }, game->talk.serial, talk_sign_count(&game->talk), game->unshown);
 #endif
         if (now-game->net.rate_time >= 1)
         {

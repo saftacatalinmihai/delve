@@ -179,6 +179,33 @@ static void connect_test(GameConfig *config)
         assert(!strcmp(client.talk.signs[0].text,"camp") && sign_near(&host,&host.net.frame.guests[1].body));
         assert(!memcmp(&client.talk,&host.talk,sizeof host.talk));
     }
+    /* What the host does not take never comes back, and only then is its writer told. */
+    {
+        uint32 kept, unshown = 0;
+        client.net.sequence = t;                /* the commands above were made by hand */
+        for (kept = 0; kept < 2; kept++)
+        {
+            uint32 end = t+300, said = host.talk.said;
+            host.net.talk_held = (uint8)!kept;
+            client.net.pending_say = TALK_SAY;
+            strcpy(client.net.pending_text,kept ? "a kind word" : "an unkind word");
+            for (; t < end; t++)
+            {
+                network_step(&client,&local,(PlayerInput){0},(Vector2){0},0,0,NET_DT);
+                ms_poll(server,2.26);
+                network_host_tick(&host,config,(Command){.sequence=t});
+                ms_poll(client.net.stream,2.26);
+                assert(network_receive(&client,&local));
+                talk_update(&client,config,NET_DT);
+                if (t == end-120) assert(client.unshown == unshown);
+            }
+            assert(host.talk.said == said+kept && client.net.say_tick);
+            unshown += !kept;
+            assert(client.unshown == unshown && !strncmp(client.notice,"Message not shown",17));
+        }
+        assert(host.net.order_count == 1 && !strcmp(host.net.orders[0].text,"an unkind word"));
+        host.net.talk_held = 0;
+    }
     extra = open_stream("127.0.0.1",port,2);
     ms_send(extra,&cmd);
     ms_poll(server,2.3);
@@ -194,7 +221,7 @@ static void connect_test(GameConfig *config)
     assert(ms_stats(extra).slot == 1);
     ms_close(extra);
     ms_close(server);
-    puts("codec, join, loss recovery, prediction, guest tools, floor change, capacity and slot reuse passed");
+    puts("codec, join, loss recovery, prediction, guest tools, floor change, talk and what never came back, capacity and slot reuse passed");
 }
 
 #define SAMPLES 240

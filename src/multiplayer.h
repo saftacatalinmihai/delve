@@ -61,6 +61,9 @@ typedef struct {
     char pending_text[SAY_MAX + 1u], say[SAY_MAX + 1u];
     float say_wait;
     float talk_wait[DELVE_PLAYERS], talk_budget;    /* host: who may speak again when, and all together */
+    uint8 talk_held;                    /* host: accepted orders wait in here, for whoever set this to carry them out */
+    uint32 order_count;
+    TalkOrder orders[TALK_ORDERS];
     double rate_time;
     uint64 last_bytes;
     float rate;
