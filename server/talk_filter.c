@@ -37,7 +37,7 @@
 #define FILTER_MODEL     "jev-1.16.0"   /* not an alias: the limits below were chosen for this one. Supported until December 2028 */
 #define FILTER_CLIENTS   4u             /* the game server, and a test beside it */
 #define FILTER_QUESTIONS 256u           /* being judged, or answered and not yet sent */
-#define FILTER_FLIGHTS   16u            /* requests at once: 20 texts a second, up to 0.8 s each */
+#define FILTER_FLIGHTS   8u             /* requests at once; TypeSafe's examples warn of the rate limit above about 16 */
 #define FILTER_PATIENCE  1.5            /* seconds for a verdict; the server waits a little longer */
 #define FILTER_HOLD_MAX  5.0            /* seconds without a request after "too many requests", whatever the service asks for */
 #define FILTER_REST_MAX  30.0           /* seconds between two probes while Jev is down */
