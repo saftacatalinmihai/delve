@@ -14,9 +14,9 @@ ExecStart=%h/delve/build/public-pilot/build/talk-filter \
   --socket %t/delve-talk-filter/socket \
   --key %h/.config/delve/jev.key \
   --count %S/delve-talk-filter/requests-today \
-  --line-limit 0.6 \
+  --line-limit 0.5 \
   --sign-limit 0.3 \
-  --daily-cap 55000
+  --daily-cap 100000
 RuntimeDirectory=delve-talk-filter
 RuntimeDirectoryMode=0700
 StateDirectory=delve-talk-filter

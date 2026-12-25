@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PRICE, DAY = 0.042 / 1e6, 6                 # dollars per input token, and for a day
 MAGIC, UNSURE, LIST, ASKS = 0x444C4601, 3, 1, 16
 REASONS = {LIST: 'list', **{ASKS + i: q for i, q in enumerate(['hate', 'crude', 'attack', 'harm', 'private', 'advert', 'stranger'])}}
-LINE_LIMIT, SIGN_LIMIT = 0.6, 0.3           # the program's own
+LINE_LIMIT, SIGN_LIMIT = 0.5, 0.3           # the program's own
 LIMITS = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
 
 

@@ -44,7 +44,7 @@ class Fake:
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 fake.check(self.path, self.headers, body)
                 try:
-                    fake.answer(self, json.loads(body)['state'])
+                    fake.answer(self, json.loads(body)['state']['line'])
                 except OSError:
                     self.close_connection = True
 
@@ -63,12 +63,12 @@ class Fake:
         """What must be in a request, and nothing else."""
         r = json.loads(body)
         ok = (path == '/v1/systemone' and headers['Authorization'] == 'Bearer ' + KEY and headers['Content-Type'] == 'application/json' and set(r) == {'model', 'state', 'questions'}
-              and r['model'] == 'jev-1.16.0' and isinstance(r['state'], str) and list(r['questions']) == QUESTIONS
+              and r['model'] == 'jev-1.16.0' and set(r['state']) == {'about', 'line'} and list(r['questions']) == QUESTIONS
               and all(set(q) == {'type', 'instructions', 'criteria'} and q['type'] == 'noul' and set(q['criteria']) == {'true', 'false'} for q in r['questions'].values())
               and set(headers) <= {'Host', 'Accept', 'Authorization', 'Content-Type', 'Content-Length'})
         if not ok:
             self.bad.append((dict(headers), r))
-        self.requests.append(r['state'])
+        self.requests.append(r['state']['line'])
 
     def decision(self, text, crude=None):
         p = re.search(r'p=([0-9.]+)', text)
