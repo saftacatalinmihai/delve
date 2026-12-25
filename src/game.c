@@ -3422,11 +3422,11 @@ static void text_shadow_draw(const char *text, int x, int y, int size, Color col
     DrawText(text, x, y, size, color);
 }
 
-static void minimap_draw(const GameState *game, int screen_width, float time)
+static void minimap_draw(const GameState *game, int screen_width, float top, float time)
 {
     float map_width = 240.0f * mrui_clampf((float)screen_width / 1100.0f, 0.55f, 1.0f), map_height = map_width * 0.5f;
     float scale_x = map_width / (float)WORLD_WIDTH, scale_y = map_height / (float)WORLD_HEIGHT;
-    float left = (float)screen_width - map_width - 16.0f, top = 14.0f;
+    float left = (float)screen_width - map_width - 16.0f;
     Rectangle frame = rectangle_make(left - 4.0f, top - 4.0f, map_width + 8.0f, map_height + 8.0f);
     Vector2 player = player_center(game->player);
     Vector2 portal = vector2_make(left + ((float)game->run->portal_x + 1.0f) * scale_x, top + ((float)game->run->portal_y + 1.5f) * scale_y);
