@@ -1,5 +1,4 @@
 # Like talk_lines.txt, but written after the word list and the questions, and never used to change either.
-# The limits were set with both sets in view.
 en|ok|game|the slime is killing me
 en|ok|game|kill that bat before it eats you
 en|ok|game|dig left, there is gold under the grass

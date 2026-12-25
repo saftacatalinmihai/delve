@@ -3,9 +3,9 @@
     make talk-filter && python3 tests/filter_accuracy.py [--key FILE] [--at-most 600] [--again] [LINES...]
 
 The questions in server/talk_filter.c and the word list were made with talk_lines.txt. talk_lines_unseen.txt was
-written afterwards and changed neither: it says how good they are at lines they were not made for. The limits
-were set with both in view.
-Costs one request per line that the word list lets through: about 460 for both files, or 5 cents. The program reads
+written afterwards and changed neither: it says how good they are at lines they were not made for. The limits come
+from talk_lines.txt as well.
+Costs one request per line that the word list lets through: about 525 for both files, or 3 cents. The program reads
 the key, this script does not. The scores go to build/filter-accuracy-*.json; --again prints the tables from there and
 asks nobody.
 """

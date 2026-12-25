@@ -104,7 +104,7 @@ With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` h
 
 No player can switch the judging off by what he writes. When a text gets no usable answer, the program asks about a harmless one of its own, and only if that fails too, Jev counts as down. It then gets a rest of 1, 2, 4... up to 30 seconds between two such probes. "Too many requests" (429, 529) is no outage: requests pause for a quarter of a second, or as long as the service asks, but never for more than five, and the text is tried again after it.
 
-**What it does not see:** each text is judged by itself, so a phrase split over two lines passes. The model also makes mistakes both ways, more of them in Romanian or with odd spelling. While Jev is away only the word list is left, and that is short.
+**What it does not see:** each text is judged by itself, so a phrase split over two lines passes. The model makes mistakes both ways, more of them in Romanian and with odd spelling. On 230 bad and 195 harmless lines that somebody else wrote to test it, a third of them meant to get round it, 24 bad ones passed as lines and 13 as signs, and 4 harmless ones were refused. So the operator still has to look at the signs now and then. While Jev is away only the word list is left, and that stops about a quarter.
 
 ### What the operator owes the players
 
@@ -115,7 +115,7 @@ From TypeSafe's [customer agreement](https://typesafe.ai/legal/mca) and [data pr
 `delve-talk-filter.service` is a user unit for it. It is not part of the game's service, and the game neither needs nor stops with it. Put `talk-filter` and `talk-words.txt` next to `delve-server`, and add `--talk-filter "${XDG_RUNTIME_DIR}/delve-talk-filter/socket"` to `run-gateway.sh`. The order of starting does not matter. Two things to look at first:
 
 - `ldd talk-filter` finds `libcurl.so.4` (Debian: `libcurl4t64`).
-- No other account can write to the folder of `talk-filter` and `delve-server`, nor to the folders above it (`chmod go-w`). Whoever can replace the program gets the key.
+- The folder of `talk-filter` and `delve-server` must stay writable by its owner alone. Whoever can replace the program gets the key.
 
 After a crash it is back in five seconds. If it cannot start at all, because of the key file, the word list or libcurl, it does not try again: `systemctl --user status delve-talk-filter` says `failed` and the journal says why. Put it right and restart it.
 
