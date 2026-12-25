@@ -653,6 +653,7 @@ typedef struct {
     uint8 kind;
 } Bolt;
 #define HOSTILE 3u
+#define HOSTILE_RANGE (7*3.2f)   /* tiles: a wisp's bolt speed times its life */
 
 /* Everything about the run that is not an array: lives in the save handle. */
 typedef struct {
@@ -1658,12 +1659,12 @@ static void bolts_update(GameState *game, float dt)
     }
 }
 
-/* Step across tile boundaries from the miner, not from the camera or the thumb.
+/* Step across tile boundaries from the origin (for the miner's own aim: the miner, not the
+   camera or the thumb). The direction is a unit vector.
    For a shot (no tile output), only solid faces stop the ray; for a pick,
    include things like chests and torches. */
-static int player_ray_hit(const GameState *game, Vector2 direction, float reach, Vector2 *target)
+static int tile_ray_hit(const GameState *game, Vector2 origin, Vector2 direction, float reach, Vector2 *target)
 {
-    Vector2 origin = player_center(game->player);
     int x = (int)floorf(origin.x), y = (int)floorf(origin.y);
     int sx = direction.x < 0 ? -1 : 1, sy = direction.y < 0 ? -1 : 1;
     if (direction.x == 0 && direction.y == 0) return 0;
@@ -1741,7 +1742,7 @@ static void weapon_fire(GameState *game, const GameConfig *config, float angle, 
         float distance = sqrtf(x*x + y*y);
         if (distance > fminf(4.0f, config->reach) + e->width/2) continue;
         if (distance > 1.0f && x*cosf(angle) + y*sinf(angle) < 0.24f*distance) continue;
-        if (stick_attack && player_ray_hit(game,vector2_make(x,y),1,NULL)) continue;
+        if (stick_attack && tile_ray_hit(game,player_center(game->player),vector2_make(x,y),1,NULL)) continue;
         enemy_hit(game, i, 4 + power, 11.0f * signf(x));
     }
 }
@@ -1957,7 +1958,7 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
 
 static int mine_target(const GameState *game, Vector2 direction, float reach, Vector2 *target)
 {
-    return player_ray_hit(game,direction,reach,target);
+    return tile_ray_hit(game,player_center(game->player),direction,reach,target);
 }
 
 enum { TOOL_IDLE, TOOL_USE, TOOL_MINE_ONLY };
@@ -2137,7 +2138,7 @@ static int stick_update(GameState *game, const GameConfig *config, Vector2 direc
             const float *light = game->light[y][x];
             if (light[0]+light[1]+light[2] <= .3f) continue;
         }
-        if (player_ray_hit(game,to,1,NULL)) continue;
+        if (tile_ray_hit(game,player_center(game->player),to,1,NULL)) continue;
         best = score;
         game->stick_enemy = (int32)i;
     }
@@ -3070,6 +3071,28 @@ static void item_icon_draw(const GameState *game, uint8 item, float x, float y, 
     if (item == TK_TORCH) DrawCircleV(vector2_make(x + size * 0.5f, y + size * 0.3f), size * 0.16f, ColorAlpha(color_make(255, 210, 110, 255), alpha));
 }
 
+/* A wisp's shot flies straight at the nearest miner and dies on the first rock: warn of the ones
+   that can arrive. In co-op that miner may be someone else. */
+static int wisp_aim(const GameState *game, Vector2 from, Vector2 *target)
+{
+    float distance;
+    *target = player_center(game->player);
+    if (network_active(game))
+    {
+        uint32 slot;
+        for (slot = 0; slot < DELVE_PLAYERS; slot++)
+        {
+            const Guest *guest = &game->net.frame.guests[slot];
+            if (!guest->id || slot == game->net.local) continue;
+            Vector2 other = player_center(&guest->body);
+            if (Vector2DistanceSqr(from,other) < Vector2DistanceSqr(from,*target)) *target = other;
+        }
+    }
+    distance = Vector2Distance(from,*target);
+    return distance <= HOSTILE_RANGE &&
+           !tile_ray_hit(game,from,Vector2Normalize(Vector2Subtract(*target,from)),distance,NULL);
+}
+
 static void enemy_array_draw(const GameState *game, float time)
 {
     uint32 i;
@@ -3120,8 +3143,10 @@ static void enemy_array_draw(const GameState *game, float time)
                 DrawCircleV(vector2_make(c.x+look_x*rad*.28f,c.y+look_y*rad*.24f),rad*.26f,WHITE);
                 if (enemy->hop_timer < .52f)
                 {
+                    Vector2 aim = target;      /* the Warden's fan flies at any range */
                     DrawCircleLinesV(c, rad*(1+enemy->hop_timer*2),GOLD);
-                    DrawLineEx(c,Vector2Scale(target,TILE_PIXELS),1.0f,ColorAlpha(ORANGE,.7f));
+                    if (enemy->kind == EK_WARDEN || wisp_aim(game,enemy_center(enemy),&aim))
+                        DrawLineEx(c,Vector2Scale(aim,TILE_PIXELS),1.0f,ColorAlpha(ORANGE,.7f));
                 }
             } break;
             case EK_SLIME:

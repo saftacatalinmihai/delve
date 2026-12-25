@@ -47,6 +47,16 @@ int main(void)
     }
     cfg.world_seed = 106;
     run_start(g,&cfg);
+    /* A wisp warns of a shot that can arrive: in range, with no rock between. */
+    {
+        Vector2 me=player_center(p), from=vector2_make(me.x+10,me.y), aim;
+        for (int col=(int)me.x-1; col<=(int)me.x+30; col++) world_tile_set(g,col,(int)me.y,TK_AIR);
+        assert(wisp_aim(g,from,&aim) && aim.x==me.x && aim.y==me.y);
+        assert(!wisp_aim(g,vector2_make(me.x+HOSTILE_RANGE+1,me.y),&aim));
+        world_tile_set(g,(int)me.x+5,(int)me.y,TK_STONE);
+        assert(!wisp_aim(g,from,&aim));
+        run_start(g,&cfg);
+    }
     for (int i = 0; i < 3; i++) {
         r->enemy_count = 1;
         g->enemies[0].kind = EK_SLIME;
