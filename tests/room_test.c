@@ -1222,13 +1222,14 @@ static void test_remembered_file(void)
     room_stop();
     size = read_bytes_file(file, whole, sizeof whole);
 
-    /* any number of players, with any tokens: both once made files that could not be read again */
+    /* Any number of players, with any tokens. Some numbers once crashed the server (1281 to 1735), wrote past
+       a block (84, 340, 596...) or made a file that could not be read again (25 and more, now and then). */
     {
         static Remembered many[ROOM_REMEMBERED];
-        const uint32 counts[] = { 1, 2, 24, 25, 26, 60, 400, 1000, ROOM_REMEMBERED - 1u, ROOM_REMEMBERED };
-        for (i = 0; i < 100u; i++)
+        uint32 count;
+        for (count = 1; count <= ROOM_REMEMBERED; count++)
         {
-            const uint32 count = counts[i % ARRAY_COUNT(counts)];
+            if (count > 30u && count % 37u && count % 256u != 84u && count != 1281u && count != 1735u && count < ROOM_REMEMBERED - 1u) continue;
             for (j = 0; j < count; j++)
                 many[j] = (Remembered){ .token = { (uint64)rng_next(&rng) << 32 | rng_next(&rng), (uint64)rng_next(&rng) << 32 | rng_next(&rng) }, .seen = j, .seed = ~j, .floor = j, .x = (float)j, .y = -(float)j, .health = (int32)j, .slot = (uint8)j, .facing_left = 1 };
             memset(remembered, 0, sizeof remembered);

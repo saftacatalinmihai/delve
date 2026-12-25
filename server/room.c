@@ -596,7 +596,10 @@ static int remembered_write(const char *path, const Remembered *list, uint32 cou
 {
     char tmp_path[512];
     MarshalStructMember members[ARRAY_COUNT(REMEMBERED_FIELDS)];
-    MarshalHandleHeader *h = marshal_handle_create_root(count * sizeof *list + 4096u, "DelvePlayers", MARSHAL_STRUCT_UNIT_NONE,
+    /* A full list, times four, for any count: Marshal gives the data a quarter of this, and it must never need more.
+       Asked for 65,537 to 87,380 bytes it hands out more than it has, and a block it adds later can be too small,
+       because it forgets that block's own header. */
+    MarshalHandleHeader *h = marshal_handle_create_root(4u * (sizeof remembered + 4096u), "DelvePlayers", MARSHAL_STRUCT_UNIT_NONE,
                                                         "Where the players who are away left their miners. Tokens are secrets.");
     MarshalTypeID type;
     MarshalAllocationID id;
