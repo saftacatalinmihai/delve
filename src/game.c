@@ -988,10 +988,9 @@ static void world_generate(GameState *game, const GameConfig *config)
     {
         surface = game->surface_y[x];
         for (y = 0; y < surface; y++) world_tile_set(game, x, y, TK_AIR);
-        if (game->run->floor == 1)
-            for (y = surface; y < surface + 3; y++)
-                if (world_tile_get(game,x,y) == TK_AIR)
-                    world_tile_set(game,x,y,y == surface ? TK_GRASS : TK_DIRT);
+        for (y = surface; y < surface + 3; y++)
+            if (world_tile_get(game,x,y) == TK_AIR)
+                world_tile_set(game,x,y,y == surface ? TK_GRASS : TK_DIRT);
     }
     /* 10. A short set of waypoints into the dark, independent of cave density. */
     for (i = 0; i < 3; i++)
