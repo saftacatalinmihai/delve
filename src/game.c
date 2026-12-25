@@ -4195,6 +4195,24 @@ static uint64 save_layout_write(uint8 *bytes, uint64 capacity, const uint32 pads
     return size;
 }
 
+/* Is this struct in the file laid out like ours? */
+static int save_fields_match(MarshalHandleHeader *view, MarshalTypeID type, const SaveField *fields, uint32 field_count)
+{
+    MarshalTypeID member_type;
+    uint32 i, unit, vector;
+    size_t offset, struct_size;
+    char *comment;
+    if (!MARSHAL_TYPE_IS_STRUCT(type)) return 0;
+    for (i = 0; i < field_count; i++)
+    {
+        const SaveField *field = &fields[i];
+        if (!marshal_struct_member_lookup_by_name(view, type, (char *)field->name, &member_type, &unit, &vector, &comment,
+                                                  NULL, NULL, &offset, &struct_size)) return 0;
+        if (member_type != field->type || vector != field->vector || offset != field->offset) return 0;
+    }
+    return 1;
+}
+
 /* Finds every array in a save and checks it against the C layout. Returns
    SA_COUNT when all match, or the first array that does not; *misaligned is
    then its address mod 8 when that is the only problem, else 0. */
@@ -4202,12 +4220,11 @@ static uint32 save_view_find(MarshalHandleHeader *view, uint8 *found[SA_COUNT], 
 {
     MarshalAccessReturnCode code;
     MarshalAllocationID id;
-    MarshalTypeID type, member_type;
+    MarshalTypeID type;
     uint32 dimensions[MARSHAL_LIMIT_ALLOCATION_DIMENSIONS_FOLD_MAX];
     uint dimension_count;
-    uint32 i, j, unit, vector;
-    size_t size, offset, struct_size;
-    char *comment;
+    uint32 i;
+    size_t size;
 
     *misaligned = 0u;
     for (i = 0; i < SA_COUNT; i++)
@@ -4221,14 +4238,7 @@ static uint32 save_view_find(MarshalHandleHeader *view, uint8 *found[SA_COUNT], 
         if (array->struct_index < SS_COUNT)
         {
             const SaveStruct *save_struct = &SAVE_STRUCTS[array->struct_index];
-            if (!MARSHAL_TYPE_IS_STRUCT(type)) return i;
-            for (j = 0; j < save_struct->field_count; j++)
-            {
-                const SaveField *field = &save_struct->fields[j];
-                if (!marshal_struct_member_lookup_by_name(view, type, (char *)field->name, &member_type, &unit, &vector, &comment,
-                                                          NULL, NULL, &offset, &struct_size)) return i;
-                if (member_type != field->type || vector != field->vector || offset != field->offset) return i;
-            }
+            if (!save_fields_match(view, type, save_struct->fields, save_struct->field_count)) return i;
         }
         else if (type != array->number_type) return i;
         if (((size_t)found[i] & 7u) != 0u)
