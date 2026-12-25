@@ -23,6 +23,8 @@ StateDirectory=delve-talk-filter
 StateDirectoryMode=0700
 Restart=always
 RestartSec=5
+# 2: the key, the words or an option is wrong. 127: libcurl is missing. Trying again would not help.
+RestartPreventExitStatus=2 127
 TimeoutStopSec=5
 # It may never take anything from the game: a corner of the memory, a quarter of one core, and the game goes first.
 MemoryMax=64M

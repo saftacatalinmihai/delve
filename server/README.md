@@ -104,13 +104,20 @@ With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` h
 
 No player can switch the judging off by what he writes. When a text gets no usable answer, the program asks about a harmless one of its own, and only if that fails too, Jev counts as down. It then gets a rest of 1, 2, 4... up to 30 seconds between two such probes. "Too many requests" (429, 529) is no outage: requests pause for a quarter of a second, or as long as the service asks, but never for more than five, and the text is tried again after it.
 
+**What it does not see:** each text is judged by itself, so a phrase split over two lines passes. The model also makes mistakes both ways, more of them in Romanian or with odd spelling. While Jev is away only the word list is left, and that is short.
+
 ### What the operator owes the players
 
 From TypeSafe's [customer agreement](https://typesafe.ai/legal/mca) and [data processing addendum](https://typesafe.ai/legal/data-processing), December 2026: it does not train models on what we send without our consent, but it may keep it to find abuse and to obey the law. We must tell the players that their text is processed there (the text field does), have the right to send it, and not send personal data of children under 13, or under the age that the law sets, unless that is needed and allowed. The customer must be 18.
 
 ### Running it
 
-`delve-talk-filter.service` is a user unit for it. It is not part of the game's service, and the game neither needs nor stops with it. Put `talk-filter` and `talk-words.txt` next to `delve-server`, and add `--talk-filter "${XDG_RUNTIME_DIR}/delve-talk-filter/socket"` to `run-gateway.sh`. The order of starting does not matter.
+`delve-talk-filter.service` is a user unit for it. It is not part of the game's service, and the game neither needs nor stops with it. Put `talk-filter` and `talk-words.txt` next to `delve-server`, and add `--talk-filter "${XDG_RUNTIME_DIR}/delve-talk-filter/socket"` to `run-gateway.sh`. The order of starting does not matter. Two things to look at first:
+
+- `ldd talk-filter` finds `libcurl.so.4` (Debian: `libcurl4t64`).
+- No other account can write to the folder of `talk-filter` and `delve-server`, nor to the folders above it (`chmod go-w`). Whoever can replace the program gets the key.
+
+After a crash it is back in five seconds. If it cannot start at all, because of the key file, the word list or libcurl, it does not try again: `systemctl --user status delve-talk-filter` says `failed` and the journal says why. Put it right and restart it.
 
 - **The key** is alone in `~/.config/delve/jev.key`, mode `0600`. Only `talk-filter` reads it, by path. It must never be in a command line, an environment variable, a log or git. Without it the unit does not start.
 - **Numbers:** `systemctl --user kill -s USR1 delve-talk-filter`, then `journalctl --user -u delve-talk-filter -n 3`: asked, passed, refused by whom, why unsure, requests and tokens, today's requests, median time. Send it to this unit only. The server's own counts (`talk_*`) are in its `--stats` file. `/healthz` says nothing about any of it.
