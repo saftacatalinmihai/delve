@@ -315,8 +315,18 @@ static int network_receive(GameState *game, GameConfig *config)
     game->slash_time = self->slash_time;
     game->bolt_count = f->bolt_count;
     memcpy(game->bolts,f->bolts,f->bolt_count*sizeof(Bolt));
-    r->run_seed = f->seed;
+    if (r->run_seed != f->seed || r->floor != f->floor)
+    {
+        memset(game->explored,0,WORLD_WIDTH*WORLD_HEIGHT);
+#if defined(__EMSCRIPTEN__)
+        EM_ASM({     /* web/shell.html may have the map from an earlier visit */
+            Module.delveSeen = function () { return HEAPU8.subarray($0, $0 + $1); };
+            Module.recallMap($2 + ":" + $3);
+        }, game->explored, WORLD_WIDTH*WORLD_HEIGHT, f->seed, f->floor);
+#endif
+    }
     if (!r->floor) r->hotbar_index = self->tool.slot;      /* first sight of this mine: the tool of the last visit */
+    r->run_seed = f->seed;
     r->floor = f->floor;
     r->gold = f->gold;
     r->kills = f->kills;
@@ -336,7 +346,6 @@ static int network_receive(GameState *game, GameConfig *config)
     memcpy(game->tiles,f->tiles,sizeof f->tiles);
     if (reset)
     {
-        memset(game->explored,0,WORLD_WIDTH*WORLD_HEIGHT);
         game->camera.target = Vector2Scale(player_center(&self->body),TILE_PIXELS);
         game->minimap_timer = 0;
         game->particle_count = 0;

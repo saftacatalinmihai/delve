@@ -159,6 +159,10 @@ def at_rest(gateway, page):
     return now
 
 
+def explored(page):
+    return page.evaluate('Module.delveSeen().reduce((a, b) => a + b, 0)')
+
+
 def restart(gateway, page, how=signal.SIGTERM):
     """The page stays open and comes back by itself, on another socket."""
     page.evaluate('() => { window.before = Module.mine.ws; }')
@@ -184,6 +188,7 @@ def test_returning(browser, tmp):
     play(page)
     assert abs(miner(gateway, page)['x'] - LEDGE) < 5
     before = dig_in(gateway, page)
+    seen = explored(page)
 
     page.reload()
     play(page)
@@ -191,6 +196,7 @@ def test_returning(browser, tmp):
     now = miner(gateway, page)
     same(now, before, 'refresh')
     assert now['id'] != before['id'] and len(gateway.miners()) == 1
+    assert explored(page) >= seen, 'the map was lost'
 
     cookie = [c for c in home.cookies() if c['name'] == 'delve']
     assert len(cookie) == 1 and cookie[0]['httpOnly'] and cookie[0]['sameSite'] == 'Lax' and cookie[0]['path'] == '/', cookie
@@ -204,6 +210,12 @@ def test_returning(browser, tmp):
     page = watch(home.new_page())
     page.goto(url)
     same(miner(gateway, play(page)), before, 'browser closed and opened')
+    assert explored(page) >= seen, 'the map was lost'
+    page.evaluate('() => { localStorage.setItem("delveMap", "nonsense"); Storage.prototype.setItem = () => {}; }')
+    page.reload()
+    same(miner(gateway, play(page)), before, 'damaged map in the browser')
+    print(f'   map: {seen} tiles kept, {explored(page)} without')
+    assert explored(page) < seen, 'the way here is still in sight, so this proves nothing'
 
     restart(gateway, page)
     same(miner(gateway, page), before, 'server restarted under an open page')

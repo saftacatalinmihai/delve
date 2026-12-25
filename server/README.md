@@ -39,7 +39,8 @@ Pass `--save /path/to/world.marshal` (and optionally `--save-interval 5.0`, rang
 - **Durable (`world.marshal`):** Uses Delve's existing self-describing Marshal v4 layout (`SAVE_VERSION = 4`), validated by `save_bind`, 64-bit FNV-1a `snapshot_checksum`, and semantic world invariants before binding. Preserves mined and placed terrain (`tiles`, `surface_y`), floor (`floor`, `portal_x`, `portal_y`, `run_seed`, `rng_state`), shared inventory (`inventory`, `gold`, `tonics`), shared upgrades and progression (`gear`, `level`, `xp`, `seals`, `wardens`, `kills`, `run_time`), live enemies (including the Hollow Warden), and ground pickups.
 - **Durable, but worth no more than a walk (`world.marshal.players`):** Where each player left their miner: position, health, facing, tool in hand, the seed and floor it was on, and when. See [Players who come back](#players-who-come-back).
 - **Transient (memory only):** Guest IDs, WebSocket sessions, command inputs, the shared wire state, bolts, and particles are never persisted. After any restart, `active_sessions == 0`, no ghost guests exist, and new players spawn cleanly into the preserved mine.
-- **Lost by a refresh:** the explored part of the map, the weapon in hand (back to the blade) and the settings (sound, zoom). They only ever lived in the page.
+- **In the player's browser (`localStorage`):** the explored part of the map, for the last floor visited.
+- **Lost by a refresh:** the weapon in hand (back to the blade) and the settings (sound, zoom). They only ever lived in the page.
 
 ### Players who come back
 

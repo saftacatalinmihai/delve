@@ -220,6 +220,30 @@
     addEventListener('pageshow',e => { if (e.persisted) location.reload(); });
     connect();
   };
+  // The map so far, one bit per tile, for one floor of one mine. It stays in this browser.
+  let mapOf = '';
+  Module.recallMap = mine => {
+    mapOf = mine;
+    try {
+      const [of, bits] = localStorage.getItem('delveMap').split(' ');
+      if (of !== mine) return;
+      const kept = atob(bits), seen = Module.delveSeen();
+      for (let i = 0; i < seen.length; i++) seen[i] = kept.charCodeAt(i >> 3) >> (i & 7) & 1;
+    } catch {}
+  };
+  function keepMap() {
+    if (!mapOf) return;
+    const seen = Module.delveSeen();
+    let bits = '';
+    for (let i = 0; i < seen.length; i += 8) {
+      let byte = 0;
+      for (let j = 0; j < 8; j++) byte |= seen[i + j] << j;
+      bits += String.fromCharCode(byte);
+    }
+    try { localStorage.setItem('delveMap', mapOf + ' ' + btoa(bits)); } catch {}
+  }
+  addEventListener('pagehide', keepMap);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') keepMap(); });
   /* keyboard focus for desktop browsers; stop the page from scrolling on touch */
   window.addEventListener('pointerdown', function (event) {
     Module.canvas.focus();
