@@ -185,8 +185,8 @@ and settings aren't kept between visits in the browser.
 | 1 to 4 | hotbar: torch, dirt, stone, plank |
 | Mouse wheel | zoom (written to `camera_zoom`) |
 | F5 | regenerate the current floor (after changing world settings) |
-| R | new run after death |
-| H | toggle the help panel |
+| R / Enter / click | new run after death |
+| H / Esc | field notes: every control, and pauses a solo run (Esc also closes the forge) |
 
 ### Live tuning (Marshal UI)
 
@@ -289,7 +289,7 @@ src/game.c          core game logic, helpers, config, data,
 src/multiplayer.*   co-op session, simulation and prediction
 lib/marshal_stream/ standalone UDP replication and delta codec
 tests/multiplayer.c headless tests and capacity measurements
-src/interface.h     title, HUD, objective tracker and field forge
+src/interface.h     title, HUD, loot messages, objective pointer, forge, field notes and run summary
 src/sky.h           procedural parallax scenery and per-floor palettes
 src/sound.h         score, voice mixer and effects (desktop polling, Web Audio pull)
 vendor/marshal/     Marshal + marshal_raylib_ui.h, copied from ~/Workspace/unravel (088431c)

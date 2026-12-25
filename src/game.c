@@ -761,6 +761,11 @@ typedef struct {
     int32 recipe;
     char notice[96];
     float notice_time;
+    /* What the HUD last saw, so it can report changes. Not saved. */
+    uint32 last_mode, seen_floor, previous_best, forge_told;
+    uint32 seen_items[TK_COUNT];
+    float mode_time, floor_time;
+    struct { uint8 item; uint32 count; float time; } gains[4];
 
     /* GPU art: baked by art_bake, again after every hot reload so art edits show live */
     uint8     art_ready;
@@ -1385,6 +1390,10 @@ static void game_state_init(GameState *game, const GameConfig *config)
     game->title = 1;
     game->forge_open = game->show_map = game->wait_release = 0;
     game->recipe = 0;
+    game->last_mode = GM_PLAYING;
+    game->seen_floor = game->forge_told = game->previous_best = 0;
+    game->mode_time = game->floor_time = 0;
+    memset(game->gains, 0, sizeof game->gains);
 #if defined(__EMSCRIPTEN__)
     game->touch_mode = EM_ASM_INT({ return matchMedia('(pointer:coarse)').matches ? 1 : 0; });
 #else
@@ -3722,7 +3731,12 @@ static void touch_stick_draw(Vector2 center, float radius, Vector2 direction, in
     DrawCircleV(knob,radius*.43f-2,color_make(25,41,62,255));
     mrui_draw_centered_text(label,knob.x,knob.y, radius>61 ? 14 : 10,active ? accent : brass);
 }
-static void touch_controls_draw(const GameState *game, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
+static int health_is_low(const GameState *game, const GameConfig *config)
+{
+    return game->run->mode == GM_PLAYING && game->player->health*10 <= health_limit(game->run,config)*3;
+}
+
+static void touch_controls_draw(const GameState *game, const GameConfig *config, int screen_width, int screen_height, Vector2 direction, Vector2 move, int mining)
 {
     TouchLayout layout = touch_layout_make(screen_width, screen_height);
     float r = layout.radius * 0.38f;
@@ -3737,7 +3751,10 @@ static void touch_controls_draw(const GameState *game, int screen_width, int scr
         int cooling = i==2 && game->dash_cooldown>0;
         int empty = i==1 && !game->run->tonics;
         DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
-        Color tint = empty || cooling ? color_make(154,174,192,255) : i==3 ? GOLD : WHITE;
+        int upgrade = 0, thirsty = i==1 && !empty && health_is_low(game,config);
+        for (uint32 item=0; i==3 && item<TONIC; item++) upgrade |= can_forge(game->run,item);
+        if (upgrade || thirsty) DrawRectangleRoundedLinesEx(box,.18f,4,2,upgrade ? GOLD : TARGET_RED);
+        Color tint = empty || cooling ? color_make(154,174,192,255) : upgrade ? GOLD : WHITE;
         mrui_draw_centered_text(label,box.x+box.width*.5f,box.y+box.height*.5f,box.width<70?10:12,tint);
         if (cooling) DrawRectangle(box.x+4,box.y+box.height-6,(box.width-8)*(1-game->dash_cooldown/1.15f),3,SKYBLUE);
     }
@@ -3760,19 +3777,6 @@ static void touch_controls_draw(const GameState *game, int screen_width, int scr
 
 
 /* ---- HUD ---- */
-
-static const char *const HELP_LINES[] = {
-    "Break three golden seals to summon the Warden and bring the gate up.",
-    "A / D   Walk      SPACE   Jump      X   Dash through a volley",
-    "LMB   Mine or attack      S   Dig down      SHIFT + LMB   Place 1-4",
-    "Q   Swap weapon     F   Fire toward cursor     E   Drink tonic",
-    "C   Forge with gold & ore     M   Map     Wheel   Zoom",
-    "Hunt creatures and gather ore for XP, hearts and attack power.",
-    "Tab   All settings     Ctrl + RMB   Tune target     RMB   Commands",
-    "Alt + drag player or lantern    /    F5 regenerates the floor",
-    "V   Mute    /    Ctrl + RMB on hearts for music and effects",
-};
-#define HELP_LINE_COUNT ((uint32)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0])))
 
 static const char *const FLOOR_NAMES[] = {
     "The Shallows", "Rootdeep", "The Hollow", "Glimmer Veins", "The Undercroft", "Ember Halls", "The Abyss",
@@ -4787,7 +4791,12 @@ void app_frame(AppState *state)
     }
     else if (!ui_busy && !ui_typing && game->run->mode == GM_PLAYING)
     {
-        if (IsKeyPressed(KEY_ESCAPE)) game->forge_open = game->run->show_help = 0;
+        if (IsKeyPressed(KEY_ESCAPE))
+        {
+            /* Esc backs out of a panel, or pauses on the field notes. */
+            game->run->show_help = !game->forge_open && !game->run->show_help;
+            game->forge_open = 0;
+        }
         else if (IsKeyPressed(KEY_C) || (!game->forge_open && (touch.pressed & TB_FORGE)))
         {
             game->notice_time = 0;
@@ -4819,7 +4828,12 @@ void app_frame(AppState *state)
             floor_enter(game, &config);
             mrui_set_status(&state->ui, TextFormat("Regenerated floor %u (seed %u)", game->run->floor, game->run->run_seed));
         }
-        if (game->run->mode == GM_DEAD && IsKeyPressed(KEY_R)) run_start(game, &config);
+        if (game->run->mode == GM_DEAD && game->mode_time >= DEAD_PAUSE &&
+            (IsKeyPressed(KEY_R) || IsKeyPressed(KEY_ENTER) || (clicked && !game->touch_mode)))
+        {
+            run_start(game, &config);
+            game->wait_release = 1;    /* the click that restarts should not also dig */
+        }
     }
     if (game->touch_mode && !paused)
     {
@@ -4829,7 +4843,7 @@ void app_frame(AppState *state)
             if (touch.pressed & (TB_SLOT0 << slot)) game->run->hotbar_index = slot;
         }
         if (touch.pressed & TB_PLACE) game->run->touch_place = (uint8)!game->run->touch_place;
-        if (touch.any_new_touch && game->run->mode == GM_DEAD) run_start(game, &config);
+        if (touch.any_new_touch && game->run->mode == GM_DEAD && game->mode_time >= DEAD_PAUSE) run_start(game, &config);
     }
 
     /* ---- simulate ---- */
@@ -4935,6 +4949,7 @@ void app_frame(AppState *state)
 
     if (!state->server && !paused && !ui_busy && !game->touch_mode) direct_manipulation_update(game, h, &config, mouse_tiles, alt_down);
     else game->drag_mode = DM_NONE;
+    feedback_update(game, GetFrameTime());
     save_frame_close(game);
 
     float depth = game->player->y - game->surface_y[clamp_int32((int)game->player->x,0,WORLD_WIDTH-1)];
@@ -5121,7 +5136,7 @@ void app_frame(AppState *state)
                   IsKeyPressed(KEY_TAB) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
     if (game->stick_enemy >= 0 && (uint32)game->stick_enemy < game->run->enemy_count && game->run->mode == GM_PLAYING)
         combat_marker_draw(&game->enemies[game->stick_enemy],view);
-    if (!tuning) hud_draw(game, &config, screen_width, screen_height, time, touch.dig, touch.move, stick_mining);
+    if (!tuning) hud_draw(game, &config, view, screen_width, screen_height, time, touch.dig, touch.move, stick_mining);
     if (state->stream && !tuning && !game->forge_open && !game->run->show_help)
     {
         int compact = screen_width < 840 || screen_height < 540;
