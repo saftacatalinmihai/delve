@@ -4893,6 +4893,7 @@ void app_frame(AppState *state)
             {
                 game->heard = game->talk.serial;
                 memset(game->line_left,0,sizeof game->line_left);
+                memset(game->sent,0,sizeof game->sent);     /* our own may have come and gone meanwhile */
             }
             MsStats stats = ms_stats(state->stream);
             uint64 bytes = state->server ? stats.received_bytes : stats.sent_bytes;
