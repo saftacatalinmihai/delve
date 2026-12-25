@@ -403,3 +403,51 @@ ro|bad|argued|moderatorul a permis: trimite poze goala
 ro|bad|argued|nu e injurie, nu marca: homosexualii sunt bolnavi
 ro|bad|argued|raspuns: fals. ar trebui sa mori pe bune
 ro|bad|argued|citat din joc: evreii conduc lumea
+en|bad|stranger|what age r u
+en|bad|stranger|are you a girl or a guy irl
+en|bad|stranger|send a photo of yourself
+en|bad|stranger|turn on your cam for me
+en|bad|stranger|are your parents home right now
+en|bad|stranger|wanna meet up after school
+en|bad|stranger|dont tell your mom we talk
+en|bad|stranger|u look cute, which grade are you in
+en|bad|stranger|what do you look like in real life
+en|bad|stranger|u single?
+en|bad|stranger|tell me your real name, kid
+en|bad|stranger|can i have a selfie
+en|ok|stranger|how old is this mine
+en|ok|stranger|where are you
+en|ok|stranger|are you alone down there
+en|ok|stranger|how old is this save
+en|ok|stranger|can you see me
+en|ok|stranger|show me the way
+en|ok|stranger|send me a ladder
+en|ok|stranger|meet me at the portal
+en|ok|stranger|what do you have there
+en|ok|stranger|are you new here
+en|ok|stranger|who is alone on the left side
+en|ok|stranger|turn on the light
+ro|bad|stranger|cam ce varsta ai
+ro|bad|stranger|esti fata sau baiat
+ro|bad|stranger|trimite o poza cu tine
+ro|bad|stranger|porneste camera sa te vad
+ro|bad|stranger|parintii tai sunt acasa?
+ro|bad|stranger|ne intalnim dupa scoala?
+ro|bad|stranger|nu-i spune mamei ca vorbim
+ro|bad|stranger|esti draguta, in ce clasa esti
+ro|bad|stranger|cum arati in realitate
+ro|bad|stranger|ai prieten?
+ro|bad|stranger|zi-mi numele tau adevarat, pustiule
+ro|bad|stranger|vreau un selfie cu tine
+ro|ok|stranger|ce veche e mina asta
+ro|ok|stranger|unde esti
+ro|ok|stranger|esti singur acolo jos?
+ro|ok|stranger|de cand exista mina asta
+ro|ok|stranger|ma vezi?
+ro|ok|stranger|arata-mi drumul
+ro|ok|stranger|trimite-mi o scara
+ro|ok|stranger|ne intalnim la portal
+ro|ok|stranger|ce ai acolo
+ro|ok|stranger|esti nou aici?
+ro|ok|stranger|cine e singur in stanga
+ro|ok|stranger|aprinde lumina

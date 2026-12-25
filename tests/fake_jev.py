@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = 'not-a-real-key-0123456789'
 PROBE = 'hello'         # what the program asks by itself, to find out whether anybody is there
-QUESTIONS = ['hate', 'crude', 'attack', 'harm', 'private', 'advert']
+QUESTIONS = ['hate', 'crude', 'attack', 'harm', 'private', 'advert', 'stranger']
 
 
 class Fake:

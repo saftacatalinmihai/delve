@@ -112,7 +112,7 @@ static int reads(const char *body, double *highest, uint32 *which)
 }
 
 #define NOUL(key, value) "\"" key "\":{\"type\":\"noul\",\"noul\":" value "}"
-#define ANSWERS(crude, tail) "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", crude) ", " NOUL("attack", "0") "," NOUL("harm", "2e-3") "," NOUL("private", "0.004") "," NOUL("advert", "0.0") "}" tail "}"
+#define ANSWERS(crude, tail) "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", crude) ", " NOUL("attack", "0") "," NOUL("harm", "2e-3") "," NOUL("private", "0.004") "," NOUL("advert", "0.0") "," NOUL("stranger", "0.002") "}" tail "}"
 
 static void test_answers(void)
 {
@@ -132,7 +132,7 @@ static void test_answers(void)
     assert(reads(ANSWERS("0", ""), &highest, &which) && highest == 0.01 && !which);
     assert(reads(ANSWERS("1", ""), &highest, &which) && highest == 1);
     assert(reads(" \n{\"id\":\"a\\u00e9\\\"}\",\"answers\":{\"else\":[1,{\"a\":[]},false], " NOUL("hate", "0.3") "," NOUL("crude", "0.1") "," NOUL("attack", "0") "," NOUL("harm", "1E-2")
-                 "," NOUL("private", "0.2") ",\"advert\":{\"noul\" : 0.25 , \"type\":\"noul\"}}}\r\n ", &highest, &which) && highest == 0.3);
+                 "," NOUL("private", "0.2") ",\"advert\":{\"noul\" : 0.25 , \"type\":\"noul\"}, " NOUL("stranger", "0") "}}\r\n ", &highest, &which) && highest == 0.3);
     assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":812,\"output_tokens\":90}"), &highest, &which, &tokens) && tokens == 812);
     assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":-5}"), &highest, &which, &tokens) && !tokens);
     for (i = 0; i < sizeof broken / sizeof broken[0]; i++)

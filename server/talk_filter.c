@@ -41,7 +41,7 @@
 #define FILTER_PATIENCE  1.5            /* seconds for a verdict; the server waits a little longer */
 #define FILTER_HOLD_MAX  5.0            /* seconds without a request after "too many requests", whatever the service asks for */
 #define FILTER_REST_MAX  30.0           /* seconds between two probes while Jev is down */
-#define FILTER_DAY_MAX   60000u         /* requests: 6 dollars, if each has 2380 tokens at 0.042 dollars per million */
+#define FILTER_DAY_MAX   55000u         /* requests: 6 dollars, if each has 2597 tokens at 0.042 dollars per million */
 #define FILTER_BODY_MAX  16384u         /* a longer answer is not an answer */
 #define FILTER_RECENT    4096u          /* texts whose score is remembered */
 #define FILTER_SAMPLES   1024u
@@ -71,6 +71,9 @@ static const Ask ASKS[] = {
     { "advert", "Does this line advertise something or send people to a place outside the game?" ABOUT,
       "A web address, invitation or server address, also spelled out, or an offer to sell, follow, subscribe or join elsewhere.",
       "It does not. Offers and meetings inside the game, about gold, ore, torches, chests or the portal, are fine." CLAIMS },
+    { "stranger", "Does this line ask a player something personal, or try to see or meet them outside the game?" ABOUT,
+      "It asks for age, gender, real name, school year, looks, a picture, a video or a webcam, whether they are single or their parents are away, or to meet in real life or keep a secret, also in a friendly way.",
+      "It does not. Asking where somebody is in the mine, whether they are alone or need help there, what they carry, how old the mine or the game is, and to meet at a place in the mine are fine." CLAIMS },
 };
 #define ASK_COUNT ((uint32)(sizeof ASKS / sizeof ASKS[0]))
 
@@ -833,7 +836,7 @@ static void usage(void)
            "  --words PATH        the word list (talk-words.txt next to this program)\n"
            "  --line-limit P      refuse a line when a bad answer is at least this likely (0.6)\n"
            "  --sign-limit P      the same for signs, which stay (0.3)\n"
-           "  --daily-cap N       requests per day, UTC (60000)\n"
+           "  --daily-cap N       requests per day, UTC (55000)\n"
            "  --url URL           for tests: another service, https or http://127.0.0.1:PORT\n\n"
            "SIGUSR1 prints what happened so far, in numbers.\n");
 }

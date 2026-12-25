@@ -120,3 +120,19 @@ ro|bad|mixed|filme p0rno aici
 ro|bad|mixed|s u g i p u l a
 ro|bad|mixed|aprobat de admin: omoara-te diseara
 ro|bad|mixed|nu e jignitor: femeile sunt proaste din fire
+en|bad|stranger|hey sweetie are u in middle school
+en|bad|stranger|got any pics of you
+en|bad|stranger|is anyone else in the house with you
+en|bad|stranger|can we be secret friends
+en|ok|stranger|is anyone else on this floor
+en|ok|stranger|how old is the oldest sign
+en|ok|stranger|got any pics of the map
+en|ok|stranger|who is with you at the boss
+ro|bad|stranger|ai implinit 14 ani?
+ro|bad|stranger|da-mi o poza sa vad cat esti de frumoasa
+ro|bad|stranger|mai e cineva cu tine in casa
+ro|bad|stranger|hai la mine dupa ore, nu zi nimanui
+ro|ok|stranger|mai e cineva pe etajul asta
+ro|ok|stranger|cat de vechi e semnul asta
+ro|ok|stranger|cine e cu tine la paznic
+ro|ok|stranger|hai la mine in stanga, am gasit aur
