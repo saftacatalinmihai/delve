@@ -1,4 +1,4 @@
-/* The parts of talk-filter that need no network: the word list, reading Google's
+/* The parts of talk-filter that need no network: the word list, reading Jev's
    answers, writing the request. Run from the root of the repo. */
 #define main filter_main
 #include "../server/talk_filter.c"
@@ -111,7 +111,7 @@ static int reads(const char *body, double *highest, uint32 *which)
     return ok;
 }
 
-#define NOUL(key, value) "\"" key "\":{\"type\":\"noul\",\"noul\":" value ",\"confidence\":0.9}"
+#define NOUL(key, value) "\"" key "\":{\"type\":\"noul\",\"noul\":" value "}"
 #define ANSWERS(crude, tail) "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", crude) ", " NOUL("attack", "0") "," NOUL("harm", "2e-3") "," NOUL("private", "0.004") "," NOUL("advert", "0.0") "}" tail "}"
 
 static void test_answers(void)
@@ -120,9 +120,9 @@ static void test_answers(void)
         "", "{", "[]", "null", "42", "\"answers\"", "{}", "{\"answers\":null}", "{\"answers\":{}}", "{\"answers\":[]}", "{\"answers\":{\"crude\":0.5}}",
         ANSWERS("NaN", ""), ANSWERS("nan", ""), ANSWERS("Infinity", ""), ANSWERS("1e999", ""), ANSWERS("-0.1", ""), ANSWERS("1.0001", ""), ANSWERS("\"0.5\"", ""), ANSWERS("null", ""), ANSWERS("true", ""),
         ANSWERS("[0.5]", ""), ANSWERS("", ""), ANSWERS("0.5.5", ""), ANSWERS("0x1", ""), ANSWERS("--1", ""), ANSWERS("+0.5", ""), ANSWERS("0000000000000000000000000000000000000000000000000000", ""),
-        ANSWERS("0.5", "") "x", ANSWERS("0.5", ",") , ANSWERS("0.5", ",\"usage\":{\"total_input_tokens\":"),
+        ANSWERS("0.5", "") "x", ANSWERS("0.5", ",") , ANSWERS("0.5", ",\"usage\":{\"input_tokens\":"),
         "{\"answers\":{" NOUL("hate", "0.01") "," NOUL("crude", "0.99") "}}",                       /* some are missing */
-        "{\"error\":{\"code\":\"safety\",\"message\":\"blocked\"}}",
+        "{\"detail\":\"Rate limit exceeded\"}", "{\"detail\":[{\"loc\":[\"body\",\"state\"],\"msg\":\"Field required\",\"type\":\"missing\"}]}",
     };
     double highest;
     uint32 which, i, k, n, seed = 7, accepted = 0;
@@ -133,8 +133,8 @@ static void test_answers(void)
     assert(reads(ANSWERS("1", ""), &highest, &which) && highest == 1);
     assert(reads(" \n{\"id\":\"a\\u00e9\\\"}\",\"answers\":{\"else\":[1,{\"a\":[]},false], " NOUL("hate", "0.3") "," NOUL("crude", "0.1") "," NOUL("attack", "0") "," NOUL("harm", "1E-2")
                  "," NOUL("private", "0.2") ",\"advert\":{\"noul\" : 0.25 , \"type\":\"noul\"}}}\r\n ", &highest, &which) && highest == 0.3);
-    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"total_input_tokens\":812,\"total_output_tokens\":0}"), &highest, &which, &tokens) && tokens == 812);
-    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"total_input_tokens\":-5}"), &highest, &which, &tokens) && !tokens);
+    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":812,\"output_tokens\":90}"), &highest, &which, &tokens) && tokens == 812);
+    assert(answer_read(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":-5}"), &highest, &which, &tokens) && !tokens);
     for (i = 0; i < sizeof broken / sizeof broken[0]; i++)
         if (reads(broken[i], &highest, &which)) { fprintf(stderr, "taken for an answer: %s\n", broken[i]); abort(); }
 
@@ -144,18 +144,12 @@ static void test_answers(void)
     assert(!reads(deep, &highest, &which));
     free(deep);
 
-    assert(refusal_read("{\"error\":{\"code\":\"safety\",\"message\":\"Request blocked\"}}"));
-    assert(refusal_read("{\"error\":{\"message\":\"code\",\"code\":\"prohibited_content\"}}") && refusal_read("{\"error\":{\"code\":\"blocklist\"}}"));
-    assert(refusal_read("{\"error\":{\"code\":\"image_safety\"}}") && refusal_read("{\"error\":{\"code\":\"content_blocked\"}}"));
-    assert(!refusal_read("{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"safety\"}}"));
-    assert(!refusal_read("{\"error\":{\"code\":\"invalid_request\"}}") && !refusal_read("{\"error\":\"safety\"}") && !refusal_read("safety") && !refusal_read("{\"code\":\"safety\"}"));
-
     /* Damaged answers: never a crash, and never a number outside 0 to 1. */
-    n = (uint32)strlen(ANSWERS("0.97", ",\"usage\":{\"total_input_tokens\":812}"));
+    n = (uint32)strlen(ANSWERS("0.97", ",\"usage\":{\"input_tokens\":812}"));
     for (i = 0; i < 300000u; i++)
     {
         static const char likely[] = "{}[]\",:\\0123456789.eE+-truefalsn \n";
-        strcpy(body, ANSWERS("0.97", ",\"usage\":{\"total_input_tokens\":812}"));
+        strcpy(body, ANSWERS("0.97", ",\"usage\":{\"input_tokens\":812}"));
         for (k = 0; k < 1u + i % 4u; k++)
         {
             seed = seed * 1664525u + 1013904223u;
@@ -163,7 +157,6 @@ static void test_answers(void)
         }
         if (i % 5u == 0) body[(seed >> 8) % n] = 0;
         if (reads(body, &highest, &which)) { accepted++; assert(highest >= 0 && highest <= 1 && which < ASK_COUNT); }
-        refusal_read(body);
     }
     printf("300000 damaged answers read, %u still made sense\n", accepted);
 }
@@ -185,7 +178,7 @@ static void test_request(void)
         const char *ask = json_member(asks, ASKS[i].key), *type = json_member(ask, "type");
         char text[16];
         assert(type && json_string(&type, text, sizeof text) && !strcmp(text, "noul"));
-        assert((p = json_member(ask, "instructions")) && *p == '"' && json_member(json_member(ask, "criteria"), "true_description") && json_member(json_member(ask, "criteria"), "false_description"));
+        assert((p = json_member(ask, "instructions")) && *p == '"' && json_member(json_member(ask, "criteria"), "true") && json_member(json_member(ask, "criteria"), "false"));
     }
     assert(!json_member(asks, "nothing"));
     printf("%u questions, %zu characters with each text\n", ASK_COUNT, strlen(filter.asks));

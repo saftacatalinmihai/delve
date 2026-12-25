@@ -88,27 +88,27 @@ Every commit uses two independent inodes in the same directory:
 
 ## The filter for chat and signs
 
-With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` has judged it. That is a second small program (`make talk-filter`, needs libcurl): a text goes to it over a Unix socket, and it asks Google's [Gemini Decision 2](https://aistudio.google.com/docs/decisions-api). The mine never waits: an order stands in a small table (`talk_gate.c`) until its verdict comes, typically an eighth of a second later. Without the option nothing is judged and nothing leaves the machine.
+With `--talk-filter SOCKET`, nobody sees a line or a sign before `talk-filter` has judged it. That is a second small program (`make talk-filter`, needs libcurl): a text goes to it over a Unix socket, and it asks the model [Jev](https://docs.typesafe.ai/introduction) of TypeSafe. The mine never waits: an order stands in a small table (`talk_gate.c`) until its verdict comes, typically an eighth of a second later. Without the option nothing is judged and nothing leaves the machine.
 
-- **Sent to Google:** the text, at most 60 characters, and six fixed yes-or-no questions about it (`ASKS` in `talk_filter.c`): hate, profanity and sex, attacks and threats, self-harm, personal data, advertising. **Never sent:** who wrote it, cookies, addresses, the slot or the place. The server does not tell `talk-filter` either. The text field says that an outside service (Google) checks messages.
+- **Sent to TypeSafe:** the text, at most 60 characters, and six fixed yes-or-no questions about it (`ASKS` in `talk_filter.c`): hate, profanity and sex, attacks and threats, self-harm, personal data, advertising. **Never sent:** who wrote it, cookies, addresses, the slot or the place. The server does not tell `talk-filter` either. The text field says that messages go to TypeSafe to be checked.
 - **Never stored:** texts are in no log, file or statistic. To recognise a repeated text the program keeps two hashes in memory.
-- **The word list comes first** (`talk-words.txt`): a hit is refused without asking Google. The server reads the same file for the time when the program is away.
+- **The word list comes first** (`talk-words.txt`): a hit is refused without asking Jev. The server reads the same file for the time when the program is away.
 - **Signs are judged more strictly than lines,** because they stay. Signs that stand when the program starts are looked at too, four at a time, and the refused ones are taken down.
-- **Whoever wrote a refused text** sees "try other words" after four seconds. The page notices by itself that its text never came back, so there is no message for it in the protocol.
+- **Whoever wrote a refused text** sees "Message not shown" after four seconds, without a reason. The page notices by itself that its text never came back, so there is no message for it in the protocol.
 
 | | A new line | A new sign | An old sign |
 | --- | --- | --- | --- |
-| A word of the list, or a yes at least as likely as the limit, or blocked by Google's own safety filter | refused | refused | taken down |
-| Google slow (1.5 s), failing or at the day's cap | shown | refused | stays, asked about again every minute |
+| A word of the list, or a yes at least as likely as the limit | refused | refused | taken down |
+| Jev slow (1.5 s), failing or at the day's cap | shown | refused | stays, asked about again every minute |
 | `talk-filter` missing, dead or stuck (2 s) | list only, at once | refused | list only |
 
-After three failures in a row Google gets a rest of 1, 2, 4... up to 60 seconds. Then one text finds out whether it is back.
+After three failures in a row Jev gets a rest of 1, 2, 4... up to 60 seconds. Then one text finds out whether it is back.
 
 ### Running it
 
 `delve-talk-filter.service` is a user unit for it. It is not part of the game's service, and the game neither needs nor stops with it. Put `talk-filter` and `talk-words.txt` next to `delve-server`, and add `--talk-filter "${XDG_RUNTIME_DIR}/delve-talk-filter/socket"` to `run-gateway.sh`. The order of starting does not matter.
 
-- **The key** is alone in `~/.config/delve/gemini.key`, mode `0600`. Only `talk-filter` reads it, by path. It must never be in a command line, an environment variable, a log or git. Without it the unit does not start.
+- **The key** is alone in `~/.config/delve/jev.key`, mode `0600`. Only `talk-filter` reads it, by path. It must never be in a command line, an environment variable, a log or git. Without it the unit does not start.
 - **Numbers:** `systemctl --user kill -s USR1 delve-talk-filter`, then `journalctl --user -u delve-talk-filter -n 3`: asked, passed, refused by whom, why unsure, requests and tokens, today's requests, median time. Send it to this unit only. The server's own counts (`talk_*`) are in its `--stats` file. `/healthz` says nothing about any of it.
 - **Other words:** edit `talk-words.txt`, then `systemctl --user restart delve-talk-filter`. The server reads the file again when the program is back, and the signs are looked at again. Nobody has to leave.
 - **Other limits:** `--line-limit` and `--sign-limit` in the unit, from 0 (refuse everything) to 1. Lower is stricter. Then `systemctl --user daemon-reload` and restart it. `tests/filter_accuracy.py` shows what a limit does to 400 labelled lines.
@@ -149,7 +149,7 @@ LD_LIBRARY_PATH=build/sdk/src build/room-env/bin/python server/export_world.py \
 - Cross-origin HTTPS blog preview verification: run `build/https-blog.py` + `uv run --with playwright python build/blog-test.py`
 - Players who come back, in a real browser (refresh, reopened, server restarted or killed, second profile, two tabs, inside another host's page), from the root of the repo: `LD_LIBRARY_PATH=build/sdk/src xvfb-run -a uv run --with playwright==1.63.0 python tests/return_test.py firefox`. For `chromium` and `webkit` without `xvfb-run -a`. Another Playwright looks for other builds of Firefox and WebKit than those installed.
 - Chat and signs between a desktop and a phone, with a server restart: `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_test.py`
-- The filter: words, Google's answers and the program against a pretended Google: `make test-talk-filter`. In the page: `make online talk-filter`, then `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_filter_page_test.py`. The server's side is in `room_test`. How good it is, with the real key and about 350 requests: `python3 tests/filter_accuracy.py`
+- The filter: words, Jev's answers and the program against a pretended Jev: `make test-talk-filter`. In the page: `make online talk-filter`, then `LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_filter_page_test.py`. The server's side is in `room_test`. How good it is, with the real key and about 350 requests: `python3 tests/filter_accuracy.py`
 - Entry, rate limits, silent clients, hostile requests and cookies, and browser messages: `uv run --with playwright --with aiohttp python tests/entry_test.py`
 - A crowd over real WebSockets, against a disposable local gateway only: `make build/crowd`, then `build/crowd PORT MINERS SECONDS`
 - What a crowd costs without sockets, with every snapshot decoded and compared: `make build/bench_wire`, then `build/bench_wire 1000 crowd human 20`

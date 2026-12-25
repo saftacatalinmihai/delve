@@ -5,14 +5,14 @@
 Description=Delve talk-filter: judges chat and signs before anybody sees them
 # Not without its key. And delve-public is not named here on purpose: the game does not
 # start, stop or wait with this service, it falls back on its own word list.
-ConditionFileNotEmpty=%h/.config/delve/gemini.key
+ConditionFileNotEmpty=%h/.config/delve/jev.key
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=%h/delve/build/public-pilot/build/talk-filter \
   --socket %t/delve-talk-filter/socket \
-  --key %h/.config/delve/gemini.key \
+  --key %h/.config/delve/jev.key \
   --count %S/delve-talk-filter/requests-today \
   --line-limit 0.6 \
   --sign-limit 0.3 \

@@ -146,7 +146,7 @@ $(BUILD)/delve-server: server/server.c server/talk_gate.c server/talk_filter.h $
 	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST server/server.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-rpath,'$$ORIGIN' -o $@.tmp -lraylib -lpthread -lm -lzstd -lz && mv $@.tmp $@
 $(BUILD)/talk-words.txt: server/talk-words.txt | $(BUILD)
 	cp $< $@
-# Judges chat and signs for the server (--talk-filter), with Google's help. Needs libcurl's headers.
+# Judges chat and signs for the server (--talk-filter), with TypeSafe's help. Needs libcurl's headers.
 .PHONY: talk-filter test-talk-filter
 talk-filter: $(BUILD)/talk-filter
 $(BUILD)/talk-filter: server/talk_filter.c server/talk_filter.h $(BUILD)/talk-words.txt

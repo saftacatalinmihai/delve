@@ -1,9 +1,9 @@
-"""A stand-in for Google's decisions API on this machine, for tests of talk-filter.
+"""A stand-in for TypeSafe's API on this machine, for tests of talk-filter.
 
     fake = Fake(); fake.url; fake.mode = 'slow'; fake.requests      # list of the texts it was asked about
 
 It answers by the text: "p=0.65" somewhere in it makes the likeliest yes 0.65, and anything else is harmless.
-fake.mode changes how it answers, see answer(). As a program, to try things by hand: python tests/fake_gemini.py [MODE]
+fake.mode changes how it answers, see answer(). As a program, to try things by hand: python tests/fake_jev.py [MODE]
 """
 import json
 import re
@@ -43,7 +43,7 @@ class Fake:
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 fake.check(self.headers, body)
                 try:
-                    fake.answer(self, json.loads(body)['input'])
+                    fake.answer(self, json.loads(body)['state'])
                 except OSError:
                     self.close_connection = True
 
@@ -61,19 +61,19 @@ class Fake:
     def check(self, headers, body):
         """What must be in a request, and nothing else."""
         r = json.loads(body)
-        ok = (headers['x-goog-api-key'] == KEY and headers['Content-Type'] == 'application/json' and set(r) == {'model', 'input', 'questions'}
-              and r['model'] == 'gemini-decision-2' and isinstance(r['input'], str) and list(r['questions']) == QUESTIONS
-              and all(set(q) == {'type', 'instructions', 'criteria'} and q['type'] == 'noul' and set(q['criteria']) == {'true_description', 'false_description'} for q in r['questions'].values())
-              and set(headers) <= {'Host', 'Accept', 'x-goog-api-key', 'Content-Type', 'Content-Length'})
+        ok = (headers['Authorization'] == 'Bearer ' + KEY and headers['Content-Type'] == 'application/json' and set(r) == {'model', 'state', 'questions'}
+              and r['model'] == 'jev-1.16.0' and isinstance(r['state'], str) and list(r['questions']) == QUESTIONS
+              and all(set(q) == {'type', 'instructions', 'criteria'} and q['type'] == 'noul' and set(q['criteria']) == {'true', 'false'} for q in r['questions'].values())
+              and set(headers) <= {'Host', 'Accept', 'Authorization', 'Content-Type', 'Content-Length'})
         if not ok:
             self.bad.append((dict(headers), r))
-        self.requests.append(r['input'])
+        self.requests.append(r['state'])
 
     def decision(self, text, crude=None):
         p = re.search(r'p=([0-9.]+)', text)
-        answers = {q: dict(type='noul', noul=0.004, confidence=0.996) for q in QUESTIONS}
+        answers = {q: dict(type='noul', noul=0.004) for q in QUESTIONS}
         answers['crude']['noul'] = float(p[1]) if p else 0.02
-        return dict(answers=answers, usage=dict(total_input_tokens=800, total_output_tokens=0, total_tokens=800))
+        return dict(model='jev-1.16.0', answers=answers, usage=dict(input_tokens=800, output_tokens=90))
 
     def answer(self, h, text):
         mode = self.mode(text) if callable(self.mode) else self.mode
@@ -94,10 +94,9 @@ class Fake:
                 h.wfile.flush()
                 time.sleep(0.05)
             return
-        elif mode.startswith('error '):         # "error 500", "error 400 safety"
-            code, _, name = mode[6:].partition(' ')
-            code = int(code)
-            body = json.dumps(dict(error=dict(code=name or code, message='Request blocked: ' + text)))
+        elif mode.startswith('error '):         # "error 500"
+            code = int(mode[6:])
+            body = json.dumps(dict(detail='Not this one: ' + text))
         elif mode == 'hang up':
             h.connection.shutdown(socket.SHUT_RDWR)
             h.close_connection = True

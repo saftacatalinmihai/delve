@@ -1,5 +1,5 @@
 """The filter for chat and signs as two players see it: a desktop and a phone, the real server, the real
-talk-filter and a pretended Google (tests/fake_gemini.py).
+talk-filter and a pretended Jev (tests/fake_jev.py).
 
     make online talk-filter
     LD_LIBRARY_PATH=build/sdk/src uv run --with playwright==1.63.0 python tests/talk_filter_page_test.py
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from fake_gemini import Fake, KEY
+from fake_jev import Fake, KEY
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,7 +86,7 @@ def main():
             for page, name in ((a, 'desktop'), (b, 'phone')):
                 page.keyboard.press('t', delay=400)
                 page.wait_for_selector('#talk:not([hidden])')
-                assert 'Google' in page.inner_text('#talk-hint')
+                assert 'TypeSafe' in page.inner_text('#talk-hint')
                 page.wait_for_timeout(300)
                 page.screenshot(path=ROOT / f'build/talk-filter-hint-{name}.png')
                 page.keyboard.press('Escape')

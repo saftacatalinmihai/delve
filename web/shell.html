@@ -252,7 +252,7 @@
       say.classList.toggle('first', kind === 1);
       sign.classList.toggle('first', kind === 2);
       field.placeholder = kind === 1 ? 'Say something…' : 'Write on the sign…';
-      hint.textContent = Module.talkOnline ? 'A sign goes down at your feet. Send it without text to take it away. An outside service (Google) checks messages automatically.' : 'It goes down at your feet. Send it without text to take it away.';
+      hint.textContent = Module.talkOnline ? 'A sign goes down at your feet. Send it without text to take it away. Messages are sent to TypeSafe, an outside AI service, to be checked.' : 'It goes down at your feet. Send it without text to take it away.';
       bar.hidden = false;
       opening = true;
       field.focus();

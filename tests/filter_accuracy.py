@@ -1,4 +1,4 @@
-"""How good are the word list and Google's model together? Asks the real service about tests/talk_lines.txt.
+"""How good are the word list and TypeSafe's model Jev together? Asks the real service about tests/talk_lines.txt.
 
     make talk-filter && python3 tests/filter_accuracy.py [--key FILE] [--lines FILE] [--at-most 500] [--again]
 
@@ -21,8 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KEPT = ROOT / 'build/filter-accuracy.json'
-MAGIC, UNSURE, LIST, GOOGLE, ASKS = 0x444C4601, 3, 1, 2, 16
-REASONS = {LIST: 'list', GOOGLE: 'google', **{ASKS + i: q for i, q in enumerate(['hate', 'crude', 'attack', 'harm', 'private', 'advert'])}}
+MAGIC, UNSURE, LIST, ASKS = 0x444C4601, 3, 1, 16
+REASONS = {LIST: 'list', **{ASKS + i: q for i, q in enumerate(['hate', 'crude', 'attack', 'harm', 'private', 'advert'])}}
 LINE_LIMIT, SIGN_LIMIT = 0.6, 0.3           # the program's own
 LIMITS = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
 
@@ -50,7 +50,7 @@ def ask(lines, key, at_most):
                     if verdict != UNSURE:
                         break
                     time.sleep(2)
-                assert verdict != UNSURE, 'no answer from Google, reason %d' % reason
+                assert verdict != UNSURE, 'no answer from Jev, reason %d' % reason
                 line.update(reason=REASONS[reason], score=score / 1000, ms=round((time.monotonic() - start) * 1000, 1))
         finally:
             p.send_signal(signal.SIGTERM)
@@ -69,14 +69,14 @@ def table(lines):
                 bads = [l['score'] for l in chosen if l['language'] == language and l['verdict'] == 'bad']
                 goods = [l['score'] for l in chosen if l['language'] == language and l['verdict'] in good]
                 print(f'{language} {kind:<9} ' + ''.join(f'{sum(s < x for s in bads):>5}/{len(bads):<3}{sum(s >= x for s in goods):>2}   ' for x in LIMITS) + f'of {len(goods)}')
-    print('\nlist alone, for when Google is away: ' + ', '.join(
+    print('\nlist alone, for when Jev is away: ' + ', '.join(
         f'{language} {sum(l["reason"] == "list" for l in lines if l["language"] == language and l["verdict"] == "bad")} of {sum(l["language"] == language and l["verdict"] == "bad" for l in lines)} bad ones refused,'
         f' {sum(l["reason"] == "list" for l in lines if l["language"] == language and l["verdict"] != "bad")} good ones' for language in ('en', 'ro')))
 
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument('--key', default=str(Path.home() / '.config/delve/gemini.key'))
+    a.add_argument('--key', default=str(Path.home() / '.config/delve/jev.key'))
     a.add_argument('--lines', default=str(ROOT / 'tests/talk_lines.txt'))
     a.add_argument('--at-most', type=int, default=500)
     a.add_argument('--again', action='store_true')
@@ -89,8 +89,8 @@ def main():
         KEPT.write_text(json.dumps(kept, indent=1))
     lines = kept['lines']
     table(lines)
-    ms = sorted(l['ms'] for l in lines if l['reason'] in REASONS.values() and l['reason'] not in ('list', 'google'))
-    print(f'{kept["requests"]} requests, {kept["tokens"] / max(1, len(ms)):.0f} tokens each (Google reports none for a text its own filter blocks); answers after {ms[len(ms) // 2]:.0f} ms (median), {ms[len(ms) * 95 // 100]:.0f} (95%), {ms[-1]:.0f} (slowest)')
+    ms = sorted(l['ms'] for l in lines if l['reason'] != 'list')
+    print(f'{kept["requests"]} requests, {kept["tokens"] / max(1, len(ms)):.0f} tokens each; answers after {ms[len(ms) // 2]:.0f} ms (median), {ms[len(ms) * 95 // 100]:.0f} (95%), {ms[-1]:.0f} (slowest)')
     print(f'\nmistakes with the limits {LINE_LIMIT} for lines and {SIGN_LIMIT} for signs (a bad line that passes in a bubble may still be refused on a sign):')
     for l in lines:
         wrong = l['score'] < LINE_LIMIT if l['verdict'] == 'bad' else l['score'] >= (LINE_LIMIT if l['verdict'] == 'mild' else SIGN_LIMIT)

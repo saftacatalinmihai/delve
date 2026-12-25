@@ -1,4 +1,4 @@
-"""build/talk-filter against a pretended Google that answers well, badly, late or not at all.
+"""build/talk-filter against a pretended Jev that answers well, badly, late or not at all.
 
     make talk-filter && python3 tests/talk_filter_test.py
 
@@ -15,13 +15,13 @@ import tempfile
 import time
 from pathlib import Path
 
-from fake_gemini import Fake, KEY
+from fake_jev import Fake, KEY
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get('FILTER', str(ROOT / 'build/talk-filter'))
 MAGIC, LINE, SIGN = 0x444C4601, 1, 2
 PASS, REFUSE, UNSURE = 1, 2, 3
-LIST, GOOGLE, LATE, DOWN, CAP, BUSY, ASKS = 1, 2, 3, 4, 5, 6, 16
+LIST, LATE, DOWN, CAP, BUSY, ASKS = 1, 2, 3, 4, 5, 16
 
 
 ALL = tempfile.TemporaryDirectory(prefix='tf-')
@@ -142,13 +142,6 @@ def test_verdicts():
     # The list does not ask anybody.
     before = len(fake.requests)
     assert s.judge('f.u.c.k this')[:2] == (REFUSE, LIST) and s.judge('Pul4', SIGN)[:2] == (REFUSE, LIST) and len(fake.requests) == before
-    # Google's own filter means refused, for a line too, and is remembered.
-    for code in ('safety', 'prohibited_content', 'blocklist', 'image_safety', 'content_blocked'):
-        fake.mode = 'error 400 ' + code
-        t = fresh()
-        assert s.judge(t)[:2] == (REFUSE, GOOGLE)
-        fake.mode = 'normal'
-        assert s.judge(t)[:2] == (REFUSE, GOOGLE)
     # One connection is enough for texts that come one after the other.
     fake.connections = 0
     took = sorted(s.judge(fresh())[3] for _ in range(1000))
@@ -160,7 +153,7 @@ def test_verdicts():
             break
         time.sleep(0.1)
     log = f.said()
-    assert 'refused by the list 2, by the model 3, by Google\'s own filter 10' in log and 'tokens' in log, log
+    assert 'refused by the list 2, by the model 3' in log and 'tokens' in log, log
     assert not any(word in log for word in (KEY, 'maybe', 'number', 'Pul4', 'say')), log
     assert KEY not in Path(f'/proc/{f.process.pid}/cmdline').read_text()
     s.s.close()
@@ -169,8 +162,8 @@ def test_verdicts():
 
 
 def test_trouble():
-    """Nothing Google does may give a wrong verdict, take longer than 1.5 s or stop the program."""
-    for mode in ['error 400', 'error 400 invalid_request', 'error 403', 'error 404', 'error 429', 'error 500', 'error 503', 'hang up', 'half', 'huge', 'html', 'broken', 'missing',
+    """Nothing Jev does may give a wrong verdict, take longer than 1.5 s or stop the program."""
+    for mode in ['error 400', 'error 401', 'error 404', 'error 422', 'error 429', 'error 500', 'error 529', 'hang up', 'half', 'huge', 'html', 'broken', 'missing',
                  'value NaN', 'value 1.5', 'value -0.1', 'value 1e999', 'value null', 'value "0.1"', 'value [0]', 'never', 'drip', 'wait 3']:
         fake = Fake()
         f = Filter(fake.url)
@@ -202,7 +195,7 @@ def test_trouble():
 
 
 def test_rest_and_recovery():
-    """While Google is down it is asked less and less often, one text at a time, and nobody waits meanwhile."""
+    """While Jev is down it is asked less and less often, one text at a time, and nobody waits meanwhile."""
     fake = Fake()
     f = Filter(fake.url)
     s = Server(f)
@@ -234,7 +227,7 @@ def test_rest_and_recovery():
     got = {g[0]: g[1] for g in (s.hear() for _ in range(21))}
     assert got.pop(slow) == UNSURE and all(got[q] == PASS for q in quick)
     assert f.stop() == 0
-    print(f'outage: {asked} requests at once, then {probes} in 12 s; back {back:.1f} s after Google')
+    print(f'outage: {asked} requests at once, then {probes} in 12 s; back {back:.1f} s after Jev')
 
 
 def test_cap():
@@ -328,4 +321,4 @@ if __name__ == '__main__':
     test_rest_and_recovery()
     test_cap()
     test_hostile_clients()
-    print('talk-filter passed: starting and refusing to, verdicts and limits, 24 kinds of trouble, outage and recovery, the daily cap, hostile clients')
+    print('talk-filter passed: starting and refusing to, verdicts and limits, 23 kinds of trouble, outage and recovery, the daily cap, hostile clients')

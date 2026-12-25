@@ -1,4 +1,4 @@
-# Words that nobody gets to say in the mine, whatever Google thinks of them.
+# Words that nobody gets to say in the mine, whatever the model thinks of them.
 #
 # One word or phrase per line, plain letters and digits. Lines that start with #
 # are comments. A word matches a whole word of a message, also when it is
@@ -6,8 +6,8 @@
 # matches a dash or a point. word* matches longer words that begin like this,
 # *word* any word that has it inside.
 #
-# This is a short list of obvious cases, also for the time when Google does not
-# answer. Mild swearing is left out on purpose: damn, crap, shit, dracu, prost.
+# This is a short list of obvious cases, also for the time when the model does
+# not answer. Mild swearing is left out on purpose: damn, crap, shit, dracu, prost.
 # So is what has an innocent meaning here: hoe, dyke, chink, curve; in Romanian
 # cum (how), fag (beech), laba (paw), muia (to soak), cioara (crow), spic (ear of
 # wheat). And "raped": letters may be repeated, so "rapped" would match.
