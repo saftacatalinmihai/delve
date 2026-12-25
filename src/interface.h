@@ -190,8 +190,8 @@ static const Prompt KEY_NOTES[] = {
 static const Prompt TOUCH_NOTES[] = {
     { "MOVE", "Drag to walk, up to jump" }, { "WEAPON", "Tap its name to swap" },
     { "AIM", "Dig, strike, open chests" },  { "HEAL", "Drink a tonic, mend 5" },
-    { "PLACE", "Then tap where to build" }, { "DASH", "Slip through danger" },
-    { "SLOTS", "Pick a block to place" },   { "FORGE", "Buy gear with ore, gold" },
+    { "BUILD", "AIM lays blocks instead" }, { "DASH", "Or flick MOVE twice" },
+    { "CLIMB", "BUILD down, hold jump" },   { "FORGE", "Buy gear with ore, gold" },
     { "CHAT", "Talk, or leave a sign" },    { "?", "Show these notes" },
     { "MAP", "See where you have been" },   { "MUTE", "Sound on or off" },     /* last: see view_buttons_short */
 };
@@ -553,8 +553,8 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
         else if (compact) prompts_draw(some,ARRAY_COUNT(some),w/2,h-18,10);
         else prompts_draw(all,ARRAY_COUNT(all),w/2,h-20,12);
     }
-    /* The bottom edge of the aim ray can pass behind the quick slots. */
-    int hide_slots = game->touch_mode && direction.y > .45f && h < 570 && w >= 500;
+    /* The bottom edge of the aim ray can pass behind the quick slots. Building needs their counts. */
+    int hide_slots = game->touch_mode && !r->touch_place && direction.y > .45f && h < 570 && w >= 500;
     for(uint32 i=0;!hide_slots && i<HOTBAR_COUNT;i++)
     {
         Rectangle cell=hotbar_slot_rect(i,w,h,game->touch_mode);

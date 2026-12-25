@@ -736,6 +736,8 @@ typedef struct {
     uint8    touch_mode;         /* a touch screen was used: show on-screen controls */
     uint32   touch_held;         /* TB_* buttons held last frame */
     uint8    touch_held_world;   /* a touch on the world was held last frame */
+    float    flick_time;         /* left for a second push of the MOVE stick, which dashes */
+    int8     flick_side, stick_side;    /* of the first push; where the stick is pushed now */
 
     Camera2D camera;
 
@@ -1987,6 +1989,33 @@ static int mine_target(const GameState *game, Vector2 direction, float reach, Ve
 
 enum { TOOL_IDLE, TOOL_USE, TOOL_MINE_ONLY };
 
+/* A block needs an empty tile touching something, one in the bag, and must not trap anyone. */
+static int block_fits(const GameState *game, const Player *player, int32 x, int32 y, uint8 item)
+{
+    uint32 i;
+    if (world_tile_get(game, x, y) != TK_AIR || !game->run->inventory[item]) return 0;
+    if (world_tile_get(game, x - 1, y) == TK_AIR && world_tile_get(game, x + 1, y) == TK_AIR &&
+        world_tile_get(game, x, y - 1) == TK_AIR && world_tile_get(game, x, y + 1) == TK_AIR && y <= game->surface_y[x]) return 0;
+    if (!TILE_INFO[item].solid) return 1;
+    if (box_overlaps_box((float)x, (float)y, 1.0f, 1.0f, player->x, player->y, player->width, player->height)) return 0;
+    if (network_active(game))
+    {
+        for (i = 0; i < DELVE_PLAYERS; i++)
+        {
+            const Guest *guest = &game->net.frame.guests[i];
+            const Player *other = &guest->body;
+            if ((i ? guest->id != 0 : !game->net.dedicated) &&
+                box_overlaps_box(x, y, 1, 1, other->x, other->y, other->width, other->height)) return 0;
+        }
+    }
+    for (i = 0; i < game->run->enemy_count; i++)
+    {
+        const Enemy *enemy = &game->enemies[i];
+        if (box_overlaps_box((float)x, (float)y, 1.0f, 1.0f, enemy->x, enemy->y, enemy->width, enemy->height)) return 0;
+    }
+    return 1;
+}
+
 /* Tools aimed at a point (mouse or touch): melee an enemy there, place a block, or mine. */
 static void tool_update(GameState *game, Player *player, Tool *tool, const GameConfig *config, Vector2 mouse_tiles, int use, int place, float dt)
 {
@@ -2026,41 +2055,15 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
             kind = world_tile_get(game, tile_x, tile_y);
             if (place)
             {
-                /* 2. place: needs an empty tile touching something, and must not trap anyone */
+                /* 2. place */
                 item = HOTBAR_ITEMS[tool->slot];
-                if (kind == TK_AIR && game->run->inventory[item] > 0u &&
-                    (world_tile_get(game, tile_x - 1, tile_y) != TK_AIR || world_tile_get(game, tile_x + 1, tile_y) != TK_AIR ||
-                     world_tile_get(game, tile_x, tile_y - 1) != TK_AIR || world_tile_get(game, tile_x, tile_y + 1) != TK_AIR ||
-                     tile_y > game->surface_y[tile_x]))
+                if (block_fits(game, player, tile_x, tile_y, item))
                 {
-                    int blocked = 0;
-                    if (TILE_INFO[item].solid)
-                    {
-                        blocked = box_overlaps_box((float)tile_x, (float)tile_y, 1.0f, 1.0f, player->x, player->y, player->width, player->height);
-                        if (network_active(game))
-                        {
-                            for (i = 0; i < DELVE_PLAYERS && !blocked; i++)
-                            {
-                                Guest *guest = &game->net.frame.guests[i];
-                                Player *other = &guest->body;
-                                if (i ? guest->id != 0 : !game->net.dedicated)
-                                    blocked = box_overlaps_box(tile_x, tile_y, 1, 1, other->x, other->y, other->width, other->height);
-                            }
-                        }
-                        for (i = 0; i < game->run->enemy_count && !blocked; i++)
-                        {
-                            Enemy *enemy = &game->enemies[i];
-                            blocked = box_overlaps_box((float)tile_x, (float)tile_y, 1.0f, 1.0f, enemy->x, enemy->y, enemy->width, enemy->height);
-                        }
-                    }
-                    if (!blocked)
-                    {
-                        world_tile_set(game, tile_x, tile_y, item);
-                        sound_play(&game->sound, FX_PLACE);
-                        game->run->inventory[item]--;
-                        player->swing_timer = 0.12f;
-                        player->swing_angle = aim_angle;
-                    }
+                    world_tile_set(game, tile_x, tile_y, item);
+                    sound_play(&game->sound, FX_PLACE);
+                    game->run->inventory[item]--;
+                    player->swing_timer = 0.12f;
+                    player->swing_angle = aim_angle;
                 }
             }
             else if (TILE_INFO[kind].hardness > 0.0f)
@@ -2185,6 +2188,105 @@ static int stick_update(GameState *game, const GameConfig *config, Vector2 direc
     int mining = game->mine_delay == 0 && mine_target(game,direction,config->reach,target);
     if (!network_active(game)) local_tool_update(game,config,mining ? *target : origin,mining ? TOOL_MINE_ONLY : TOOL_IDLE,0,dt);
     return mining;
+}
+
+/* ---- building with a direction instead of a point ----
+   The stick says which way, the miner's own body says which tile, so no finger has to
+   cover the spot. Down: under the feet, as soon as a jump makes room. Down and aside:
+   a floor ahead of the feet. Aside: the same while walking that way, a wall while
+   standing. Up and aside: a stair. Up: a roof. */
+
+#define TORCH_SPACING 4
+
+static int build_straight_down(Vector2 direction)
+{
+    return direction.y > 0 && fabsf(direction.x) < .38f;     /* an eighth of the circle to each side */
+}
+
+static int torch_near(const GameState *game, int32 x, int32 y)
+{
+    int32 i, j;
+    for (j = y - TORCH_SPACING; j <= y + TORCH_SPACING; j++)
+        for (i = x - TORCH_SPACING; i <= x + TORCH_SPACING; i++)
+            if (world_tile_get(game, i, j) == TK_TORCH) return 1;
+    return 0;
+}
+
+enum { BUILD_NONE, BUILD_NOW, BUILD_SLOWLY };    /* slowly: a tap is one block, holding goes on */
+
+static int build_target(const GameState *game, const Player *p, const GameConfig *config, uint8 item, Vector2 direction, Vector2 *target)
+{
+    int32 middle = (int32)floorf(p->x + p->width * .5f);
+    int32 floor_y = (int32)ceilf(p->y + p->height - .05f);              /* the row under the feet */
+    int side = fabsf(direction.x) < .38f ? 0 : direction.x < 0 ? -1 : 1;
+    int32 edge = (int32)floorf(side < 0 ? p->x : p->x + p->width - .001f);
+    int32 x = edge + side, y, i;
+    int pace = BUILD_NOW, found = 0;
+    if (direction.x == 0 && direction.y == 0) return BUILD_NONE;
+
+    if (!TILE_INFO[item].solid)
+    {
+        /* A light beside the head, or lower or higher. Never a row of them. */
+        static const int8 ROWS[3][2] = { { -3, -2 }, { -2, -1 }, { -1, -2 } };
+        const int8 *rows = ROWS[direction.y < -.38f ? 0 : direction.y > .3f ? 2 : 1];
+        if (!side) x = middle;
+        for (i = 0; i < 2 && !found; i++)
+        {
+            y = floor_y + rows[i];
+            if (torch_near(game, x, y)) return BUILD_NONE;
+            found = block_fits(game, p, x, y, item);
+        }
+    }
+    else if (!side && direction.y > 0)
+    {
+        /* The nearest tile below that takes a block: right under the feet, or on the ground in reach. */
+        x = middle;
+        for (y = floor_y; (float)y + .5f - player_center(p).y <= config->reach && !world_tile_is_solid(game, x, y); y++)
+            if ((found = block_fits(game, p, x, y, item)) != 0) break;
+    }
+    else if (!side)
+    {
+        x = middle;
+        y = (int32)floorf(p->y) - 1;
+        found = block_fits(game, p, x, y, item);
+    }
+    else if (!p->on_ground) return BUILD_NONE;       /* the rest is measured from the ground */
+    else if (direction.y < -.38f)
+    {
+        /* A stair needs something under it first. */
+        for (y = floor_y; y >= floor_y - 1 && !found; y--) found = block_fits(game, p, x, y, item);
+        y++;
+    }
+    else if (direction.y > .3f || p->vx * side > 1)
+    {
+        y = floor_y;
+        for (x = middle; x != edge + 3 * side; x += side)
+            if ((found = block_fits(game, p, x, y, item)) != 0) break;
+    }
+    else
+    {
+        /* At a ledge the floor goes on before a wall starts. */
+        pace = BUILD_SLOWLY;
+        for (y = floor_y; y >= floor_y - 3 && !found; y--) found = block_fits(game, p, x, y, item);
+        y++;
+    }
+    if (!found) return BUILD_NONE;
+    *target = vector2_make((float)x + .5f, (float)y + .5f);
+    return pace;
+}
+
+/* Returns nonzero while there is a tile to build on; target is that tile. */
+static int build_update(GameState *game, const GameConfig *config, Vector2 direction, float dt, Vector2 *target)
+{
+    Player *p = game->player;
+    uint8 item = HOTBAR_ITEMS[game->run->hotbar_index % HOTBAR_COUNT], facing = p->facing_left;
+    uint32 before = game->run->inventory[item];
+    int pace = build_target(game, p, config, item, direction, target);
+    int ready = pace == BUILD_NOW || (pace == BUILD_SLOWLY && p->swing_timer <= 0);
+    local_tool_update(game, config, ready ? *target : player_center(p), ready ? TOOL_USE : TOOL_IDLE, 1, dt);
+    if (fabsf(direction.x) < .38f) p->facing_left = facing;
+    if (pace == BUILD_SLOWLY && game->run->inventory[item] != before) p->swing_timer = .25f;
+    return pace != BUILD_NONE;
 }
 
 static void dig_down(GameState *game, const GameConfig *config, float dt)
@@ -3553,11 +3655,14 @@ static void minimap_draw(const GameState *game, int screen_width, float top, flo
 #define TB_NOTES  32768u    /* TB_MAP << 2 */
 #define VIEW_BUTTONS 3
 
+/* Weapon and Forge. What a fight needs at once is round and next to the thumbs. */
+#define ACTION_BUTTONS 2
+static const uint32 ACTION_BITS[ACTION_BUTTONS] = { TB_WEAPON, TB_FORGE };
 static Rectangle action_button(int i,int w,int h)
 {
-    float width = fminf(72, (float)w/4-6);
+    float width = 92;
     float y = w >= 680 ? h-55 : 74;
-    return rectangle_make(w*.5f+(i-2)*(width+4)+2,y,width,44);
+    return rectangle_make(w*.5f+(i-1)*(width+4)+2,y,width,44);
 }
 
 /* In a short upright frame, such as the blog's on a phone, the miner stands where these buttons go.
@@ -3580,8 +3685,8 @@ static Rectangle view_button(int i,int w,int h)
 
 typedef struct {
     float   scale;
-    Vector2 move, jump, place, mine;
-    float   radius, jump_radius, place_radius, stick_radius;
+    Vector2 move, jump, dash, heal, place, mine;
+    float   radius, jump_radius, small_radius, stick_radius;
 } TouchLayout;
 
 static TouchLayout touch_layout_make(int screen_width, int screen_height)
@@ -3598,16 +3703,22 @@ static TouchLayout touch_layout_make(int screen_width, int screen_height)
     margin = 20.0f * layout.scale;
     layout.radius = 40.0f * layout.scale;
     layout.jump_radius = layout.radius * 1.05f;
-    layout.place_radius = layout.radius * 0.75f;
+    layout.small_radius = layout.radius * 0.8f;     /* dash, heal and build */
     layout.stick_radius = 61*s;
     layout.move = vector2_make((screen_width<500 ? 90 : 100)*s,screen_height-90*s);
     layout.jump = vector2_make((float)screen_width - margin - layout.jump_radius, (float)screen_height - margin - layout.jump_radius);
     layout.mine = vector2_make(screen_width-178*s,screen_height-90*s);
-    layout.place = vector2_make(60*s,screen_height-208*s);
+    /* The right thumb reaches Dash and Build from AIM, the left one reaches Heal from MOVE. */
+    layout.dash = vector2_make(screen_width-56*s,screen_height-160*s);
+    layout.place = vector2_make(screen_width-190*s,screen_height-201*s);
+    layout.heal = vector2_make(60*s,screen_height-200*s);
     if (screen_width < 500)
     {
+        layout.heal.y = screen_height-208*s;
         layout.mine.x = screen_width-90*s;
         layout.jump.y = screen_height-208*s;
+        layout.dash = vector2_make(screen_width-154*s,screen_height-212*s);
+        layout.place = vector2_make((layout.move.x+layout.mine.x)*.5f,screen_height-82*s);
     }
     return layout;
 }
@@ -3689,6 +3800,23 @@ static void move_stick_read(TouchInput *input, Vector2 delta, float radius, uint
     input->move.y = signf(y)*mrui_clampf((fabsf(y)-.18f)/.60f,0,1);
     input->held |= TB_MOVE;
     if (y < ((previous & TB_RISE) ? -.32f : -.65f)) input->held |= TB_RISE;
+}
+
+/* Two quick full pushes of the MOVE stick to the same side dash that way. */
+#define FLICK_SECONDS .28f
+static int dash_flick(GameState *game, float move_x, float dt)
+{
+    int side = fabsf(move_x) >= 1 ? (move_x < 0 ? -1 : 1) : 0, dashes = 0;
+    game->flick_time = fmaxf(0, game->flick_time - dt);
+    if (side && side != game->stick_side)
+    {
+        dashes = game->flick_time > 0 && side == game->flick_side;
+        game->flick_side = (int8)side;
+        game->flick_time = dashes ? 0 : FLICK_SECONDS;
+        game->stick_side = (int8)side;
+    }
+    else if (fabsf(move_x) < .35f) game->stick_side = 0;     /* back near the middle: the next push counts */
+    return dashes;
 }
 
 static Vector2 mine_direction(Vector2 delta, float radius)
@@ -3796,14 +3924,16 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
         uint32 hit = 0u;
         /* buttons are a little larger than they look, so thumbs don't slip off */
         if (Vector2Distance(start, layout.jump) < layout.jump_radius * 1.2f) hit = TB_JUMP;
-        else if (Vector2Distance(start, layout.place) < layout.place_radius * 1.25f) hit = TB_PLACE;
+        else if (Vector2Distance(start, layout.dash) < layout.small_radius * 1.2f) hit = TB_DASH;
+        else if (Vector2Distance(start, layout.heal) < layout.small_radius * 1.2f) hit = TB_DRINK;
+        else if (Vector2Distance(start, layout.place) < layout.small_radius * 1.2f) hit = TB_PLACE;
         else if (CheckCollisionPointRec(start, talk_button(screen_width, screen_height))) hit = TB_TALK;
         for (slot = 0; slot < HOTBAR_COUNT && hit == 0u; slot++)
         {
             if (CheckCollisionPointRec(start, hotbar_slot_rect(slot, screen_width, screen_height, 1))) hit = TB_SLOT0 << slot;
         }
-        for (int j=0; j<4 && !hit; j++)
-            if (CheckCollisionPointRec(start,action_button(j,screen_width,screen_height))) hit = TB_WEAPON << j;
+        for (int j=0; j<ACTION_BUTTONS && !hit; j++)
+            if (CheckCollisionPointRec(start,action_button(j,screen_width,screen_height))) hit = ACTION_BITS[j];
         for (int j=0; j<VIEW_BUTTONS && !hit; j++)
             if (CheckCollisionPointRec(start,view_button(j,screen_width,screen_height))) hit = TB_MAP << j;
         if (button_only) { quick = hit; continue; }
@@ -3815,6 +3945,7 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
         }
     }
     input.pressed = (input.held & ~game->touch_held) | (quick & ~input.held);
+    if (dash_flick(game, input.move.x, GetFrameTime())) input.pressed |= TB_DASH;
     input.any_new_touch = tap || ((input.held || input.aiming) && !game->touch_held && !game->touch_held_world);
     game->touch_held = between_frames ? 0u : input.held;
     game->touch_held_world = (uint8)(!between_frames && input.aiming);
@@ -3866,21 +3997,33 @@ static void touch_controls_draw(const GameState *game, const GameConfig *config,
     float r = layout.radius * 0.38f;
     Color arrow = color_make(236, 240, 248, 220);
     touch_button_draw(layout.jump, layout.jump_radius, (game->touch_held & (TB_JUMP | TB_RISE)) != 0u, 0);
-    touch_button_draw(layout.place, layout.place_radius, (game->touch_held & TB_PLACE) != 0u, game->run->touch_place);
-    for (int i=0; i<4; i++)
+    {
+        /* Dash: a double chevron, and a ring that fills while it cools down. */
+        float small = layout.small_radius, left = game->dash_cooldown/1.15f;
+        int cooling = left > 0, thirsty = game->run->tonics && health_is_low(game,config);
+        Color tint = cooling ? color_make(154,174,192,255) : color_make(140,216,255,255);
+        touch_button_draw(layout.dash, small, (game->touch_held & TB_DASH) != 0u, 0);
+        for (int i=0; i<2; i++) for (int j=-1; j<=1; j+=2)
+        {
+            float tip = layout.dash.x + small*(.02f+.36f*i);
+            DrawLineEx(vector2_make(tip,layout.dash.y),vector2_make(tip-small*.32f,layout.dash.y+j*small*.36f),3,tint);
+        }
+        if (cooling) DrawRing(layout.dash,small-3,small,-90,-90+360*(1-left),40,SKYBLUE);
+        /* Heal: a heart and how many tonics are left. */
+        touch_button_draw(layout.heal, small, (game->touch_held & TB_DRINK) != 0u, 0);
+        if (thirsty) DrawRing(layout.heal,small-3,small,0,360,40,TARGET_RED);
+        item_icon_draw(game,ITEM_HEART,layout.heal.x-small*.42f,layout.heal.y-small*.62f,small*.84f,game->run->tonics ? 1 : .35f);
+        mrui_draw_centered_text(TextFormat("%u",game->run->tonics),layout.heal.x,layout.heal.y+small*.55f,12,game->run->tonics ? WHITE : color_make(130,150,175,255));
+    }
+    touch_button_draw(layout.place, layout.small_radius, (game->touch_held & TB_PLACE) != 0u, game->run->touch_place);
+    for (int i=0; i<ACTION_BUTTONS; i++)
     {
         Rectangle box=action_button(i,screen_width,screen_height);
-        const char *label=i==0 ? WEAPON_NAMES[game->run->weapon] : i==1 ? TextFormat("Heal %u",game->run->tonics) : i==2 ? "Dash" : "Forge";
-        int pressed = game->touch_held & (TB_WEAPON << i);
-        int cooling = i==2 && game->dash_cooldown>0;
-        int empty = i==1 && !game->run->tonics;
+        int pressed = (game->touch_held & ACTION_BITS[i]) != 0, upgrade = 0;
         DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
-        int upgrade = 0, thirsty = i==1 && !empty && health_is_low(game,config);
-        for (uint32 item=0; i==3 && item<TONIC; item++) upgrade |= can_forge(game->run,item);
-        if (upgrade || thirsty) DrawRectangleRoundedLinesEx(box,.18f,4,2,upgrade ? GOLD : TARGET_RED);
-        Color tint = empty || cooling ? color_make(154,174,192,255) : upgrade ? GOLD : WHITE;
-        mrui_draw_centered_text(label,box.x+box.width*.5f,box.y+box.height*.5f,box.width<70?10:12,tint);
-        if (cooling) DrawRectangle(box.x+4,box.y+box.height-6,(box.width-8)*(1-game->dash_cooldown/1.15f),3,SKYBLUE);
+        for (uint32 item=0; i==1 && item<TONIC; item++) upgrade |= can_forge(game->run,item);
+        if (upgrade) DrawRectangleRoundedLinesEx(box,.18f,4,2,GOLD);
+        mrui_draw_centered_text(i==0 ? WEAPON_NAMES[game->run->weapon] : "Forge",box.x+box.width*.5f,box.y+box.height*.5f,12,upgrade ? GOLD : WHITE);
     }
     for (int i=0; i<VIEW_BUTTONS; i++)
     {
@@ -3899,10 +4042,13 @@ static void touch_controls_draw(const GameState *game, const GameConfig *config,
         DrawRectangleRounded(box,.18f,4,pressed ? color_make(50,76,96,245) : color_make(14,24,44,215));
         mrui_draw_centered_text(network_active(game) ? "Chat" : "Sign",box.x+box.width*.5f,box.y+box.height*.5f,12,WHITE);
     }
-    /* place: a block with a plus */
-    item_icon_draw(game, HOTBAR_ITEMS[game->run->hotbar_index], layout.place.x - r * 0.9f, layout.place.y - r * 0.9f, r * 1.8f, game->run->touch_place ? 1.0f : 0.45f);
-    mrui_draw_centered_text(game->run->touch_place ? "PLACING" : "PLACE", layout.place.x, layout.place.y + layout.place_radius + 9.0f * layout.scale,
-                            10, game->run->touch_place ? GOLD : WHITE);
+    /* build: the block AIM lays while this is lit */
+    int building = game->run->touch_place;
+    uint32 stock = game->run->inventory[HOTBAR_ITEMS[game->run->hotbar_index]];
+    item_icon_draw(game, HOTBAR_ITEMS[game->run->hotbar_index], layout.place.x - r * 0.9f, layout.place.y - r * 0.9f, r * 1.8f, building ? 1.0f : 0.45f);
+    if (building) mrui_draw_centered_text(TextFormat("%u",stock), layout.place.x + r, layout.place.y + r, 12, stock ? WHITE : TARGET_RED);
+    mrui_draw_centered_text(building ? "BUILDING" : "BUILD", layout.place.x, layout.place.y + layout.small_radius + 9.0f * layout.scale,
+                            10, building ? GOLD : WHITE);
 
     const char *motion = (game->touch_held & TB_RISE) ? "JUMP" :
         fabsf(move.x)>.85f ? "RUN" : move.x!=0 ? "WALK" : "MOVE";
@@ -3911,6 +4057,11 @@ static void touch_controls_draw(const GameState *game, const GameConfig *config,
     const char *label = mining ? "MINE" : "AIM";
     if (fighting) label = game->stick_weapon == BOW ? "BOW" : game->stick_weapon == PRISM ? "ROD" : "HIT";
     Color accent = fighting ? TARGET_RED : color_make(103,240,199,255);
+    if (building)
+    {
+        label = stock ? "BUILD" : "EMPTY";
+        accent = stock ? GOLD : TARGET_RED;
+    }
     touch_stick_draw(layout.mine,layout.stick_radius,direction,0,label,accent);
 }
 
@@ -4782,7 +4933,8 @@ void app_frame(AppState *state)
     float time;
     Camera2D view;
     TouchInput touch;
-    int stick_mining = 0;
+    int stick_mining = 0, stick_building = 0;
+    Vector2 build_at = vector2_make(0,0);
 
 #if !defined(__EMSCRIPTEN__)
     if (state->stream && !ms_compatible(state->stream,DELVE_SCHEMA,sizeof(NetFrame),sizeof(Command)))
@@ -5019,9 +5171,16 @@ void app_frame(AppState *state)
         uint32 slot;
         for (slot = 0; slot < HOTBAR_COUNT; slot++)
         {
-            if (touch.pressed & (TB_SLOT0 << slot)) game->run->hotbar_index = slot;
+            if (!(touch.pressed & (TB_SLOT0 << slot))) continue;
+            /* Taking a block is wanting to build with it. The same slot again puts it away. */
+            game->run->touch_place = (uint8)!(game->run->touch_place && game->run->hotbar_index == slot);
+            game->run->hotbar_index = slot;
         }
-        if (touch.pressed & TB_PLACE) game->run->touch_place = (uint8)!game->run->touch_place;
+        if (touch.pressed & TB_PLACE)
+        {
+            game->run->touch_place = (uint8)!game->run->touch_place;
+            announce(game,game->run->touch_place ? TextFormat("AIM lays %s",TILE_INFO[HOTBAR_ITEMS[game->run->hotbar_index]].name) : "AIM digs and fights");
+        }
         if (touch.any_new_touch && game->run->mode == GM_DEAD && game->mode_time >= DEAD_PAUSE) run_start(game, &config);
     }
 
@@ -5038,6 +5197,13 @@ void app_frame(AppState *state)
         if (touch.held & TB_MOVE) input.move_x = touch.move.x;
         if (touch.pressed & (TB_JUMP | TB_RISE)) input.jump_pressed = 1;
         if (touch.held & (TB_JUMP | TB_RISE)) input.jump_held = 1;
+        /* Building down while jump stays held climbs: no need to push again for every hop. */
+        if ((touch.held & (TB_JUMP | TB_RISE)) && (touch.held & TB_MINE) && game->run->touch_place &&
+            build_straight_down(touch.dig) && game->player->on_ground)
+        {
+            uint8 item = HOTBAR_ITEMS[game->run->hotbar_index];
+            if (TILE_INFO[item].solid && game->run->inventory[item]) input.jump_pressed = 1;
+        }
     }
     if (!state->stream && game->impact_time > 0) { game->impact_time -= dt; dt *= .3f; }
     game->notice_time -= dt;
@@ -5063,6 +5229,17 @@ void app_frame(AppState *state)
             }
             if (IsKeyDown(KEY_F)) use = NET_FIRE;
             else if (IsKeyDown(KEY_S)) use = NET_DIG_DOWN;
+            else if ((touch.held & TB_MINE) && game->run->touch_place)
+            {
+                /* The host picks the tile, from where the miner really is. */
+                Vector2 way = build_aim(game->player,touch.dig);
+                stick_clear(game);
+                stick_building = build_target(game,game->player,&config,HOTBAR_ITEMS[game->run->hotbar_index],touch.dig,&mouse_tiles);
+                build_at = mouse_tiles;
+                mouse_tiles = way;
+                use = Vector2LengthSqr(touch.dig) > 0 ? NET_BUILD : TOOL_IDLE;
+                place = 1;
+            }
             else if (touch.held & TB_MINE)
             {
                 place = 0;
@@ -5098,6 +5275,11 @@ void app_frame(AppState *state)
             else if (IsKeyDown(KEY_S))
             {
                 dig_down(game,&config,dt);
+            }
+            else if ((touch.held & TB_MINE) && r->touch_place)
+            {
+                stick_clear(game);
+                stick_building = build_update(game,&config,touch.dig,dt,&build_at);
             }
             else if (touch.held & TB_MINE)
             {
@@ -5269,8 +5451,8 @@ void app_frame(AppState *state)
     {
         Vector2 origin = player_center(game->player);
         Vector2 direction = touch.dig;
-        float distance = stick_mining ? Vector2Distance(origin,mouse_tiles)-.6f : config.reach;
-        Color tint = stick_mining ? MINT : IVORY;
+        float distance = stick_mining ? Vector2Distance(origin,mouse_tiles)-.6f : game->run->touch_place ? 2 : config.reach;
+        Color tint = stick_mining ? MINT : game->run->touch_place ? GOLD : IVORY;
         if (game->stick_enemy >= 0 && (uint32)game->stick_enemy < game->run->enemy_count)
         {
             const Enemy *foe = &game->enemies[game->stick_enemy];
@@ -5284,6 +5466,12 @@ void app_frame(AppState *state)
             Vector2 point = Vector2Scale(Vector2Add(origin,Vector2Scale(direction,d)),TILE_PIXELS);
             DrawCircleV(point,1.3f,INK);
             DrawCircleV(point,.85f,tint);
+        }
+        if (stick_building)
+        {
+            Rectangle tile = rectangle_make(floorf(build_at.x)*TILE_PIXELS,floorf(build_at.y)*TILE_PIXELS,TILE_PIXELS,TILE_PIXELS);
+            item_icon_draw(game,HOTBAR_ITEMS[game->run->hotbar_index],tile.x,tile.y,TILE_PIXELS,.45f);
+            DrawRectangleLinesEx(tile,1.6f,GOLD);
         }
         if (stick_mining)
         {

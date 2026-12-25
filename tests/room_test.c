@@ -196,7 +196,7 @@ static void test_commands(void)
         if (v & 0x200u) c.right = !c.right;
         if (v & 0x400u) c.held = !c.held;
         if (v & 0x800u) c.place = !c.place;
-        if (v & 0x1000u) c.use = (uint8)(rng_next(&rng) % (NET_BOW + 1u));
+        if (v & 0x1000u) c.use = (uint8)(rng_next(&rng) % (NET_BUILD + 1u));
         if (v & 0x2000u) c.speed = (uint8)rng_next(&rng);
         if (v & 0x4000u) c.aim = vector2_make((float)(rng_next(&rng) % 51200u) / 64.0f, (float)(rng_next(&rng) % 25600u) / 64.0f);
         if (v & 0x8000u) { c.slot = (uint8)(rng_next(&rng) % HOTBAR_COUNT); c.weapon = (uint8)(rng_next(&rng) % WEAPON_COUNT); }
@@ -359,7 +359,7 @@ static void test_command_validation_and_timeout(void)
     assert(!room_command(99, &cmd, now) && !room_command(1, &cmd, now));
     bad = cmd; bad.aim.x = NAN; assert(!room_command(0, &bad, now));
     bad = cmd; bad.aim.y = INFINITY; assert(!room_command(0, &bad, now));
-    bad = cmd; bad.use = NET_BOW + 1; assert(!room_command(0, &bad, now));
+    bad = cmd; bad.use = NET_BUILD + 1; assert(!room_command(0, &bad, now));
     bad = cmd; bad.weapon = WEAPON_COUNT; assert(!room_command(0, &bad, now));
     bad = cmd; bad.recipe = RECIPE_COUNT + 1; assert(!room_command(0, &bad, now));
     bad = cmd; bad.slot = HOTBAR_COUNT; assert(!room_command(0, &bad, now));
