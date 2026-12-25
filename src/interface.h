@@ -385,7 +385,7 @@ static void forge_draw(const GameState *game, int w, int h)
                     edge-size*3,line,size,r->inventory[recipe->ore]>=recipe->count ? IVORY : TARGET_RED);
     }
     int foot = (int)(last.y+last.height)+17;
-    static const Prompt keys[] = { { "UP", "" }, { "DOWN", "Browse" }, { "ENTER", "Forge" }, { "C", "Return" } };
+    static const Prompt keys[] = { { "UP DOWN", "Browse" }, { "ENTER", "Forge" }, { "C", "Return" } };
     if (game->notice_time>0) mrui_draw_centered_text(game->notice,w/2,foot,14,BRASS);
     else if (low) mrui_draw_centered_text(RECIPES[game->recipe].effect,w/2,foot,12,MINT);
     else if (game->touch_mode) mrui_draw_centered_text("Tap to forge",w/2,foot,12,MINT);
