@@ -101,6 +101,11 @@ def main():
             a.screenshot(path=ROOT / 'build/talk-answer.png')
 
             # A sign from the phone. Everybody sees it, also after a restart of the server.
+            # The server only remembers the place of a miner that has played for a second. Without
+            # this jump the restart puts the phone wherever the order of reconnecting says.
+            b.keyboard.down(' ')
+            b.wait_for_timeout(1500)
+            b.keyboard.up(' ')
             b.wait_for_timeout(1200)
             b.touchscreen.tap(*at)
             b.keyboard.type('Sun chest to the right')
