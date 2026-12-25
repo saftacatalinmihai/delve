@@ -158,12 +158,16 @@ static void objective_pointer_draw(const GameState *game, Camera2D view, Vector2
         DrawLineEx(tip,Vector2Add(back,Vector2Scale(side,k*9)),pass?3:7,pass?tint:INK);
 }
 
+#define BANNER_TIME 3.2f
+
 static void floor_banner_draw(const GameState *game, int w, int h)
 {
     float t = game->floor_time;
-    if (t >= 3.2f || game->run->mode != GM_PLAYING) return;
-    float alpha = mrui_clampf(fminf(t*3,(3.2f-t)*1.6f),0,1);
+    if (t >= BANNER_TIME || game->run->mode != GM_PLAYING) return;
+    float alpha = mrui_clampf(fminf(t*3,(BANNER_TIME-t)*1.6f),0,1);
     int size = w<540 ? 20 : 30, cy = h*32/100;
+    /* Small touch screens have buttons up there: use the ground below the miner. */
+    if (game->touch_mode && (w<500 ? h<760 : w<680 && h<420)) cy = h*62/100;
     const char *name = FLOOR_NAMES[(game->run->floor-1)%ARRAY_COUNT(FLOOR_NAMES)];
     int half = MeasureText(name,size)/2+50;
     DrawRectangleGradientH(w/2-half*2,cy-36,half*2,72,ColorAlpha(INK,0),ColorAlpha(INK,alpha*.75f));
@@ -187,6 +191,7 @@ static const Prompt TOUCH_NOTES[] = {
     { "AIM", "Dig, strike, open chests" },  { "HEAL", "Drink a tonic, mend 5" },
     { "PLACE", "Then tap where to build" }, { "DASH", "Slip through danger" },
     { "SLOTS", "Pick a block to place" },   { "FORGE", "Buy gear with ore, gold" },
+    { "MAP", "See where you have been" },   { "MUTE", "Sound on or off" },
 };
 
 static void notes_draw(const GameState *game, int w, int h)
@@ -460,7 +465,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     Vector2 goal = objective_at(game), delta = Vector2Subtract(goal,player_center(p));
     int low = health_is_low(game,config), modal = game->forge_open || r->show_help || r->mode==GM_DEAD;
     int distance = (int)Vector2Length(delta);
-    int width = compact ? 172 : 256;
+    int width = w<340 ? 156 : compact ? 172 : 256;
     int side = compact ? 8 : 18, bar = width-24, x = side+12;
     int beat = low && sinf(time*8)>0;
     if (low) low_health_draw(w,h,time);
@@ -485,7 +490,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
         DrawText(TextFormat("%u GOLD",r->gold),x,y+11,12,BRASS);
         aligned(TextFormat("%u KILLS    %dm",r->kills,depth>0?depth:0),x+bar,y+11,12,SLATE);
     }
-    width = tiny?146:compact?212:270;
+    width = w<340?138:tiny?146:compact?212:270;
     x = w-width-side;
     plaque(x,side,width,compact?60:83,BORDER);
     y = side+10;
@@ -495,7 +500,8 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     DrawText(r->seals<3 ? "SEALS" : r->seals==3 ? "WARDEN" : "GATE OPEN",x+11,y,label,BRASS);
     if (r->seals<3) for (int i=0;i<3;i++)
     {
-        int jx = x+11+MeasureText("SEALS",label)+label+i*(label+3), jy = y+label/2;
+        /* Beside the word, or beside the floor number where the distance needs the room. */
+        int jx = tiny ? x+width-17-(2-i)*13 : x+11+MeasureText("SEALS",label)+label+i*(label+3), jy = y+label/2-(tiny?19:0);
         jewel(jx,jy,label*2/3+2,BORDER);
         jewel(jx,jy,label*2/3-1,i<(int)r->seals ? BRASS : color_make(30,41,66,255));
     }
@@ -506,7 +512,14 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     DrawLineEx(Vector2Subtract(center,Vector2Scale(dir,8)),tip,2,MINT);
     for(int k=-1;k<=1;k+=2) DrawLineEx(tip,Vector2Add(center,Vector2Scale(normal,k*6)),2,MINT);
     if (!compact) DrawText(game->touch_mode && r->seals<3 ? "Drag AIM toward the chest" : r->seals==0 ? "Hold LMB on the sun chest" : r->seals<3 ? "Follow the arrow   /   S to dig" : r->seals==3 ? "Dodge the fire, strike the eye" : "Step into the violet gate",x+11,y+23,12,SLATE);
-    if (game->show_map) minimap_draw(game,w,time);
+    if (game->show_map)
+    {
+        /* Under the objective, and under what else fills the narrow screens' right side. */
+        int top = side+(compact?60:83)+12;
+        if (game->touch_mode && w<680) top = w<500 ? 184 : 130;
+        else if (w<540) top = 115;      /* the Warden's health */
+        minimap_draw(game,w,top,time);
+    }
     if (!game->touch_mode)
     {
         DrawRectangleGradientV(0,h-140,w,140,color_make(9,12,24,0),color_make(9,12,24,242));
@@ -523,7 +536,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
             for(int i=0;i<TONIC;i++) ready |= can_forge(r,i);
             plaque(w-side-222,h-86,222,58,ready ? BRASS : BORDER);
             DrawText(ready?"Forge upgrade":"Field forge",keycap("C",w-side-210,h-76,14,IVORY),h-77,16,ready?BRASS:IVORY);
-            DrawText(TextFormat("Cu %u    Fe %u    Prism %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],r->inventory[TK_CRYSTAL]),w-side-210,h-52,14,IVORY);
+            DrawText(TextFormat("Cu %u  Fe %u  Crystal %u",r->inventory[TK_COPPER],r->inventory[TK_IRON],r->inventory[TK_CRYSTAL]),w-side-210,h-52,14,IVORY);
         }
         else if (!tiny) DrawText(TextFormat("Q  %s    E  x%u",WEAPON_NAMES[r->weapon],r->tonics),10,h-62,12,IVORY);
         /* Teach the controls at first, then leave the view clear. */
@@ -551,10 +564,10 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     if (game->touch_mode)
     {
         touch_controls_draw(game,config,w,h,direction,move,mining);
-        if (r->run_time < 7 && !r->seals && !r->kills && !game->forge_open &&
-            game->notice_time<=0 && !game->touch_held && (w>=720 || h>=600) && r->mode==GM_PLAYING)
+        if (r->run_time < 10 && !r->seals && !r->kills && !game->forge_open &&
+            game->notice_time<=0 && !game->touch_held && game->floor_time>=BANNER_TIME && (w>=720 || (h>=600 && !game->show_map)) && r->mode==GM_PLAYING)
         {
-            int cy = w>=720 && (compact || w>=850) ? 37 : 212;
+            int cy = w>=720 && (compact || w>=850) ? 37 : w<500 ? 262 : 212;
             plaque(w/2-130,cy-13,260,26,BORDER);
             mrui_draw_centered_text("Push up to jump   /   AIM to dig or fight",w/2,cy,12,IVORY);
         }
@@ -564,24 +577,27 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
         for(uint32 i=0;i<r->enemy_count;i++) if (game->enemies[i].kind==EK_WARDEN)
         {
             /* Below the buttons on a portrait phone, never over them. */
-            int cy = game->touch_mode && w<500 ? 215 : game->touch_mode && w<680 ? 142 : compact ? 83 : 42;
+            int cy = game->touch_mode && w<500 ? 286 : game->touch_mode && w<680 ? 160 : compact ? 83 : 42;
+            int cx = game->show_map && w>=500 && w<680 ? (int)fminf(w/2,w-277) : w/2;
             int health = game->enemies[i].health, limit = warden_health(r), enraged = health < limit/2;
-            plaque(w/2-117,cy-17,234,37,enraged ? TARGET_RED : BORDER);
-            mrui_draw_centered_text(enraged ? "HOLLOW WARDEN   ENRAGED" : "HOLLOW WARDEN",w/2,cy-4,14,IVORY);
-            DrawRectangle(w/2-106,cy+7,212,5,BORDER);
-            DrawRectangle(w/2-106,cy+7,212*health/limit,5,enraged ? TARGET_RED : VIOLET);
-            DrawRectangle(w/2,cy+6,1,7,IVORY);
+            plaque(cx-117,cy-17,234,37,enraged ? TARGET_RED : BORDER);
+            mrui_draw_centered_text(enraged ? "HOLLOW WARDEN   ENRAGED" : "HOLLOW WARDEN",cx,cy-4,14,IVORY);
+            DrawRectangle(cx-106,cy+7,212,5,BORDER);
+            DrawRectangle(cx-106,cy+7,212*health/limit,5,enraged ? TARGET_RED : VIOLET);
+            DrawRectangle(cx,cy+6,1,7,IVORY);
         }
     }
     if (!modal)
     {
         floor_banner_draw(game,w,h);
-        gains_draw(game,side,!game->touch_mode ? (compact?96:132) : w<500 ? 245 : w<680 ? 168 : compact ? 96 : 132,compact?3:4);
+        /* Clear of the party's size and, on touch screens, the small view buttons. */
+        int beside = game->touch_mode && compact && w>=680;
+        gains_draw(game,beside?160:game->touch_mode && w>=500 && w<680 && h<420?85:side,!game->touch_mode ? (compact?96:132) : w<500 ? (h<700 ? 245 : 310) : w<680 ? 145 : beside ? 108 : 180,compact?3:4);
     }
     if (!game->forge_open && game->notice_time>0 && r->mode==GM_PLAYING)
     {
         int size = compact?12:16, length = MeasureText(game->notice,size);
-        int cy = game->touch_mode && w>=680 && length+36 < w-440 && (compact || r->seals!=3) ? 37 : h*7/10;
+        int cy = game->touch_mode && w>=680 && length+36 < w-440 && (compact || r->seals!=3) ? 37 : game->touch_mode && w<500 && h<700 ? h*62/100 : h*7/10;
         plaque(w/2-length/2-12,cy-15,length+24,31,BRASS);
         mrui_draw_centered_text(game->notice,w/2,cy,size,IVORY);
     }
