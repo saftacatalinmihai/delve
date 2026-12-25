@@ -2768,6 +2768,36 @@ static Texture2D art_texture_from_pixels(Color *pixels, int32 width, int32 heigh
     return texture;
 }
 
+/* raylib's built-in font draws a capital X that reads as an H at our sizes ("X Dash", "XP").
+   Redraw that one glyph in the font's texture; its width, and so every layout, stays the same. */
+static void font_x_redraw(void)
+{
+    static const char ROWS[10][7] = {
+        "......",
+        "#....#",
+        ".#..#.",
+        "..##..",
+        "..##..",
+        "..##..",
+        ".#..#.",
+        "#....#",
+        "......",
+        "......",
+    };
+    uint8 pixels[10*6*2];      /* gray, alpha */
+    Font font = GetFontDefault();
+    Rectangle at;
+    if (font.texture.id == 0u || font.texture.format != PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) return;
+    at = font.recs[GetGlyphIndex(font,'X')];
+    if (at.width != 6 || at.height != 10) return;      /* another raylib, another font */
+    for (int i=0; i<10*6; i++)
+    {
+        pixels[i*2] = 255;
+        pixels[i*2+1] = ROWS[i/6][i%6] == '#' ? 255 : 0;
+    }
+    UpdateTextureRec(font.texture,at,pixels);
+}
+
 static void art_release(GameState *game)
 {
     if (!game->art_ready) return;
@@ -2859,6 +2889,7 @@ static void art_bake(GameState *game)
     for (x = 0; x < WORLD_WIDTH * WORLD_HEIGHT; x++) game->minimap_pixels[x] = BLANK;
     game->minimap_texture = art_texture_from_pixels(game->minimap_pixels, WORLD_WIDTH, WORLD_HEIGHT, TEXTURE_FILTER_POINT);
     game->minimap_timer = 0.0f;
+    font_x_redraw();
     game->art_ready = 1;
 }
 
