@@ -41,6 +41,23 @@ typedef struct {
 
 typedef char net_frame_fits[sizeof(NetFrame) <= MS_FRAME_MAX ? 1 : -1];
 
+/* What a guest shows of enemies, loot and shots. Browsers get 20 updates a second:
+   each thing glides from where it was last drawn to where the newest one has it. */
+enum { GLIDE_ENEMY, GLIDE_PICKUP, GLIDE_BOLT, GLIDE_KINDS };
+#ifndef GLIDE_SECONDS
+#if defined(__EMSCRIPTEN__)
+#define GLIDE_SECONDS 0.06f         /* a little longer than an update takes, so that a late one stops nothing */
+#else
+#define GLIDE_SECONDS NET_DT        /* a native host sends every tick */
+#endif
+#endif
+#define GLIDE_MAX PICKUP_MAX        /* the largest of the three */
+typedef struct {
+    uint32 count;
+    Vector2 from[GLIDE_MAX], to[GLIDE_MAX];     /* to is also the real place while network_show has it covered */
+    uint8 kind[GLIDE_MAX];
+} Glide;
+
 typedef struct {
     MsStream *stream;
     NetFrame frame;
@@ -50,9 +67,13 @@ typedef struct {
     MotionInput motion[DELVE_PLAYERS];  /* the buttons each guest moved with in the last host step */
     Command inputs[INPUT_HISTORY];
     uint32 sequence, jump, applied, local, count;
-    float accumulator, blend;
+    float accumulator, blend, glide;
+    Vector2 correction;                 /* guest: from where the own miner is to where it is drawn */
+    Vector2 covered;                    /* where it is, while network_show has moved it */
+    Glide shown[GLIDE_KINDS];
     int jump_pressed, dedicated;
     uint32 action_tick;
+    uint32 dash_tick;                   /* guest: a dash shown here that the host has not confirmed, or 0 */
     uint8 pending_actions, pending_recipe, actions, recipe;
     uint8 use, place;                   /* a press and where it was, until a tick has used them */
     Vector2 use_aim;
