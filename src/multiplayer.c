@@ -283,8 +283,96 @@ static void network_predict(GameState *game, const GameConfig *config, Command c
 {
     if (!config->predict_moves) return;
     game->predicting = 1;
+    /* The host takes a dash once, on the tick that asked for it. */
+    if (cmd.action_tick == cmd.sequence && (cmd.actions & ACT_DASH))
+        dash(game,(float)!!cmd.right - (float)!!cmd.left);
     player_update(game,game->player,config,command_movement(cmd,cmd.sequence-1),NET_DT);
     game->predicting = 0;
+}
+
+static float *glide_place(GameState *game, uint32 kind, uint32 i)
+{
+    return kind == GLIDE_ENEMY ? &game->enemies[i].x : kind == GLIDE_PICKUP ? &game->pickups[i].x : &game->bolts[i].at.x;
+}
+
+/* A new update has arrived. The arrays have no names in them, and removing one
+   moves the last into its place: whoever is nearest is the same one. Something
+   new, or something that jumped, starts where it is. */
+static void network_glide(GameState *game, int reset)
+{
+    static const float reach[GLIDE_KINDS] = { 2, 3, 4 };     /* tiles; an arrow flies 1.6 between updates */
+    static Vector2 from[GLIDE_MAX];
+    uint32 kind, i, j;
+    for (kind = 0; kind < GLIDE_KINDS; kind++)
+    {
+        Glide *g = &game->net.shown[kind];
+        uint8 taken[GLIDE_MAX] = {0};
+        uint32 count = kind == GLIDE_ENEMY ? game->run->enemy_count : kind == GLIDE_PICKUP ? game->run->pickup_count : game->bolt_count;
+        if (reset) g->count = 0;
+        for (i = 0; i < count; i++)
+        {
+            const float *place = glide_place(game,kind,i);
+            Vector2 at = vector2_make(place[0],place[1]);
+            uint8 type = kind == GLIDE_ENEMY ? game->enemies[i].kind : kind == GLIDE_PICKUP ? game->pickups[i].item : game->bolts[i].kind;
+            uint32 found = g->count;
+            float best = reach[kind];
+            for (j = 0; j < g->count; j++)
+            {
+                float distance;
+                if (taken[j] || g->kind[j] != type) continue;
+                distance = Vector2Distance(g->to[j],at);
+                if (distance < best) { best = distance; found = j; }
+            }
+            from[i] = at;
+            if (found == g->count) continue;
+            taken[found] = 1;
+            from[i] = Vector2Lerp(g->from[found],g->to[found],game->net.glide);
+        }
+        memcpy(g->from,from,count*sizeof from[0]);
+        for (i = 0; i < count; i++)
+        {
+            const float *place = glide_place(game,kind,i);
+            g->to[i] = vector2_make(place[0],place[1]);
+            g->kind[i] = kind == GLIDE_ENEMY ? game->enemies[i].kind : kind == GLIDE_PICKUP ? game->pickups[i].item : game->bolts[i].kind;
+        }
+        g->count = count;
+    }
+    game->net.glide = 0;
+}
+
+/* Between these two everything stands where a guest should see it. Only drawing
+   belongs there: aiming and prediction need the real places. */
+static void network_show(GameState *game, const GameConfig *config)
+{
+    Multiplayer *net = &game->net;
+    uint32 kind, i;
+    net->covered = vector2_make(game->player->x,game->player->y);
+    if (!config->smooth_guests) return;
+    game->player->x += net->correction.x;
+    game->player->y += net->correction.y;
+    for (kind = 0; kind < GLIDE_KINDS; kind++)
+        for (i = 0; i < net->shown[kind].count; i++)
+        {
+            Vector2 at = Vector2Lerp(net->shown[kind].from[i],net->shown[kind].to[i],net->glide);
+            float *place = glide_place(game,kind,i);
+            place[0] = at.x;
+            place[1] = at.y;
+        }
+}
+
+static void network_hide(GameState *game)
+{
+    Multiplayer *net = &game->net;
+    uint32 kind, i;
+    game->player->x = net->covered.x;
+    game->player->y = net->covered.y;
+    for (kind = 0; kind < GLIDE_KINDS; kind++)
+        for (i = 0; i < net->shown[kind].count; i++)
+        {
+            float *place = glide_place(game,kind,i);
+            place[0] = net->shown[kind].to[i].x;
+            place[1] = net->shown[kind].to[i].y;
+        }
 }
 
 static int network_receive(GameState *game, GameConfig *config)
@@ -294,7 +382,8 @@ static int network_receive(GameState *game, GameConfig *config)
     const NetFrame *f = ms_latest(net->stream);
     const Guest *self;
     RunState *r = game->run;
-    uint32 i;
+    Vector2 drawn;
+    uint32 i, first;
     int reset;
     if (!f || !stats.slot)
     {
@@ -302,7 +391,7 @@ static int network_receive(GameState *game, GameConfig *config)
         net->jump_pressed = 0;
         net->use = net->place = 0;
         net->pending_actions = net->pending_recipe = 0;
-        net->action_tick = 0;
+        net->action_tick = net->dash_tick = 0;
         net->say_tick = net->pending_say = 0;
         net->accumulator = 0;
         return 0;
@@ -371,6 +460,7 @@ static int network_receive(GameState *game, GameConfig *config)
     memcpy(r->inventory,f->inventory,sizeof f->inventory);
     memcpy(game->enemies,f->enemies,f->enemy_count*sizeof(Enemy));
     memcpy(game->pickups,f->pickups,f->pickup_count*sizeof(Pickup));
+    network_glide(game,reset);
     memcpy(game->surface_y,f->surface_y,sizeof f->surface_y);
     memcpy(game->tiles,f->tiles,sizeof f->tiles);
     if (reset)
@@ -384,10 +474,19 @@ static int network_receive(GameState *game, GameConfig *config)
     if (!reset && self->body.attack_cooldown > game->player->attack_cooldown)
         sound_play(&game->sound,self->slash_time > 0 ? FX_SLASH : r->weapon == PRISM ? FX_MAGIC : FX_BOW);
     else if (!reset && self->body.swing_timer > game->player->swing_timer) sound_play(&game->sound,FX_MINE);
+    drawn = Vector2Add(vector2_make(game->player->x,game->player->y),net->correction);
     *game->player = self->body;
-    if (!reset && self->processed <= net->sequence && net->sequence-self->processed < INPUT_HISTORY)
-        for (i = self->processed; i < net->sequence; i++)
+    first = self->processed;
+    /* While a command is late the host repeats the one before it and counts on,
+       past a dash it has not heard of yet. That dash is still to come: keep it. */
+    if (reset || self->dash_cooldown > 0.5f || net->sequence-net->dash_tick > 30) net->dash_tick = 0;
+    if (net->dash_tick && first >= net->dash_tick) first = net->dash_tick-1;
+    if (!reset && self->processed <= net->sequence && net->sequence-first < INPUT_HISTORY)
+        for (i = first; i < net->sequence; i++)
             network_predict(game,config,net->inputs[(i+1)%INPUT_HISTORY]);
+    /* The host is right, but the miner need not jump there: network_step wears the difference off. */
+    net->correction = Vector2Subtract(drawn,vector2_make(game->player->x,game->player->y));
+    if (reset || !config->smooth_guests || Vector2Length(net->correction) > 3) net->correction = vector2_make(0,0);     /* a respawn, not an error */
     return 1;
 }
 
@@ -404,9 +503,12 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
 #else
     net->blend = fminf(1,net->blend+dt/NET_DT);
 #endif
+    net->glide = fminf(1,net->glide+dt/GLIDE_SECONDS);
+    net->correction = Vector2Scale(net->correction,expf(-15*dt));
     while (net->accumulator >= NET_DT)
     {
         Command cmd = {0};
+        float cooldown;
         net->accumulator -= NET_DT;
         cmd.sequence = ++net->sequence;
         if (net->jump_pressed) net->jump = cmd.sequence;
@@ -448,7 +550,9 @@ static void network_step(GameState *game, const GameConfig *config, PlayerInput 
         {
             net->inputs[cmd.sequence%INPUT_HISTORY] = cmd;
             ms_send(net->stream,&cmd);
+            cooldown = game->dash_cooldown;
             network_predict(game,config,cmd);
+            if (game->dash_cooldown > cooldown) net->dash_tick = cmd.sequence;
         }
 #if !defined(__EMSCRIPTEN__)
         else network_host_tick(game,config,cmd);

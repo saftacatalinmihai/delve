@@ -301,7 +301,7 @@ static const ConfigField CONFIG_FIELDS[] = {
     { "camera_zoom",       CONFIG_REAL32,  CONFIG_AT(camera_zoom),       { 2.0f },               1.0f,   5.0f, "Camera zoom (mouse wheel)" },
     { "show_debug",        CONFIG_BOOLEAN, CONFIG_AT(show_debug),        { 0.0f },               0.0f,   1.0f, "Boxes, jump arc, light region" },
     { "predict_moves", CONFIG_BOOLEAN, CONFIG_AT(predict_moves), { 1 }, 0, 1, "Predict local movement while connected to a host" },
-    { "smooth_guests", CONFIG_BOOLEAN, CONFIG_AT(smooth_guests), { 1 }, 0, 1, "Interpolate other players on a guest" },
+    { "smooth_guests", CONFIG_BOOLEAN, CONFIG_AT(smooth_guests), { 1 }, 0, 1, "Smooth what the host moves on a guest" },
     { "player_tags", CONFIG_BOOLEAN, CONFIG_AT(player_tags), { 1 }, 0, 1, "Show player numbers above other miners" },
     { "show_chat", CONFIG_BOOLEAN, CONFIG_AT(show_chat), { 1 }, 0, 1, "Show what players say" },
     { "music_volume",      CONFIG_REAL32,  CONFIG_AT(music_volume),      { 0.63f },              0.0f,   1.0f, "Score volume" },
@@ -1487,7 +1487,7 @@ static void dash(GameState *game, float direction)
     if (!motion_dash(&m, direction)) return;
     motion_store(game, p, &m);
     p->invulnerable_timer = fmaxf(.24f, p->invulnerable_timer);
-    sound_play(&game->sound, FX_DASH);
+    if (!game->predicting) sound_play(&game->sound, FX_DASH);
 }
 
 static void player_update(GameState *game, Player *player, const GameConfig *config, PlayerInput input, float dt)
@@ -5096,7 +5096,7 @@ void app_frame(AppState *state)
     game->camera.offset = vector2_make((float)screen_width * 0.5f, (float)screen_height * 0.5f);
     game->camera.zoom = config.camera_zoom * mrui_clampf(fminf((float)screen_width, (float)screen_height) / 600.0f, 0.5f, 1.0f);
     {
-        Vector2 target = Vector2Scale(player_center(game->player), TILE_PIXELS);
+        Vector2 target = Vector2Scale(Vector2Add(player_center(game->player), game->net.correction), TILE_PIXELS);
         float follow = 1.0f - expf(-10.0f * dt);
         float half_width = (float)screen_width * 0.5f / game->camera.zoom, half_height = (float)screen_height * 0.5f / game->camera.zoom;
         game->camera.target.x += (target.x - game->camera.target.x) * follow;
@@ -5258,6 +5258,7 @@ void app_frame(AppState *state)
         }
         if (paused) input = (PlayerInput){0};
         network_step(game,&config,input,mouse_tiles,use,place,fminf(GetFrameTime(),0.1f));
+        if (state->server) network_show(game,&config);      /* until this frame is drawn */
     }
     else if (!paused && game->run->mode == GM_PLAYING)
     {
@@ -5538,6 +5539,7 @@ void app_frame(AppState *state)
         mrui_update_and_draw(&state->config, &state->ui, config_create_default, app_hit_test, game,
                              APP_GROUPS, ARRAY_COUNT(APP_GROUPS), screen_width, screen_height);
 
+    if (state->server) network_hide(game);
     EndDrawing();
 }
 
