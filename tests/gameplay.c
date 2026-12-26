@@ -288,6 +288,83 @@ int main(void)
     p->attack_cooldown=0;
     stick_update(g,&cfg,vector2_make(-1,0),.03f,&target);
     assert(g->stick_enemy==-1 && !p->attack_cooldown);
+    /* ---- building with the stick: the miner's body picks the tile ---- */
+    {
+        const float dt = 1/60.0f;
+        const Vector2 below={0,1}, above={0,-1}, east={1,0}, down_east=Vector2Normalize(vector2_make(1,1)), up_east=Vector2Normalize(vector2_make(1,-1));
+        PlayerInput still={0}, run_east={1,0,0};
+        Vector2 at;
+        run_start(g,&cfg);
+        r->enemy_count=0; r->gear=0;
+        r->hotbar_index=2;                      /* stone */
+        #define ROOM() do { for (int j=70;j<=101;j++) for (int i=90;i<=130;i++) world_tile_set(g,i,j,j<100?TK_AIR:TK_DIRT); \
+                            r->inventory[TK_STONE]=30; p->x=100.1f; p->y=100-p->height-.001f; p->vx=p->vy=0; p->on_ground=1; p->swing_timer=0; } while (0)
+        /* Standing still there is no room under the feet. Climbing takes only jump and down. */
+        ROOM();
+        assert(!build_update(g,&cfg,below,dt,&at) && r->inventory[TK_STONE]==30);
+        for (int frame=0;frame<240;frame++)
+        {
+            PlayerInput hop={0,p->on_ground,1};
+            player_update(g,p,&cfg,hop,dt);
+            build_update(g,&cfg,below,dt,&at);
+            assert(!world_box_overlaps_solid(g,p->x,p->y,p->width,p->height));
+        }
+        int high=0;
+        while (world_tile_get(g,100,99-high)==TK_STONE) high++;
+        assert(high>=12 && r->inventory[TK_STONE]==30u-high);       /* one straight column, nothing beside it */
+        /* A floor under a running miner, and no wall in the way. */
+        ROOM();
+        for (int j=100;j<=101;j++) for (int i=102;i<=130;i++) world_tile_set(g,i,j,TK_AIR);
+        p->vx=5;
+        for (int frame=0;frame<120;frame++)
+        {
+            player_update(g,p,&cfg,run_east,dt);
+            build_update(g,&cfg,frame%2 ? east : down_east,dt,&at);
+        }
+        assert(p->x>115 && p->on_ground && fabsf(p->y+p->height-100)<.01f);
+        assert(world_tile_get(g,(int)p->x+1,99)==TK_AIR);
+        /* The same thumb on solid ground digs in nothing and lays nothing. */
+        ROOM();
+        build_update(g,&cfg,down_east,dt,&at);
+        assert(r->inventory[TK_STONE]==30);
+        /* A stair while walking. */
+        ROOM();
+        for (int frame=0;frame<90;frame++)
+        {
+            player_update(g,p,&cfg,run_east,dt);
+            build_update(g,&cfg,up_east,dt,&at);
+        }
+        assert(p->y+p->height<95);
+        /* Standing: one tap is one block, holding makes a wall three high. */
+        ROOM();
+        build_update(g,&cfg,east,dt,&at);
+        assert(world_tile_get(g,101,99)==TK_STONE && r->inventory[TK_STONE]==29);
+        build_update(g,&cfg,east,dt,&at);
+        assert(r->inventory[TK_STONE]==29);
+        for (int frame=0;frame<90;frame++) { player_update(g,p,&cfg,still,dt); build_update(g,&cfg,east,dt,&at); }
+        assert(r->inventory[TK_STONE]==27 && world_tile_get(g,101,97)==TK_STONE);
+        build_update(g,&cfg,above,dt,&at);
+        assert(world_tile_get(g,100,97)==TK_STONE);     /* the wall carries a roof */
+        /* Torches keep a distance. */
+        ROOM();
+        r->hotbar_index=0; r->inventory[TK_TORCH]=10;
+        for (int frame=0;frame<90;frame++) { player_update(g,p,&cfg,run_east,dt); build_update(g,&cfg,east,dt,&at); }
+        assert(r->inventory[TK_TORCH]<=8 && r->inventory[TK_TORCH]>=6);
+        #undef ROOM
+        /* Over the wire the direction survives, also at the edge of the world. */
+        p->x=1; p->y=20;
+        Vector2 far=build_aim(p,Vector2Normalize(vector2_make(-1,1)));
+        assert(far.x>=0 && far.y>20 && far.y<WORLD_HEIGHT);
+        far=Vector2Normalize(Vector2Subtract(far,player_center(p)));
+        assert(fabsf(far.x+.7071f)<.01f && fabsf(far.y-.7071f)<.01f);
+        /* Two quick pushes dash. One, a slow pair, or one to each side do not. */
+        g->flick_time=0; g->stick_side=0;
+        assert(!dash_flick(g,1,dt) && !dash_flick(g,1,dt) && !dash_flick(g,0,dt) && dash_flick(g,1,dt));
+        assert(!dash_flick(g,0,dt) && !dash_flick(g,1,dt) && !dash_flick(g,0,dt) && !dash_flick(g,-1,dt));
+        for (int frame=0;frame<30;frame++) assert(!dash_flick(g,0,dt));
+        assert(!dash_flick(g,-1,dt));
+        assert(!dash_flick(g,-.6f,dt) && !dash_flick(g,-1,dt));     /* it never came back to the middle */
+    }
     /* The HUD reports loot by comparing counts: not the starting kit, not twice, and not across a restart. */
     g->title=0; g->notice_time=0;
     run_start(g,&cfg);

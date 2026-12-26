@@ -88,10 +88,28 @@ static MotionInput network_move(GameState *game, const GameConfig *config, Comma
     return buttons;
 }
 
+/* A direction to build in, as the point the wire carries. Far off, so that it hardly turns
+   while the miner moves on under way, but inside the world: the host drops anything else. */
+static Vector2 build_aim(const Player *player, Vector2 direction)
+{
+    Vector2 from = player_center(player);
+    float length = 40;
+    if (direction.x > 0) length = fminf(length,(WORLD_WIDTH-1-from.x)/direction.x);
+    if (direction.x < 0) length = fminf(length,(1-from.x)/direction.x);
+    if (direction.y > 0) length = fminf(length,(WORLD_HEIGHT-1-from.y)/direction.y);
+    if (direction.y < 0) length = fminf(length,(1-from.y)/direction.y);
+    return Vector2Add(from,Vector2Scale(direction,fmaxf(length,0)));
+}
+
 /* The same authoritative tool and combat code runs for every miner. */
 static void network_work(GameState *game, const GameConfig *config, Command cmd)
 {
     if (cmd.use == NET_DIG_DOWN) dig_down(game,config,NET_DT);
+    else if (cmd.use == NET_BUILD)
+    {
+        Vector2 tile;
+        build_update(game,config,Vector2Normalize(Vector2Subtract(cmd.aim,player_center(game->player))),NET_DT,&tile);
+    }
     else if (cmd.use == NET_FIRE || cmd.use == NET_BOW)
     {
         Vector2 v = Vector2Subtract(cmd.aim,player_center(game->player));

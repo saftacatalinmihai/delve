@@ -1430,7 +1430,7 @@ int room_command(unsigned i, const Command *command, double now)
     RoomSession *s;
     Command cmd = *command;
     if (!started || i >= guest_limit || (!sessions[i].session_id && !sessions[i].peer)) return 0;
-    if (!isfinite(cmd.aim.x) || !isfinite(cmd.aim.y) || cmd.use > NET_BOW || cmd.weapon >= WEAPON_COUNT ||
+    if (!isfinite(cmd.aim.x) || !isfinite(cmd.aim.y) || cmd.use > NET_BUILD || cmd.weapon >= WEAPON_COUNT ||
         cmd.recipe > RECIPE_COUNT || cmd.slot >= HOTBAR_COUNT || cmd.actions > 3 || cmd.say_kind > TALK_SIGN || cmd.say_tick > cmd.sequence || cmd.jump > cmd.sequence ||
         cmd.action_tick > cmd.sequence || (sessions[i].has_input && cmd.sequence < room_command_latest(&sessions[i])->sequence)) return 0;
     s = &sessions[i];

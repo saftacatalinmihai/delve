@@ -1,5 +1,5 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
-#define DELVE_SCHEMA 0x444c5605u
+#define DELVE_SCHEMA 0x444c5606u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 
@@ -67,4 +67,4 @@ typedef struct {
 } Multiplayer;
 
 enum { ACT_DASH=1, ACT_DRINK=2 };
-enum { NET_FIRE=3, NET_DIG_DOWN=4, NET_BOW=5 };
+enum { NET_FIRE=3, NET_DIG_DOWN=4, NET_BOW=5, NET_BUILD=6 };   /* at most 7: three bits in wire.h */
