@@ -384,6 +384,122 @@ int main(void)
     assert(strstr(g->notice,"Copper drill") && g->notice_time>0);
     g->notice_time=0; feedback_update(g,.1f);
     assert(g->notice_time<=0);     /* said once */
+    /* ---- what makes a run its own: depths.h ---- */
+    {
+        uint32 met=0;
+        for (uint32 i=0;i<60;i++)
+        {
+            int32 rx,ry;
+            cfg.world_seed=(int32)(i*7919+3);
+            run_start(g,&cfg);
+            r->floor=1+i%6;
+            floor_enter(g,&cfg);
+            /* The three chests stand. */
+            for (uint32 k=0;k<3;k++)
+            {
+                Vector2 at=shrine(g,k);
+                assert(world_tile_get(g,(int32)at.x,(int32)at.y)==TK_CACHE);
+                assert(at.x>8 && at.x<WORLD_WIDTH-8 && at.y<WORLD_HEIGHT-8);
+            }
+            /* The hidden room: an altar, and no way in without a pick. */
+            assert(hidden_room_sealed(g,&rx,&ry));
+            assert(rx>8 && rx<WORLD_WIDTH-8 && ry<WORLD_HEIGHT-8);
+            for (int32 row=ry-ROOM_HIGH;row<=ry+1;row++)
+                for (int32 col=rx-ROOM_HALF_WIDTH;col<=rx+ROOM_HALF_WIDTH;col++)
+                    if (row==ry-ROOM_HIGH || row==ry+1 || abs(col-rx)==ROOM_HALF_WIDTH) assert(world_tile_is_solid(g,col,row));
+            assert(altar_relic(g,rx,ry)==HIDDEN_ROOMS[hidden_room_kind(r)].relic);
+            /* The stone in the second shrine points at it. */
+            Vector2 hall=shrine(g,1);
+            assert(world_tile_get(g,(int32)hall.x-3,(int32)hall.y)==TK_TABLET);
+            assert(strstr(carving_text(g,(int32)hall.x-3,(int32)hall.y),"paces"));
+            met|=1u<<floor_twist(r);
+            assert(r->floor>1 || floor_twist(r)==TWIST_NONE);
+        }
+        assert(met==(1u<<TWIST_COUNT)-1);
+    }
+    /* A guardian leaves three different relics. One can be taken, once. */
+    for (uint32 seed=1;seed<=15;seed++)
+    {
+        int32 at[4]; uint32 n=0, offers[3], before;
+        cfg.world_seed=(int32)seed;
+        run_start(g,&cfg);
+        for (uint32 owned=0;owned<seed%9;owned++) r->gear|=RELIC((seed*5+owned)%RELIC_COUNT);
+        before=r->gear;
+        r->seals=3;
+        warden_awaken(g);
+        enemy_kill(g,r->enemy_count-1);
+        assert(r->seals==4);
+        int32 foot=r->portal_y+2;
+        for (int32 col=(int32)p->x-20;col<(int32)p->x+20;col++)
+            if (world_tile_get(g,col,foot)==TK_ALTAR) { assert(n<3); offers[n]=altar_relic(g,col,foot); at[n++]=col; }
+        assert(n==3 && offers[0]!=offers[1] && offers[1]!=offers[2] && offers[0]!=offers[2]);
+        for (uint32 i=0;i<3;i++) assert(offers[i]<RELIC_COUNT && !(before&RELIC(offers[i])));
+        world_tile_set(g,at[1],foot,TK_AIR);
+        altar_take(g,at[1],foot);
+        assert(r->gear==(before|RELIC(offers[1])));
+        assert(world_tile_get(g,at[0],foot)==TK_AIR && world_tile_get(g,at[2],foot)==TK_AIR);
+    }
+    /* With every relic owned an altar still pays. */
+    r->gear|=RELICS_ALL;
+    assert(altar_relic(g,50,50)==RELIC_COUNT);
+    x=(int)r->gold;
+    altar_take(g,50,50);
+    assert(r->gold==(uint32)x+60);
+    /* A floor from an older save keeps its chests where they were, and gets nothing else. */
+    run_start(g,&cfg);
+    r->floor=4;
+    r->reserved[RESERVED_FORM]=0;
+    assert((int)shrine(g,1).y==g->surface_y[WORLD_WIDTH/2]+15 && (int)shrine(g,2).y==g->surface_y[WORLD_WIDTH/2]+44);
+    { int32 rx,ry; assert(!hidden_room(g,&rx,&ry) && floor_twist(r)==TWIST_NONE && floor_guardian(r)==GUARDIAN_WARDEN); }
+    /* A chain pays more, ends by itself, and is lost to a blow. The Arena stone takes the neighbours along. */
+    run_start(g,&cfg);
+    r->enemy_count=0; r->spawn_timer=1000;
+    for (int i=0;i<4;i++) enemy_add(g,EK_SLIME,p->x+6+(float)i*2,p->y,1,9);
+    r->gear=RELIC(RELIC_ARENA);
+    enemy_kill(g,0);
+    assert(r->enemy_count==3 && g->chain==1);
+    for (int i=0;i<8;i++) enemy_array_update(g,&cfg,.016f);
+    assert(r->enemy_count==0 && g->chain==4);
+    p->invulnerable_timer=0;
+    player_damage(g,p,1,p->x);
+    assert(g->chain==0);
+    enemy_add(g,EK_SLIME,p->x+20,p->y,1,9);
+    enemy_kill(g,0);
+    for (int i=0;i<300;i++) enemy_array_update(g,&cfg,.016f);
+    assert(g->chain==0);
+    /* A heisenbug comes through rock, but not while it is looked at. */
+    r->enemy_count=0; r->gear=0;
+    enemy_add(g,EK_BUG,p->x+8,p->y+4,6,0);
+    p->facing_left=0;
+    for (int i=0;i<30;i++) enemy_array_update(g,&cfg,.016f);
+    assert(fabsf(g->enemies[0].x-(p->x+8))<.01f);
+    p->facing_left=1;
+    for (int i=0;i<30;i++) enemy_array_update(g,&cfg,.016f);
+    assert(g->enemies[0].x<p->x+7.5f);
+    /* The Batch pick takes the vein, and only the vein. */
+    r->enemy_count=0;
+    r->gear=RELIC(RELIC_BATCH);
+    for (int col=40;col<50;col++) for (int row=90;row<96;row++) world_tile_set(g,col,row,TK_STONE);
+    for (int col=42;col<47;col++) world_tile_set(g,col,92,TK_COPPER);
+    world_tile_set(g,47,93,TK_GOLD);
+    world_tile_set(g,42,92,TK_AIR);
+    vein_break(g,42,92,TK_COPPER);
+    for (int col=42;col<47;col++) assert(world_tile_get(g,col,92)==TK_AIR);
+    assert(world_tile_get(g,47,93)==TK_GOLD && world_tile_get(g,43,91)==TK_STONE);
+    /* The log survives the run and pays for the next one. */
+    g->found=0;
+    for (uint32 i=0;i<LOG_PER_TONIC;i++) log_find(g,i*3);
+    assert(!log_find(g,3));
+    g->found=0;
+    log_read(g);
+    assert(log_count(g->found,0,LOG_COUNT)==LOG_PER_TONIC);
+    run_start(g,&cfg);
+    assert(r->tonics==3);
+    { char path[512]; save_path_make(path,sizeof path,SAVE_FILE,".log"); remove(path); }
+    g->found=0;
+    assert(text_has_word("It is HandMade!","handmade") && !text_has_word("hand made","handmade"));
+    cfg.world_seed=106;
+    run_start(g,&cfg);
     /* No regression test should overwrite a real player's file. */
     assert(strcmp(SAVE_FILE, "delve_echoes.marshal") != 0);
     gain_xp(g,10000);

@@ -76,12 +76,21 @@ static void feedback_update(GameState *game, float dt)
     if (game->seen_floor != r->floor)
     {
         /* A new floor or run: start counting from here. */
-        if (!game->seen_floor) memcpy(game->seen_items,r->inventory,sizeof game->seen_items);
+        if (!game->seen_floor)
+        {
+            memcpy(game->seen_items,r->inventory,sizeof game->seen_items);
+            game->seen_gear = r->gear;
+            game->seen_level = r->level;
+        }
+        game->seen_seals = r->seals;
+        game->seen_chain = game->chain;
+        game->chain_left = 0;
+        game->hollow_heard = 0;
         game->seen_floor = r->floor;
         game->floor_time = 0;
     }
     for (uint32 i=0;i<ARRAY_COUNT(game->gains);i++) game->gains[i].time -= dt;
-    for (uint32 item=0;item<TK_COUNT;item++)
+    for (uint32 item=0;item<ITEM_COUNT;item++)
     {
         uint32 now = r->inventory[item], before = game->seen_items[item];
         game->seen_items[item] = now;
@@ -98,6 +107,38 @@ static void feedback_update(GameState *game, float dt)
         game->gains[slot].count += now-before;
         game->gains[slot].time = 2.6f;
     }
+    /* A guest hears here what the host's own rules announce where they happen. */
+    if (network_active(game) && game->net.local && playing)
+    {
+        if (r->seals != game->seen_seals && r->seals && r->seals < 3) announce(game,TextFormat("SEAL %u/3    +8 gold   +3 copper",r->seals));
+        else if (r->seals != game->seen_seals && r->seals == 3)
+        {
+            const uint32 guardian = floor_guardian(r);
+            announce(game,TextFormat("%s    %s",GUARDIANS[guardian].name,GUARDIANS[guardian].advice));
+            sound_play(&game->sound,FX_BOSS);
+            game->shake = .9f;
+        }
+        else if (r->seals != game->seen_seals && r->seals == 4) announce(game,"GUARDIAN FALLEN    +40 gold    Choose one relic");
+        else if (r->level > game->seen_level) announce(game,TextFormat("LEVEL %u    +1 heart%s",r->level,r->level%2 ? "" : "   +1 damage"));
+    }
+    game->seen_seals = r->seals;
+    game->seen_level = r->level;
+    for (uint32 i=0;i<RELIC_COUNT && playing;i++)
+    {
+        if (!(r->gear & ~game->seen_gear & RELIC(i))) continue;
+        announce(game,TextFormat("%s    %s",RELICS[i].name,RELICS[i].effect));
+        game->notice_time = 5;
+    }
+    game->seen_gear = r->gear;
+    game->chain_left -= dt;
+    if (game->chain != game->seen_chain)
+    {
+        if (game->chain > game->seen_chain) game->chain_left = CHAIN_SECONDS;
+        if (game->chain > game->seen_chain && game->chain/5 > game->seen_chain/5 && game->notice_time<=0)
+            announce(game,TextFormat("CHAIN %u    A heart falls",game->chain/5*5));
+        game->seen_chain = game->chain;
+    }
+    if (playing && !game->run->show_help && !game->forge_open) log_update(game,dt);
     /* Say once per run when a piece of gear comes within reach. */
     for (uint32 i=0;i<TONIC && playing && !game->forge_open && game->notice_time<=0;i++)
     {
@@ -105,6 +146,20 @@ static void feedback_update(GameState *game, float dt)
         game->forge_told |= 1u<<i;
         announce(game,TextFormat("Ready to forge    %s",RECIPES[i].name));
     }
+}
+
+/* Over the miner's head, where the eyes are in a fight. */
+static void chain_draw(const GameState *game, Camera2D view)
+{
+    if (game->chain < 2 || game->chain_left <= 0) return;
+    Vector2 at = GetWorldToScreen2D(vector2_make((game->player->x+.4f)*TILE_PIXELS,(game->player->y-1.1f)*TILE_PIXELS),view);
+    const char *text = TextFormat("x%u",game->chain);
+    float fresh = mrui_clampf((game->chain_left-CHAIN_SECONDS+.25f)*4,0,1);
+    int size = 16+(int)(fresh*8), x = (int)at.x, y = (int)at.y-size-6;
+    Color tint = game->chain >= 10 ? TARGET_RED : game->chain >= 5 ? BRASS : IVORY;
+    text_shadow_draw(text,x-MeasureText(text,size)/2,y,size,tint);
+    DrawRectangle(x-18,y+size+2,36,4,INK);
+    DrawRectangle(x-17,y+size+3,(int)(34*game->chain_left/CHAIN_SECONDS),2,tint);
 }
 
 static void gains_draw(const GameState *game, int x, int y, int limit)
@@ -163,20 +218,30 @@ static void objective_pointer_draw(const GameState *game, Camera2D view, Vector2
 static void floor_banner_draw(const GameState *game, int w, int h)
 {
     float t = game->floor_time;
-    if (t >= BANNER_TIME || game->run->mode != GM_PLAYING) return;
-    float alpha = mrui_clampf(fminf(t*3,(BANNER_TIME-t)*1.6f),0,1);
+    uint32 twist = floor_twist(game->run);
+    float until = twist ? BANNER_TIME+2 : BANNER_TIME;      /* two lines more to read */
+    if (t >= until || game->run->mode != GM_PLAYING) return;
+    float alpha = mrui_clampf(fminf(t*3,(until-t)*1.6f),0,1);
     int size = w<540 ? 20 : 30, cy = h*32/100;
     /* Small touch screens have buttons up there: use the ground below the miner. */
     if (game->touch_mode && (w<500 ? h<760 : w<680 && h<420)) cy = h*62/100;
+    else if (twist && h<500) cy = h*23/100;     /* the lines more must not cover the miner */
     const char *name = FLOOR_NAMES[(game->run->floor-1)%ARRAY_COUNT(FLOOR_NAMES)];
-    int half = MeasureText(name,size)/2+50;
-    DrawRectangleGradientH(w/2-half*2,cy-36,half*2,72,ColorAlpha(INK,0),ColorAlpha(INK,alpha*.75f));
-    DrawRectangleGradientH(w/2,cy-36,half*2,72,ColorAlpha(INK,alpha*.75f),ColorAlpha(INK,0));
+    int half = MeasureText(name,size)/2+50, high = twist ? 116 : 72;
+    DrawRectangleGradientH(w/2-half*2,cy-36,half*2,high,ColorAlpha(INK,0),ColorAlpha(INK,alpha*.75f));
+    DrawRectangleGradientH(w/2,cy-36,half*2,high,ColorAlpha(INK,alpha*.75f),ColorAlpha(INK,0));
+    if (twist)
+    {
+        mrui_draw_centered_text(TWISTS[twist].name,w/2,cy+36,w<540?12:16,ColorAlpha(MINT,alpha));
+        mrui_draw_centered_text(TWISTS[twist].effect,w/2,cy+56,w<540?10:14,ColorAlpha(IVORY,alpha));
+    }
     mrui_draw_centered_text(TextFormat("FLOOR %u",game->run->floor),w/2,cy-19,w<540?10:16,ColorAlpha(BRASS,alpha));
     mrui_draw_centered_text(name,w/2,cy+8,size,ColorAlpha(IVORY,alpha));
 }
 
 /* ---- field notes ---- */
+enum { HELP_NONE, HELP_NOTES, HELP_LOG, HELP_PAGES };      /* RunState.show_help */
+
 static const Prompt KEY_NOTES[] = {
     { "A D", "Walk, climb single steps" },  { "F", "Attack toward the cursor" },
     { "SPACE", "Jump, hold to go higher" }, { "Q", "Swap weapon" },
@@ -186,6 +251,7 @@ static const Prompt KEY_NOTES[] = {
     { "1 - 4", "Pick a block" },            { "V", "Sound on or off" },
     { "SHIFT LMB", "Place that block" },    { "WHEEL", "Zoom" },
     { "T", "Talk to other players" },       { "G", "Write or clear a sign" },
+    { "L", "The miner's log" },             { "H", "These notes" },
 };
 static const Prompt TOUCH_NOTES[] = {
     { "MOVE", "Drag to walk, up to jump" }, { "WEAPON", "Tap its name to swap" },
@@ -212,9 +278,9 @@ static void notes_draw(const GameState *game, int w, int h)
     DrawRectangle(0,0,w,h,color_make(7,8,26,170));
     plaque(x,y,width,high,BRASS);
     DrawText("FIELD NOTES",x+16,y+14,20,BRASS);
-    aligned(game->touch_mode ? "Tap to return" : "H or ESC to return",x+width-16,y+19,w<500?10:12,SLATE);
-    DrawText(w<760 ? "Break 3 seals, slay the Warden, take the gate." :
-             "Break three golden seals, slay the Warden they wake, then take the violet gate.",x+16,y+44,size==14?14:10,IVORY);
+    aligned(game->touch_mode ? "Tap for your log" : "H for your log    ESC to return",x+width-16,y+19,w<500?10:12,SLATE);
+    DrawText(w<760 ? "3 seals, 1 guardian, 1 relic of 3, then the gate." :
+             "Break three golden seals, slay the guardian, choose one relic, take the violet gate.",x+16,y+44,size==14?14:10,IVORY);
     if (online) DrawText("The mine goes on while you read: stay safe.",x+16,y+62,size,BRASS);
     DrawRectangle(x+16,y+66+online,width-32,1,BORDER);
     for (int i=0;i<count;i++)
@@ -233,6 +299,60 @@ static void notes_draw(const GameState *game, int w, int h)
     if (columns==2) DrawText("CTRL + RIGHT CLICK  Tune what you point at     ALT + DRAG  Lantern or jump height",x+16,foot+24,10,SLATE);
 }
 
+/* ---- the miner's log ---- */
+static void log_row(int x, int y, int width, int size, const char *name, const char *detail, int found, Color tint)
+{
+    int middle = y+size/2, left = x+14;
+    if (found) jewel(x+4,middle,6,tint);
+    else DrawRectangleLines(x+1,middle-3,6,6,BORDER);
+    DrawText(name,left,y,size,found ? IVORY : SLATE);
+    left += MeasureText(name,size)+size;
+    if (left+MeasureText(detail,size) <= x+width) DrawText(detail,left,y,size,found ? SLATE : color_make(108,128,156,255));
+}
+
+static void log_draw(const GameState *game, int w, int h)
+{
+    uint64 found = game->found;
+    int columns = w>=640 ? 2 : 1, rows = columns==2 ? 13 : 25, size = w>=1000 && h>=560 ? 14 : 10;
+    int width = (int)fminf(w-16,columns==2 ? (size==14 ? 980 : 780) : 400), head = 44, foot = 24;
+    int step = clamp_int32((h-16-head-foot)/rows,size+1,size+12), high = head+rows*step+foot;
+    int x = (w-width)/2, y = (h-high)/2, column = (width-24)/columns, row = 0;
+    uint32 total = log_count(found,0,LOG_COUNT), i;
+    DrawRectangle(0,0,w,h,color_make(7,8,26,170));
+    plaque(x,y,width,high,BRASS);
+    DrawText(TextFormat("MINER'S LOG   %u / %u",total,(uint32)LOG_COUNT),x+16,y+14,w<420?14:20,BRASS);
+    aligned(game->touch_mode ? "Tap to return" : "H or ESC to return",x+width-16,y+19,w<500?10:12,SLATE);
+    int left = x+16, top = y+head, wide = column-16;
+    for (i=0;i<RELIC_COUNT;i++,row++)
+    {
+        int known = log_has(found,LOG_RELIC+i), worn = has_relic(game->run,i);
+        log_row(left,top+row*step,wide,size,known ? RELICS[i].name : "Unknown relic",known ? RELICS[i].effect : "",known,worn ? MINT : RELICS[i].color);
+        if (worn) DrawRectangle(left-6,top+row*step,2,size,MINT);
+    }
+    if (columns==2) { left += column; row = 0; }
+    for (i=0;i<ODD_COUNT;i++,row++)
+    {
+        int known = log_has(found,LOG_ODDITY+i);
+        log_row(left,top+row*step,wide,size,known ? ODDITIES[i].name : "?",ODDITIES[i].hint,known,PINK);
+    }
+    /* The rest as one mark each: enough to see what is missing. */
+    static const struct { const char *name; uint32 first, count; } groups[] = {
+        { "Guardians slain", LOG_GUARDIAN, GUARDIAN_COUNT }, { "Floors that bend a rule", LOG_TWIST, TWIST_COUNT-1 },
+        { "Hidden rooms", LOG_ROOM, ROOM_COUNT }, { "Carved stones read", LOG_CARVING, CARVING_COUNT },
+    };
+    for (i=0;i<ARRAY_COUNT(groups);i++,row++)
+    {
+        int at = top+row*step+size/2, right = left+wide-4;
+        DrawText(groups[i].name,left,top+row*step,size,IVORY);
+        for (uint32 k=0;k<groups[i].count;k++)
+            jewel(right-(int)(groups[i].count-1-k)*(size-1),at,size/2+1,log_has(found,groups[i].first+k) ? BRASS : BORDER);
+    }
+    if (columns==2) log_row(left,top+row*step,wide,size,"Green mark: a relic you hold now","",1,MINT);
+    uint32 more = LOG_PER_TONIC-total%LOG_PER_TONIC;
+    mrui_draw_centered_text(total==LOG_COUNT ? "Nothing left to find. Go and make something by hand." :
+                            TextFormat("%u more for another tonic at the start of every solo run",more),w/2,y+high-13,size,MINT);
+}
+
 /* ---- end of a run ---- */
 #define DEAD_PAUSE .9f      /* a fight's last presses must not skip the summary */
 
@@ -245,9 +365,14 @@ static void summary_draw(const GameState *game, int w, int h)
         "A higher level means more hearts. Ore gives XP too.",
         "Wisps carry crystal. The Prism rod wants two.",
         "Torches keep a way home visible.",
+        "The carved stone in the second shrine knows a secret.",
+        "Kill again within a few seconds: chains pay, and drop hearts.",
+        "A heisenbug cannot move while you face it.",
+        "Rock that rings hollow is worth digging.",
+        "A sign can say more than you think.",
     };
     const RunState *r = game->run;
-    const char *names[] = { "FLOOR", "LEVEL", "KILLS", "WARDENS", "TIME" };
+    const char *names[] = { "FLOOR", "LEVEL", "KILLS", "GUARDIANS", "TIME" };
     int seconds = (int)r->run_time, score = (int)game_score(game);
     int width = (int)fminf(w-20,460), high = 250, x = (w-width)/2, y = (h-high)/2;
     int size = width<440 ? 10 : 14;
@@ -322,7 +447,7 @@ static void title_draw(const GameState *game, int w, int h, float time)
     jewel(cx+96-sway,y,8,BRASS);
     mrui_draw_centered_text(resume ? TextFormat("Floor %u    Level %u    %u gold",game->run->floor,game->run->level,game->run->gold) :
                             game->touch_mode ? "Tap to start" : "Click or press ENTER",cx,y+45,12,resume?MINT:SLATE);
-    if (h>530) mrui_draw_centered_text(w<500?"Break the seals. Defeat the Warden.":"Break three seals.   Slay the Warden.   Take the gate.",cx,y+84,w<500?12:16,IVORY);
+    if (h>530) mrui_draw_centered_text(w<500?"Break the seals. Slay the guardian.":"Break three seals.   Slay the guardian.   Take a relic, then the gate.",cx,y+84,w<500?12:16,IVORY);
 }
 
 static Rectangle forge_row(int w, int h, int slot)
@@ -473,7 +598,8 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     int side = compact ? 8 : 18, bar = width-24, x = side+12;
     int beat = low && sinf(time*8)>0;
     if (low) low_health_draw(w,h,time);
-    if (!modal) objective_pointer_draw(game,view,goal,w,h,time);
+    int32 stone_x, stone_y;     /* what a stone says stands where the pointer would */
+    if (!modal && !stone_near(game,player_center(p),&stone_x,&stone_y)) objective_pointer_draw(game,view,goal,w,h,time);
     plaque(side,side,width,compact ? 60 : 83,low ? TARGET_RED : BORDER);
     int y = side+10;
     if (compact || max_hp>12)
@@ -501,7 +627,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     DrawText(tiny ? TextFormat("FLOOR %u",r->floor) : TextFormat("%02u   %s",r->floor,FLOOR_NAMES[(r->floor-1)%ARRAY_COUNT(FLOOR_NAMES)]),x+11,y,compact?12:18,IVORY);
     y+=compact?20:26;
     int label = tiny?10:compact?12:16;
-    DrawText(r->seals<3 ? "SEALS" : r->seals==3 ? "WARDEN" : "GATE OPEN",x+11,y,label,BRASS);
+    DrawText(r->seals<3 ? "SEALS" : r->seals==3 ? "GUARDIAN" : "GATE OPEN",x+11,y,label,BRASS);
     if (r->seals<3) for (int i=0;i<3;i++)
     {
         /* Beside the word, or beside the floor number where the distance needs the room. */
@@ -515,7 +641,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     Vector2 tip = Vector2Add(center,Vector2Scale(dir,8));
     DrawLineEx(Vector2Subtract(center,Vector2Scale(dir,8)),tip,2,MINT);
     for(int k=-1;k<=1;k+=2) DrawLineEx(tip,Vector2Add(center,Vector2Scale(normal,k*6)),2,MINT);
-    if (!compact) DrawText(game->touch_mode && r->seals<3 ? "Drag AIM toward the chest" : r->seals==0 ? "Hold LMB on the sun chest" : r->seals<3 ? "Follow the arrow   /   S to dig" : r->seals==3 ? "Dodge the fire, strike the eye" : "Step into the violet gate",x+11,y+23,12,SLATE);
+    if (!compact) DrawText(game->touch_mode && r->seals<3 ? "Drag AIM toward the chest" : r->seals==0 ? "Hold LMB on the sun chest" : r->seals<3 ? "Follow the arrow   /   S to dig" : r->seals==3 ? "Dodge the fire, strike the eye" : "Take a relic, then the violet gate",x+11,y+23,12,SLATE);
     if (game->show_map && !(game->touch_mode && view_buttons_short(w,h)))       /* no button there to close it */
     {
         /* Under the objective, and under what else fills the narrow screens' right side. */
@@ -590,7 +716,8 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
                 continue;
             }
             plaque(cx-117,cy-17,234,37,enraged ? TARGET_RED : BORDER);
-            mrui_draw_centered_text(enraged ? "HOLLOW WARDEN   ENRAGED" : "HOLLOW WARDEN",cx,cy-4,14,IVORY);
+            const char *name = GUARDIANS[floor_guardian(r)].name;
+            mrui_draw_centered_text(enraged ? TextFormat("%s   ENRAGED",name) : name,cx,cy-4,14,IVORY);
             DrawRectangle(cx-106,cy+7,212,5,BORDER);
             DrawRectangle(cx-106,cy+7,212*health/limit,5,enraged ? TARGET_RED : VIOLET);
             DrawRectangle(cx,cy+6,1,7,IVORY);
@@ -599,6 +726,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
     if (!modal)
     {
         floor_banner_draw(game,w,h);
+        chain_draw(game,view);
         /* Clear of the party's size and, on touch screens, the small view buttons. */
         int beside = game->touch_mode && compact && w>=680;
         gains_draw(game,beside?208:game->touch_mode && w>=500 && w<680 && h<420?85:side,!game->touch_mode ? (compact?96:132) : w<500 ? (h<700 ? 302 : 310) : w<680 ? 145 : beside ? 130 : 238,compact?3:4);
@@ -610,7 +738,8 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
         plaque(w/2-length/2-12,cy-15,length+24,31,BRASS);
         mrui_draw_centered_text(game->notice,w/2,cy,size,IVORY);
     }
-    if (r->show_help) notes_draw(game,w,h);
+    if (r->show_help == HELP_NOTES) notes_draw(game,w,h);
+    if (r->show_help == HELP_LOG) log_draw(game,w,h);
     if (game->forge_open) forge_draw(game,w,h);
     if (r->mode==GM_DEAD) summary_draw(game,w,h);
 }

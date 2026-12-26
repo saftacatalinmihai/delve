@@ -1,5 +1,5 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
-#define DELVE_SCHEMA 0x444c5607u
+#define DELVE_SCHEMA 0x444c5608u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 
@@ -29,7 +29,7 @@ typedef struct {
     Enemy enemies[ENEMY_MAX];
     Pickup pickups[PICKUP_MAX];
     Bolt bolts[128];
-    uint32 bolt_count, level, xp, seals, gear, tonics, wardens;
+    uint32 bolt_count, level, xp, seals, gear, tonics, wardens, chain, form;     /* form: RunState.reserved[RESERVED_FORM] */
     uint32 inventory[ITEM_COUNT];
     uint32 epoch, seed, floor, gold, kills, enemy_count, pickup_count;
     int32 portal_x, portal_y, max_health;
@@ -56,6 +56,7 @@ typedef struct {
     uint32 count;
     Vector2 from[GLIDE_MAX], to[GLIDE_MAX];     /* to is also the real place while network_show has it covered */
     uint8 kind[GLIDE_MAX];
+    int32 health[GLIDE_MAX];                    /* of enemies, to show blows that landed */
 } Glide;
 
 typedef struct {

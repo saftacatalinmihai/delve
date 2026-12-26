@@ -132,6 +132,14 @@ typedef struct {
 
 static GameState room;
 static GameConfig rules;
+/* The rules of the floor everybody is on right now. */
+static const GameConfig *room_rules(void)
+{
+    static GameConfig here;
+    here = rules;
+    twist_rules(room.run, &here);
+    return &here;
+}
 static RoomSession sessions[ROOM_MAX_GUESTS];
 static Remembered remembered[ROOM_REMEMBERED];
 static uint32 remembered_count;
@@ -1257,7 +1265,7 @@ int room_start(const char *remote, uint16_t number, int peaceful)
 const NetFrame *room_export_frame(void)
 {
     if (!started || !built_in) return NULL;
-    network_capture_frame(&room, &rules);
+    network_capture_frame(&room, room_rules());
     return &room.net.frame;
 }
 
@@ -1325,6 +1333,7 @@ int room_export_save_from_frame(const char *path, const void *frame_bytes, uint3
     tmp->run->gear = f->gear;
     tmp->run->tonics = f->tonics;
     tmp->run->wardens = f->wardens;
+    tmp->run->reserved[RESERVED_FORM] = (uint8)f->form;
     memcpy(tmp->enemies, f->enemies, (size_t)f->enemy_count * sizeof(Enemy));
     memcpy(tmp->pickups, f->pickups, (size_t)f->pickup_count * sizeof(Pickup));
     memcpy(tmp->surface_y, f->surface_y, sizeof f->surface_y);
@@ -1496,7 +1505,7 @@ static void room_record_edits(const uint8 (*tiles)[WORLD_WIDTH], uint32 tick)
         {
             if (tiles[y][x] == seen_tiles[y][x]) continue;
             if (n == WIRE_EDITS_MAX) { must_rekey = 1; break; }
-            truth.edits[tick][n++] = (y * WORLD_WIDTH + x) << 4 | tiles[y][x];
+            truth.edits[tick][n++] = (y * WORLD_WIDTH + x) << WIRE_KIND_BITS | tiles[y][x];
         }
         memcpy(seen_tiles[y], tiles[y], WORLD_WIDTH);
     }
@@ -1589,7 +1598,7 @@ void room_tick(double now)
     {
         RoomInputCtx ctx = { now };
         uint64 t0 = room_now_us();
-        network_host_step(&room, &rules, idle, guest_limit + 1u, room_local_input, &ctx);
+        network_host_step(&room, room_rules(), idle, guest_limit + 1u, room_local_input, &ctx);
         room.particle_count = 0;
         for (i = 0; i < guest_limit; i++)
         {
@@ -1651,7 +1660,7 @@ int room_share(const uint8 **bytes, uint32 *length)
     t0 = room_now_us();
     if (built_in)
     {
-        network_capture_frame(&room, &rules);
+        network_capture_frame(&room, room_rules());
         f = &room.net.frame;
     }
     else
