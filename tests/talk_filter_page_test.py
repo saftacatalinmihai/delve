@@ -105,11 +105,25 @@ def main():
             # The field says that somebody reads along, before anything is sent.
             for page, name in ((a, 'desktop'), (b, 'phone')):
                 open_field(page, 't')
-                assert 'TypeSafe' in page.inner_text('#talk-hint')
                 page.wait_for_timeout(300)
                 page.screenshot(path=ROOT / f'build/talk-filter-hint-{name}.png')
                 page.keyboard.press('Escape')
                 page.wait_for_timeout(200)
+            # In a small frame it must leave the miner in view: three lines at most.
+            for width, height in ((328, 410), (358, 448)):
+                b.set_viewport_size(dict(width=width, height=height))
+                play(b, 0.5)
+                for letter, name in (('t', 'line'), ('g', 'sign')):
+                    open_field(b, letter)
+                    text = b.inner_text('#talk-hint')
+                    lines = b.evaluate('''() => { const all = document.createRange(); all.selectNodeContents(document.getElementById('talk-hint'));
+                        return new Set([...all.getClientRects()].map(r => Math.round(r.top))).size; }''')
+                    b.wait_for_timeout(300)
+                    b.screenshot(path=ROOT / f'build/talk-filter-hint-{width}x{height}-{name}.png')
+                    assert 'Checked by TypeSafe, an outside AI service' in text and 'personal details' in text and 1 <= lines <= 3, (width, name, lines, text)
+                    b.keyboard.press('Escape')
+                    b.wait_for_timeout(200)
+            b.set_viewport_size(dict(width=390, height=780))
 
             # A harmless line and a harmless sign reach the other one.
             before = get(b, 'said')
@@ -159,6 +173,13 @@ def main():
             until(a, 'Module.mine.signs === 0')
             play(a, 5)
             assert get(a, 'unshown') == unshown, 'a false note'
+            # A sign that still waits for its verdict when the operator takes them all down does not come up after it.
+            send(a, 'g', 'too late')
+            while 'too late' not in fake.requests:
+                a.wait_for_timeout(20)
+            server.send_signal(signal.SIGUSR1)
+            told(a, unshown + 1)
+            assert get(b, 'signs') == 0
             fake.mode = 'wait 0.12'
             send(a, 'g', 'chest below')
             until(b, 'Module.mine.signs === 1')
@@ -175,8 +196,11 @@ def main():
             unshown = get(a, 'unshown')
             send(a, 'g', 'another text')
             told(a, unshown + 1)
-            start_filter()
-            a.wait_for_timeout(1500)
+            asked = fake.requests.count('chest below')
+            judge = start_filter()
+            while fake.requests.count('chest below') == asked:      # back when it is asked about the sign that stands there
+                assert judge.poll() is None, 'it does not start'
+                a.wait_for_timeout(20)
             before = get(b, 'said')
             send(a, 'g', 'another text')
             until(b, 'n => Module.mine.said > n', before)
@@ -187,7 +211,7 @@ def main():
             process.kill()
             process.wait()
         folder.cleanup()
-    print('The filter in the page passed: shown to others or not at all, the writer is told, stricter for signs, the hint, a hidden tab, and the program dead and back')
+    print('The filter in the page passed: shown to others or not at all, the writer is told, stricter for signs, the hint in small frames, a hidden tab, all signs taken down, and the program dead and back')
 
 
 if __name__ == '__main__':

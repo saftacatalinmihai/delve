@@ -239,6 +239,8 @@
   {
     const bar = document.getElementById('talk'), field = document.getElementById('talk-text'), hint = document.getElementById('talk-hint');
     const say = document.getElementById('talk-say'), sign = document.getElementById('talk-sign');
+    // Three lines at 328 pixels, the blog's smallest frame, also behind "Empty removes it": more would cover the miner.
+    const checked = 'Checked by TypeSafe, an outside AI service. Leave out personal details.';
     let first = 1, leaving = 0, opening = false;
     // The game's font has plain Latin letters only.
     const plain = s => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d\u201e]/g, '"')
@@ -251,8 +253,8 @@
       say.hidden = !Module.talkOnline;
       say.classList.toggle('first', kind === 1);
       sign.classList.toggle('first', kind === 2);
-      field.placeholder = kind === 1 ? 'Say something…' : 'Write on the sign…';
-      hint.textContent = Module.talkOnline ? 'A sign goes down at your feet. Send it without text to take it away. Messages are sent to TypeSafe, an outside AI service, to be checked.' : 'It goes down at your feet. Send it without text to take it away.';
+      field.placeholder = kind === 1 ? 'Say something…' : 'A sign at your feet…';
+      hint.textContent = !Module.talkOnline ? 'It goes down at your feet. Send it without text to take it away.' : kind === 1 ? checked : 'Empty removes it. ' + checked;
       bar.hidden = false;
       opening = true;
       field.focus();
