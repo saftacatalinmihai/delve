@@ -2,6 +2,9 @@
    save I/O. Time only the work the hosting machine would actually do. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#define MARSHAL_STREAM_IMPLEMENTATION
+#define MARSHAL_STREAM_USE_ZSTD
+#define MARSHAL_STREAM_USE_UDP
 #include "game.c"
 #include <sys/socket.h>
 

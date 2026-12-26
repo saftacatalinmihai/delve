@@ -1,57 +1,93 @@
-# Marshal Stream
+# Marshal Stream (Single-Header C Library)
 
-A standalone C99 library for replicating fixed-layout data over nonblocking
-IPv4 UDP on Linux. It depends only on libc and libzstd. From the project root,
-`make build/libmarshal_stream.a` builds the archive without raylib or the game.
-Link it with `-Ilib/marshal_stream build/libmarshal_stream.a -lzstd`.
+`marshal_stream.h` is a standalone, stb-style single-header Dependable C library
+for multiplayer fixed-layout state replication, delta coding, adaptive range
+coding, and optional LAN UDP / Marshal integration.
 
-## Data contract
+With no optional flags defined, it compiles cleanly as strict C89
+(`-std=c89 -pedantic -Wall -Wextra -Wsign-compare -Wsign-conversion`), C99,
+C11, C17, C23, and C++ with **only the C standard library**.
 
-Both applications must agree on byte order, field types, offsets, sizes and
-schema ID. Change the ID whenever a field's meaning or layout changes.
-Use contiguous pointer-free data, initialize padding, and only include fields
-that every peer is allowed to see. With Marshal, select known allocations
-after binding the schema locally. A handle's process-local pointers, allocator
-metadata and disk recovery records do not belong on the wire.
+## Quick start
 
-The codec works on frames up to 1 MiB. `ms_encode` returns the number of
-encoded bytes or zero on failure. Supply a destination of at least size + 1.
-Pass NULL as the baseline for a complete frame. `ms_decode` requires the same
-baseline and original byte count. Discard its destination on failure. Standalone
-calls create short-lived Zstd contexts. The UDP stream reuses its contexts.
+In **one** C/C++ translation unit:
 
-## Event loop
+```c
+#define MARSHAL_STREAM_IMPLEMENTATION
+/* Optional feature flags: */
+/* #define MARSHAL_STREAM_USE_ZSTD       -- Zstd level-1 keyframes & dense deltas (-lzstd) */
+/* #define MARSHAL_STREAM_USE_UDP        -- Nonblocking IPv4 UDP wrapper (POSIX / Winsock) */
+/* #define MARSHAL_STREAM_USE_MARSHAL    -- Marshal schema hash, layout verify & config sync */
+/* #define MARSHAL_STREAM_USE_RAYLIB_UI  -- NETWORK MarshalUiContextGroup + ensure helper */
+#include "marshal_stream.h"
+```
 
-- Open one stream with `ms_open`. Pass NULL and a port to host, or a numeric
-  IPv4 address and port to join. Slot 0 belongs to the host. The host's slot
-  limit includes itself. A client's slot limit must cover every possible ID.
-- Call `ms_poll(stream, monotonic_seconds)` before simulating. Use one thread
-  for a stream. The library never sleeps or calls the application.
-- On the host, read `ms_input` for each nonzero slot. A new connection ID
-  means the slot was reused. Interpret the latest input as held state. Use
-  a sequence number for edge events such as jump. Validate input, simulate,
-  then call `ms_publish` once for all clients.
-- On each client, call `ms_send` every tick, including while connecting.
-  The library sends the handshake and returns the last decoded tick in
-  subsequent packets. Check `ms_stats` for assigned slot and tick. Validate
-  the data returned by `ms_latest` before using it. Copy it to working memory
-  before the next poll. Calling `ms_close` disconnects and frees storage.
+Include `"marshal_stream.h"` anywhere else for declarations only.
 
-## Transport
+## Layered architecture
 
-A session challenge precedes world transfer. A snapshot fits into one or more
-datagrams of at most 1,200 bytes including a 40-byte application header.
-Keyframes use Zstd level 1 or raw bytes, whichever is smaller. Deltas contain
-the changed 16-byte blocks and their 16-bit indices. Above 447 bytes the encoder
-also tries Zstd. Very dense changes fall back to a complete frame.
+1. **Layer 0 — Range coder & wire primitives** (`MsRangeCoder`, `MsRangeModel`,
+   `ms_range_u32`, `ms_range_s32`, `ms_varint_write/read`): symmetric,
+   zero-allocation, bounds-checked adaptive arithmetic coder.
+2. **Layer 1 — Delta frame codec** (`MsCodec`, `ms_frame_encode`, `ms_frame_decode`):
+   16-byte block deltas (`RAW` / `BLOCKS`) plus optional Zstd (`ZSTD_FRAME` /
+   `ZSTD_BLOCKS`). Caller supplies scratch memory; no stack bloat.
+3. **Layer 2 — Transport-agnostic replication state machine** (`MsSession`):
+   - Caller owns memory via `ms_session_memory_size(&cfg)` + `ms_session_init(mem, size, &cfg)`
+     (sized strictly to `frame_size`, `input_size`, `slot_count`, and `role`).
+   - Caller owns entropy (`cfg.random_seed`) and packet I/O via pull-based
+     `ms_session_packet_receive()` and `ms_session_packet_pop()`.
+   - Zero stored function pointers -> safe across `dlopen` hot reloads, deterministic
+     unit testing, packet-loss simulation, and fuzzing.
+4. **Layer 3 — Session helpers** (`MsEdgeStamp`, `MsInputRing`, `MsSlotTable`,
+   `MsInterpClock`, `MsRateMeter`): pure-data helpers for client-side prediction
+   replay, unreliable-UDP edge-event latching, slot-to-entity reuse tracking, and
+   remote smoothing.
+5. **Layer 4 — Optional adapters**:
+   - `MARSHAL_STREAM_USE_UDP`: nonblocking IPv4 UDP wrapper (`ms_open`, `ms_poll`,
+     `ms_publish`, `ms_send`, `ms_latest`, `ms_input`, `ms_stats`, `ms_close`).
+   - `MARSHAL_STREAM_USE_MARSHAL`: FNV-1a schema hashing (`ms_marshal_schema_hash`),
+     safe struct verification (`ms_marshal_struct_verify`), pointer workaround
+     (`ms_marshal_pointer_set`), and whitelisted root config sync
+     (`ms_marshal_config_pack/unpack`).
+   - `MARSHAL_STREAM_USE_RAYLIB_UI`: ready-made `NETWORK` contextual pod for
+     `marshal_raylib_ui.h`.
 
-Each stream keeps 32 previous frames. The host encodes once per distinct
-acknowledged baseline. Old or incomplete updates never replace a complete
-snapshot. Initial joins and expired baselines receive repeated fragments of a
-frozen keyframe. Input becomes neutral after 250 ms of silence. After four
-seconds without updates the client rejoins, and silent peers expire on the host.
+## Data contract & security
 
-Use on a trusted LAN. Traffic is unencrypted and peers are unauthenticated.
-This protocol provides latest-state replication. It does not guarantee delivery
-of each input, provide congestion control, or handle NAT traversal. Keep the
-simulation rate and total upload within the host's capacity.
+- Replicate only contiguous, pointer-free, little-endian data with initialized padding.
+- Never place raw Marshal handle bytes on the wire; validate received frames first,
+  then copy into locally owned Marshal allocations.
+- Use on a trusted LAN. The UDP protocol is unencrypted and unauthenticated.
+
+## Session sizing and delivery
+
+Use the same frame layout, datagram size, history size and codec features on both
+ends. Input travels in one packet. Keep `input_size` at or below both
+`MS_INPUT_MAX` and `datagram_max - MS_HEADER_BYTES`. For example, a 104-byte
+datagram carries up to 64 input bytes. Invalid settings return zero from
+`ms_session_memory_size` and NULL from `ms_session_init`.
+
+Drain `ms_session_packet_pop` after each publish. The host budgets enough packets
+per peer to finish a keyframe before its next scheduled refresh on a lossless
+link. A short history can increase burst size. With two history entries, a
+32 KiB uncompressed keyframe needs all 29 default-size packets in one publish.
+Prefer the default 32 entries when bandwidth is limited.
+
+## Benchmark and coverage
+
+Run `make bench` at the repository root. The benchmark repeats each 32 KiB
+encode and decode 2,000 times and verifies the round trip. It uses a repeating
+251-byte pattern, which compresses well, and compares a keyframe, no changes,
+32 scattered changed blocks and a dense update with and without Zstd.
+
+Times are CPU microseconds per operation. The KiB/s column estimates one
+peer at 60 updates per second, including a 40-byte Marshal Stream header per
+fragment. It excludes transport headers, inputs, loss and retransmission.
+For example, without Zstd the sparse case uses 577 payload bytes in one packet,
+or 36.2 KiB/s. A raw keyframe uses 32,769 bytes in 29 packets, or 1,988 KiB/s
+if repeated every tick. Measure your own frame data before sizing a link.
+
+Run `make coverage` with GCC and gcov for line and branch counts from the
+C89 UDP and Zstd suite. Annotated files are in `build/coverage/`. This run
+excludes the C99 Marshal adapter and the UI.

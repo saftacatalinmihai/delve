@@ -86,7 +86,7 @@ Signs also work alone. They are kept in a small file next to the run
 
 ### Replication
 
-[Marshal Stream](lib/marshal_stream/README.md) builds as a separate C library.
+[Marshal Stream](lib/marshal_stream/README.md) is a standalone single-header C library (`lib/marshal_stream/marshal_stream.h`).
 The host runs the game at 60 ticks per second. It copies selected Marshal
 allocations and transient players into one fixed-layout frame, leaving out the
 save header, exploration, textures, lighting and particles. A complete Zstd
@@ -322,7 +322,7 @@ src/game.c          core game logic, helpers, config, data,
                     world generation, simulation, lighting, rendering, UI glue
 src/multiplayer.*   co-op session, simulation and prediction
 src/talk.*          chat lines and signs: rules, text field, drawing
-lib/marshal_stream/ standalone UDP replication and delta codec
+lib/marshal_stream/ standalone single-header replication & delta codec (marshal_stream.h)
 tests/multiplayer.c headless tests and capacity measurements
 src/interface.h     title, HUD, loot messages, objective pointer, forge, field notes and run summary
 src/sky.h           procedural parallax scenery and per-floor palettes
@@ -385,7 +385,7 @@ and replaces a test run alongside the executable. With raylib 6.2 installed:
 
 ```sh
 mkdir -p build/qa
-gcc -std=c99 -O1 -g -fsanitize=address,undefined -Isrc -Ilib/marshal_stream -isystem vendor/marshal tests/gameplay.c build/obj/[fm]*.o build/libmarshal_stream.a -lzstd -lraylib -lm -o build/qa/test
+gcc -std=c99 -O1 -g -fsanitize=address,undefined -Isrc -Ilib/marshal_stream -isystem vendor/marshal tests/gameplay.c build/obj/[fm]*.o -lzstd -lraylib -lm -o build/qa/test
 build/qa/test
 gcc -std=c99 -O2 tests/audio.c -lraylib -lm -o build/qa/audio
 build/qa/audio   # offline checks; add --device to exercise streaming
