@@ -1,6 +1,9 @@
 /* Exercise the same run, inventory and frame functions as the game, without a GPU. */
 #include <assert.h>
 #define DELVE_TEST_RUN
+#define MARSHAL_STREAM_IMPLEMENTATION
+#define MARSHAL_STREAM_USE_ZSTD
+#define MARSHAL_STREAM_USE_UDP
 #include "game.c"
 
 static GameState world;

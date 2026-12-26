@@ -30,26 +30,20 @@ MARSHAL_OBJS := $(patsubst $(VENDOR)/%.c,$(OBJ)/%.o,$(MARSHAL_SRCS))
 .PHONY: all hot run clean web web-deps serve
 
 STREAM := lib/marshal_stream
-STREAM_LIB := $(BUILD)/libmarshal_stream.a
+STREAM_H := $(STREAM)/marshal_stream.h
 all: $(HOST) $(GAME_SO)
-
-$(OBJ)/stream_%.o: $(STREAM)/%.c $(STREAM)/marshal_stream.h $(STREAM)/codec.h | $(OBJ)
-	$(CC) -std=c99 -O2 -Wall -Wextra -g -fPIC -c $< -o $@
-
-$(STREAM_LIB): $(OBJ)/stream_codec.o $(OBJ)/stream_udp.o
-	$(AR) rcs $@ $^
 
 hot: $(GAME_SO)
 
-# Host links Marshal + Marshal Stream + raylib and exports them (-rdynamic) so the module resolves them at dlopen.
-$(HOST): $(MARSHAL_OBJS) $(OBJ)/host.o $(STREAM_LIB)
+# Host links Marshal + single-header Marshal Stream + raylib and exports them (-rdynamic) so the module resolves them at dlopen.
+$(HOST): $(MARSHAL_OBJS) $(OBJ)/host.o
 	$(CC) -g -rdynamic $^ -o $@ -lraylib -ldl -lpthread -lm -lzstd
 
-$(OBJ)/host.o: $(STREAM)/marshal_stream.h src/host.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(OBJ)
+$(OBJ)/host.o: $(STREAM_H) src/host.c src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(OBJ)
 	$(CC) $(HOST_CFLAGS) -c src/host.c -o $@
 
 # Write to .tmp then rename, so the host never dlopens a half-written file.
-$(GAME_SO): $(STREAM)/marshal_stream.h src/multiplayer.h src/multiplayer.c src/talk.h src/talk.c src/motion.h src/game.c src/depths.h src/logbook.h src/interface.h src/sky.h src/sound.h src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
+$(GAME_SO): $(STREAM_H) src/multiplayer.h src/multiplayer.c src/talk.h src/talk.c src/motion.h src/game.c src/depths.h src/logbook.h src/interface.h src/sky.h src/sound.h src/game_hot_api.h $(VENDOR)/marshal_raylib_ui.h | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -fPIC -shared src/game.c -o $(GAME_SO).tmp -lm && mv $(GAME_SO).tmp $(GAME_SO)
 
 $(OBJ)/%.o: $(VENDOR)/%.c | $(OBJ)
@@ -112,20 +106,28 @@ serve: web
 	cd $(WEB) && python3 -m http.server 8080 --bind 0.0.0.0
 
 .PHONY: test bench
-$(BUILD)/multiplayer_test: tests/multiplayer.c $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
-	$(CC) $(GAME_CFLAGS) $< $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,--wrap=recvfrom -o $@ -lraylib -lm -lzstd
+$(BUILD)/stream_c89_test: tests/stream_test.c $(STREAM_H) | $(BUILD)
+	$(CC) -std=c89 -pedantic -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Wsign-compare -Wsign-conversion -fsanitize=address,undefined -I$(STREAM) $< -o $@ -lzstd -lm
 
-$(BUILD)/room_test: tests/room_test.c tests/crowd_script.h server/room.c server/talk_gate.c server/talk_filter.h server/talk-words.txt src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
-	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) $(STREAM_LIB) -o $@ -lraylib -lpthread -lm -lzstd
+$(BUILD)/stream_test: tests/stream_test.c $(STREAM_H) $(MARSHAL_OBJS) | $(BUILD)
+	$(CC) -std=c99 -D_POSIX_C_SOURCE=200809L -DMARSHAL_STREAM_USE_MARSHAL -O1 -g -Wall -Wextra -Wsign-compare -Wsign-conversion -fsanitize=address,undefined -I$(STREAM) -isystem $(VENDOR) $< $(MARSHAL_OBJS) -o $@ -lzstd -lm
+
+$(BUILD)/multiplayer_test: tests/multiplayer.c $(GAME_SRC) $(MARSHAL_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) $< $(MARSHAL_OBJS) -Wl,--wrap=recvfrom -o $@ -lraylib -lm -lzstd
+
+$(BUILD)/room_test: tests/room_test.c tests/crowd_script.h server/room.c server/talk_gate.c server/talk_filter.h server/talk-words.txt src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
 
 # Two whole games in one program, the browser's and the room's; the linker keeps one copy of what they share.
 $(OBJ)/client.o: tests/client.c tests/client.h src/browser_stream.h src/wire.h $(GAME_SRC)
 	@mkdir -p $(@D)
 	$(CC) $(GAME_CFLAGS) -w -c $< -o $@
-$(BUILD)/client_test: tests/client_test.c tests/client.h $(OBJ)/client.o server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) $(STREAM_LIB)
-	$(CC) $(GAME_CFLAGS) -w -DMS_LOOPBACK_HOST $< $(OBJ)/client.o $(MARSHAL_OBJS) $(STREAM_LIB) -Wl,-z,muldefs -o $@ -lraylib -lpthread -lm -lzstd
+$(BUILD)/client_test: tests/client_test.c tests/client.h $(OBJ)/client.o server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -w -DMS_LOOPBACK_HOST $< $(OBJ)/client.o $(MARSHAL_OBJS) -Wl,-z,muldefs -o $@ -lraylib -lpthread -lm -lzstd
 
-test: $(BUILD)/multiplayer_test $(BUILD)/room_test $(BUILD)/client_test
+test: $(BUILD)/stream_c89_test $(BUILD)/stream_test $(BUILD)/multiplayer_test $(BUILD)/room_test $(BUILD)/client_test
+	./$(BUILD)/stream_c89_test
+	./$(BUILD)/stream_test
 	./$(BUILD)/multiplayer_test
 	./$(BUILD)/room_test
 	./$(BUILD)/client_test
@@ -137,13 +139,13 @@ bench: $(BUILD)/multiplayer_test
 # (server), and as a library for server/export_world.py (room).
 .PHONY: server room online
 ROOM_OBJS := $(patsubst $(VENDOR)/%.c,$(OBJ)/pic/%.o,$(MARSHAL_SRCS))
-ROOM_SRC  := server/room.c src/wire.h $(GAME_SRC) $(STREAM)/udp.c $(STREAM)/codec.c $(STREAM)/codec.h
+ROOM_SRC  := server/room.c src/wire.h $(GAME_SRC)
 $(OBJ)/pic/%.o: $(VENDOR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(VENDOR_CFLAGS) -fPIC -c $< -o $@
 server: $(BUILD)/delve-server
 $(BUILD)/delve-server: server/server.c server/talk_gate.c server/talk_filter.h $(BUILD)/talk-words.txt $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
-	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST server/server.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-rpath,'$$ORIGIN' -o $@.tmp -lraylib -lpthread -lm -lzstd -lz && mv $@.tmp $@
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST server/server.c $(ROOM_OBJS) -Wl,-rpath,'$$ORIGIN' -o $@.tmp -lraylib -lpthread -lm -lzstd -lz && mv $@.tmp $@
 $(BUILD)/talk-words.txt: server/talk-words.txt | $(BUILD)
 	cp $< $@
 # Judges chat and signs for the server (--talk-filter), with TypeSafe's help. Needs libcurl's headers.
@@ -158,15 +160,15 @@ test-talk-filter: $(BUILD)/talk_filter_test talk-filter
 	python3 tests/talk_filter_test.py
 room: $(BUILD)/room.so
 $(BUILD)/room.so: $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
-	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -fPIC -shared -DMS_LOOPBACK_HOST server/room.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -Wl,-z,defs -o $@.tmp -lraylib -lpthread -lm -lzstd && mv $@.tmp $@
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -fPIC -shared -DMS_LOOPBACK_HOST server/room.c $(ROOM_OBJS) -Wl,-z,defs -o $@.tmp -lraylib -lpthread -lm -lzstd && mv $@.tmp $@
 
 # What a crowd costs, without sockets: build/bench_wire MINERS crowd|spread human|walk|mine|fight|idle SECONDS
-$(BUILD)/bench_wire: tests/bench_wire.c tests/crowd_script.h $(ROOM_SRC) $(ROOM_OBJS)
-	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST tests/bench_wire.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
+$(BUILD)/bench_wire: tests/bench_wire.c tests/crowd_script.h $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST tests/bench_wire.c $(ROOM_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
 
 # Scripted miners over real WebSockets, for a disposable local gateway: build/crowd PORT MINERS SECONDS
-$(BUILD)/crowd: tests/crowd.c tests/crowd_script.h $(ROOM_SRC) $(ROOM_OBJS)
-	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST tests/crowd.c $(STREAM)/udp.c $(STREAM)/codec.c $(ROOM_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
+$(BUILD)/crowd: tests/crowd.c tests/crowd_script.h $(ROOM_SRC) $(ROOM_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -O2 -Wno-unused-function -DMS_LOOPBACK_HOST tests/crowd.c $(ROOM_OBJS) -o $@ -lraylib -lpthread -lm -lzstd
 
 online: server room $(BUILD)/Delve.html
 $(BUILD)/Delve.html: $(WEB)/index.html

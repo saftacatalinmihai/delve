@@ -8,6 +8,9 @@
 #include <pthread.h>
 
 #include "game_hot_api.h"
+#define MARSHAL_STREAM_IMPLEMENTATION
+#define MARSHAL_STREAM_USE_ZSTD
+#define MARSHAL_STREAM_USE_UDP
 #include "marshal_stream.h"
 
 #define APP_SO_NAME "libgame.so"

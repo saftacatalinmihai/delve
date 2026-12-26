@@ -22,6 +22,9 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#define MARSHAL_STREAM_IMPLEMENTATION
+#define MARSHAL_STREAM_USE_ZSTD
+#define MARSHAL_STREAM_USE_UDP
 #include "game.c"
 #include "wire.h"
 
