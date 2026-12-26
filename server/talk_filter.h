@@ -120,7 +120,7 @@ static int words_hit(const WordList *list, const char *text)
    A phone, card or identity number and an e-mail address are refused before
    anybody else sees them. Seven digits are such a number, whatever signs stand
    between them. With spaces it takes nine: miners name places, "120 340 5 gold".
-   Dates may pass, and numbers that are all round: "100 200 300", "1000000".
+   Dates may pass, and numbers that are all round and not too long: "100 200 300", "1000000".
    Names, streets, schools and numbers in words nobody can recognise like this. */
 static int personal_mail_char(char c) { return word_is_letter(word_lower(c)) || word_is_digit(c) || c == '.' || c == '-' || c == '_' || c == '+'; }
 
@@ -148,7 +148,7 @@ static int personal_hit(const char *text)
                 while (word_is_digit(text[i + size])) size++;
                 digits += size;
                 tight += size;
-                odd |= c == '0' || size < 3u || text[i + size - 1u] != '0' || text[i + size - 2u] != '0';
+                odd |= c == '0' || size < 3u || size > 8u || text[i + size - 1u] != '0' || text[i + size - 2u] != '0';
                 if (odd && (tight >= 7u || digits >= 9u)) return 1;
             }
             before += size;
