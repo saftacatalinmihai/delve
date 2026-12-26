@@ -35,6 +35,8 @@ static void network_capture_frame(GameState *game, const GameConfig *config)
     f->seals = r->seals;
     f->tonics = r->tonics;
     f->wardens = r->wardens;
+    f->chain = game->chain;
+    f->form = r->reserved[RESERVED_FORM];
     f->bolt_count = game->bolt_count;
     memcpy(f->bolts,game->bolts,f->bolt_count*sizeof(Bolt));
     f->seed = r->run_seed;
@@ -227,7 +229,7 @@ static void network_host_step(GameState *game, const GameConfig *config, Command
     if (descend)
     {
         run->floor++;
-        player_heal(game->player,3,config->max_health);
+        player_heal(game->player,3,health_limit(run,config));
         floor_enter(game,config);
         run->portal_flash = 1;
     }
@@ -295,10 +297,35 @@ static float *glide_place(GameState *game, uint32 kind, uint32 i)
     return kind == GLIDE_ENEMY ? &game->enemies[i].x : kind == GLIDE_PICKUP ? &game->pickups[i].x : &game->bolts[i].at.x;
 }
 
+/* What a guest sees of a blow, if it can see it. */
+static void strike_show(GameState *game, Vector2 at, Color color, uint32 count, uint32 effect)
+{
+    Vector2 own = player_center(game->player);
+    if (fabsf(at.x-own.x) > 30 || fabsf(at.y-own.y) > 18) return;
+    particle_burst(game,at.x,at.y,color,count,(float)count*.3f+4);
+    sound_play(&game->sound,effect);
+    if (effect == FX_KILL && Vector2Distance(at,own) < 12) game->shake = fmaxf(game->shake,.35f);
+}
+
+/* The rock near the own miner that an update has opened. Before the tiles are copied. */
+static void digs_show(GameState *game, const NetFrame *f)
+{
+    int32 cx = (int32)game->player->x, cy = (int32)game->player->y, x, y;
+    uint32 shown = 0;
+    for (y = cy-9; y <= cy+10; y++)
+        for (x = cx-14; x <= cx+14 && shown < 14; x++)
+        {
+            uint8 before = world_tile_get(game,x,y);
+            if (x < 0 || y < 0 || x >= WORLD_WIDTH || y >= WORLD_HEIGHT || before == TK_AIR || f->tiles[y][x] != TK_AIR) continue;
+            particle_burst(game,x+.5f,y+.5f,TILE_INFO[before].color,before == TK_CACHE || before == TK_ALTAR ? 30 : 9,before == TK_CACHE || before == TK_ALTAR ? 10 : 6);
+            shown++;
+        }
+}
+
 /* A new update has arrived. The arrays have no names in them, and removing one
    moves the last into its place: whoever is nearest is the same one. Something
    new, or something that jumped, starts where it is. */
-static void network_glide(GameState *game, int reset)
+static void network_glide(GameState *game, int reset, int kills)
 {
     static const float reach[GLIDE_KINDS] = { 2, 3, 4 };     /* tiles; an arrow flies 1.6 between updates */
     static Vector2 from[GLIDE_MAX];
@@ -327,12 +354,24 @@ static void network_glide(GameState *game, int reset)
             if (found == g->count) continue;
             taken[found] = 1;
             from[i] = Vector2Lerp(g->from[found],g->to[found],game->net.glide);
+            /* The host strikes the blows; here they are only seen to land. */
+            if (kind == GLIDE_ENEMY && game->enemies[i].health < g->health[found])
+                strike_show(game,vector2_make(at.x+game->enemies[i].width/2,at.y+game->enemies[i].height/2),color_make(255,230,144,255),8,FX_HIT);
+        }
+        for (j = 0; j < g->count && kind == GLIDE_ENEMY && kills; j++)
+        {
+            const EnemyInfo *info = &ENEMY_INFO[g->kind[j]];
+            if (taken[j]) continue;
+            strike_show(game,vector2_make(g->to[j].x+info->width/2,g->to[j].y+info->height/2),info->color,20,FX_KILL);
+            game->slain |= 1u << g->kind[j];
+            kills--;
         }
         memcpy(g->from,from,count*sizeof from[0]);
         for (i = 0; i < count; i++)
         {
             const float *place = glide_place(game,kind,i);
             g->to[i] = vector2_make(place[0],place[1]);
+            if (kind == GLIDE_ENEMY) g->health[i] = game->enemies[i].health;
             g->kind[i] = kind == GLIDE_ENEMY ? game->enemies[i].kind : kind == GLIDE_PICKUP ? game->pickups[i].item : game->bolts[i].kind;
         }
         g->count = count;
@@ -384,7 +423,7 @@ static int network_receive(GameState *game, GameConfig *config)
     RunState *r = game->run;
     Vector2 drawn;
     uint32 i, first;
-    int reset;
+    int reset, kills;
     if (!f || !stats.slot)
     {
         net->applied = net->sequence = net->jump = 0;
@@ -427,6 +466,8 @@ static int network_receive(GameState *game, GameConfig *config)
     r->gear = f->gear;
     r->tonics = f->tonics;
     r->wardens = f->wardens;
+    game->chain = f->chain;
+    r->reserved[RESERVED_FORM] = (uint8)f->form;
     game->jumped = self->jumped;
     game->dash_time = self->dash_time;
     game->dash_cooldown = self->dash_cooldown;
@@ -447,6 +488,7 @@ static int network_receive(GameState *game, GameConfig *config)
     r->run_seed = f->seed;
     r->floor = f->floor;
     r->gold = f->gold;
+    kills = reset || f->kills < r->kills ? 0 : (int)(f->kills-r->kills);
     r->kills = f->kills;
     r->run_time = f->run_time;
     r->enemy_count = f->enemy_count;
@@ -460,8 +502,9 @@ static int network_receive(GameState *game, GameConfig *config)
     memcpy(r->inventory,f->inventory,sizeof f->inventory);
     memcpy(game->enemies,f->enemies,f->enemy_count*sizeof(Enemy));
     memcpy(game->pickups,f->pickups,f->pickup_count*sizeof(Pickup));
-    network_glide(game,reset);
+    network_glide(game,reset,kills);
     memcpy(game->surface_y,f->surface_y,sizeof f->surface_y);
+    if (!reset) digs_show(game,f);
     memcpy(game->tiles,f->tiles,sizeof f->tiles);
     if (reset)
     {

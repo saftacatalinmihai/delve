@@ -1095,6 +1095,7 @@ static void test_persistence_and_recovery(void)
     assert(room.run->level == saved_level && room.run->xp == saved_xp);
     assert(room.run->seals == saved_seals && room.run->gear == saved_gear);
     assert(room.run->tonics == saved_tonics && room.run->wardens == saved_wardens);
+    assert(room.run->reserved[RESERVED_FORM] == FLOOR_FORM);
     assert(!memcmp(room.run->inventory, saved_inv, sizeof saved_inv));
     assert(!memcmp(room.surface_y, saved_surface, sizeof saved_surface));
     assert(!memcmp(room.tiles, saved_tiles, sizeof saved_tiles));

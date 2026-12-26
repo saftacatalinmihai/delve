@@ -31,6 +31,8 @@
 #define WIRE_SELF_MAX     96u
 #define WIRE_COMMAND_MAX  104u
 #define WIRE_EDITS_MAX    4096u         /* per tick; more is sent as a key */
+#define WIRE_KIND_BITS    5u            /* of a tile: an edit with its place still fits in three bytes */
+#define WIRE_KIND_MASK    ((1u << WIRE_KIND_BITS) - 1u)
 #define WIRE_BODIES       (ENEMY_MAX + PICKUP_MAX + 128u)
 #define WIRE_TURN         6.28318530718f
 
@@ -230,7 +232,7 @@ static int32 wire_int(WireCoder *c, WireNumber *n, WireModel *sign, int32 value)
 
 /* ---- the shared state ---- */
 enum { WG_SEED, WG_FLOOR, WG_GOLD, WG_KILLS, WG_LEVEL, WG_XP, WG_SEALS, WG_GEAR, WG_TONICS, WG_WARDENS,
-       WG_PORTAL_X, WG_PORTAL_Y, WG_MAX_HEALTH, WG_MOVE_SPEED, WG_JUMP_SPEED, WG_GRAVITY, WG_REACH, WG_MINE_SPEED, WG_ITEMS };
+       WG_PORTAL_X, WG_PORTAL_Y, WG_MAX_HEALTH, WG_MOVE_SPEED, WG_JUMP_SPEED, WG_GRAVITY, WG_REACH, WG_MINE_SPEED, WG_CHAIN, WG_FORM, WG_ITEMS };
 #define WIRE_GLOBALS (WG_ITEMS + ITEM_COUNT)
 
 typedef struct {
@@ -272,7 +274,7 @@ typedef struct {
     WireModel pose[8], pose_left[2], pose_kind[4][4], pose_tick[32], pose_angle[32];
     /* rock */
     WireNumber edit_count, edit_gap;
-    WireModel edit_kind[3][16];
+    WireModel edit_kind[3][32];
     /* bodies: enemies, pickups, bolts */
     WireNumber body_fresh[3];
     WireModel body_off[3][3], body_gone[3], body_meta[3], body_kind[3][32], body_bits[3][4], body_ticks[2][4];
@@ -310,7 +312,7 @@ typedef struct {
     const NetFrame *frame;
     MotionInput input[WIRE_TICKS][DELVE_PLAYERS];
     uint32 edit_count[WIRE_TICKS];
-    uint32 edits[WIRE_TICKS][WIRE_EDITS_MAX];   /* tile index << 4 | kind, ascending */
+    uint32 edits[WIRE_TICKS][WIRE_EDITS_MAX];   /* tile index << WIRE_KIND_BITS | kind, ascending */
     uint8 doubt[DELVE_PLAYERS];                 /* small disagreements seen last time */
     uint8 late[DELVE_PLAYERS];                  /* snapshots since a digger paused */
 } WireTruth;
@@ -360,6 +362,8 @@ static void wire_globals_pack(uint32 *g, const NetFrame *f)
     g[WG_GRAVITY] = wire_float_bits(f->gravity);
     g[WG_REACH] = wire_float_bits(f->reach);
     g[WG_MINE_SPEED] = wire_float_bits(f->mine_speed);
+    g[WG_CHAIN] = f->chain;
+    g[WG_FORM] = f->form;
     for (i = 0; i < ITEM_COUNT; i++) g[WG_ITEMS + i] = f->inventory[i];
 }
 
@@ -422,14 +426,14 @@ static void wire_columns_fill(WireColumns *columns, const WireState *w)
 /* pickup_array_update for one pickup, from what everybody knows. */
 static void wire_pickup_tick(const WireState *w, const WireColumns *columns, WireBody *b, float gravity)
 {
-    float best = 16.0f, to_x = 0, to_y = 0;
+    float pull = loot_reach(w->globals[WG_GEAR]), best = pull * pull, to_x = 0, to_y = 0;
     uint32 hits;
     b->age += WIRE_DT;
     if (b->age > 0.35f)
     {
         float center_x = b->x + PICKUP_SIZE * 0.5f, center_y = b->y + PICKUP_SIZE * 0.5f;
-        uint32 at = (uint32)clamp_int32((int32)(center_x - 4.0f), 0, WORLD_WIDTH - 1) / WIRE_COLUMN;
-        uint32 last = (uint32)clamp_int32((int32)(center_x + 4.0f), 0, WORLD_WIDTH - 1) / WIRE_COLUMN, i;
+        uint32 at = (uint32)clamp_int32((int32)(center_x - pull), 0, WORLD_WIDTH - 1) / WIRE_COLUMN;
+        uint32 last = (uint32)clamp_int32((int32)(center_x + pull), 0, WORLD_WIDTH - 1) / WIRE_COLUMN, i;
         for (; at <= last; at++)
             for (i = columns->first[at]; i; i = columns->next[i])
             {
@@ -439,7 +443,7 @@ static void wire_pickup_tick(const WireState *w, const WireColumns *columns, Wir
             }
     }
     if (best < 0.81f) { b->bits |= BODY_SPENT; return; }
-    if (best < 16.0f)
+    if (best < pull * pull)
     {
         float distance = sqrtf(best);
         b->x += to_x / distance * 16.0f * WIRE_DT;
@@ -620,7 +624,7 @@ static int wire_drop(WireState *w, WireCoder *c, WireBody *b, const WireBody *t,
         for (tick = 0; tick < WIRE_TICKS && !known; tick++)
             for (i = 0; i < digs->count[tick] && !known; i++, n++)
             {
-                tile = digs->edits[tick][i] >> 4;
+                tile = digs->edits[tick][i] >> WIRE_KIND_BITS;
                 if (tick + ticks != WIRE_TICKS || TILE_INFO[digs->before[tick][i]].drop != t->kind) continue;
                 if (fabsf((float)(tile % WORLD_WIDTH) + 0.3f - t->x) + fabsf((float)(tile / WORLD_WIDTH) + 0.3f - t->y) > 1.0f) continue;
                 known = 1;
@@ -631,7 +635,7 @@ static int wire_drop(WireState *w, WireCoder *c, WireBody *b, const WireBody *t,
     at = wire_raw(c, at, wire_bits_for(total));
     if (at >= total) { c->error = 1; return 0; }
     for (tick = 0; at >= digs->count[tick]; tick++) at -= digs->count[tick];
-    tile = digs->edits[tick][at] >> 4;
+    tile = digs->edits[tick][at] >> WIRE_KIND_BITS;
     ticks = WIRE_TICKS - tick;
     fallen = pull * (float)(ticks * (ticks + 1u) / 2u) * WIRE_DT;       /* since it left at -5 */
     b->kind = TILE_INFO[digs->before[tick][at]].drop;
@@ -991,12 +995,12 @@ static int wire_snapshot(WireState *w, WireCoder *c, WireTruth *truth)
         for (i = 0; i < n; i++)
         {
             uint32 edit = truth ? truth->edits[t][i] : 0u, before;
-            at += wire_uint(c, &m->edit_gap, (edit >> 4) - at);
+            at += wire_uint(c, &m->edit_gap, (edit >> WIRE_KIND_BITS) - at);
             if (at >= WORLD_WIDTH * WORLD_HEIGHT) { c->error = 1; return 0; }
             before = w->tiles[at / WORLD_WIDTH][at % WORLD_WIDTH];
-            edit = wire_symbol(c, m->edit_kind[before == TK_AIR ? 0 : before == TK_CACHE ? 1 : 2], edit & 15u, 4u);
+            edit = wire_symbol(c, m->edit_kind[before == TK_AIR ? 0 : before == TK_CACHE ? 1 : 2], edit & WIRE_KIND_MASK, WIRE_KIND_BITS);
             if (edit >= TK_COUNT) { c->error = 1; return 0; }
-            edits[t][i] = at << 4 | edit;
+            edits[t][i] = at << WIRE_KIND_BITS | edit;
             replaced[t][i] = (uint8)before;
             check = (check ^ edits[t][i]) * 16777619u;
         }
@@ -1035,8 +1039,8 @@ static int wire_snapshot(WireState *w, WireCoder *c, WireTruth *truth)
         }
         for (i = 0; i < edit_count[t]; i++)
         {
-            uint32 at = edits[t][i] >> 4;
-            w->tiles[at / WORLD_WIDTH][at % WORLD_WIDTH] = (uint8)(edits[t][i] & 15u);
+            uint32 at = edits[t][i] >> WIRE_KIND_BITS;
+            w->tiles[at / WORLD_WIDTH][at % WORLD_WIDTH] = (uint8)(edits[t][i] & WIRE_KIND_MASK);
         }
         w->dug += edit_count[t];
         wire_bodies_tick(w);
@@ -1081,7 +1085,7 @@ static int wire_snapshot(WireState *w, WireCoder *c, WireTruth *truth)
 
 /* Rock is mostly like the tile above or to the left. The server caches the
    encoded world and follows it with the edits made since. */
-typedef struct { WireModel up[16][8], left[16][2], kind[16][16]; } WireRock;
+typedef struct { WireModel up[32][8], left[32][2], kind[32][32]; } WireRock;
 
 static void wire_rock(WireCoder *c, uint8 (*tiles)[WORLD_WIDTH], WireRock *r)
 {
@@ -1096,7 +1100,7 @@ static void wire_rock(WireCoder *c, uint8 (*tiles)[WORLD_WIDTH], WireRock *r)
             uint32 v = tiles[y][x];
             if (!wire_bit(c, &r->up[up][context], v != up)) v = up;
             else if (left != up && !wire_bit(c, &r->left[up][left == corner], v != left)) v = left;
-            else v = wire_symbol(c, r->kind[up], v, 4u);
+            else v = wire_symbol(c, r->kind[up], v, WIRE_KIND_BITS);
             if (v >= TK_COUNT) { c->error = 1; return; }
             tiles[y][x] = (uint8)v;
         }
@@ -1176,9 +1180,9 @@ static int wire_key_read(WireState *w, const uint8 *in, uint32 length)
     in += rock;
     for (i = 0; i < edits; i++, in += 3)
     {
-        uint32 edit = in[0] | (uint32)in[1] << 8 | (uint32)in[2] << 16, at = edit >> 4;
-        if (at >= WORLD_WIDTH * WORLD_HEIGHT || (edit & 15u) >= TK_COUNT) return 0;
-        w->tiles[at / WORLD_WIDTH][at % WORLD_WIDTH] = (uint8)(edit & 15u);
+        uint32 edit = in[0] | (uint32)in[1] << 8 | (uint32)in[2] << 16, at = edit >> WIRE_KIND_BITS;
+        if (at >= WORLD_WIDTH * WORLD_HEIGHT || (edit & WIRE_KIND_MASK) >= TK_COUNT) return 0;
+        w->tiles[at / WORLD_WIDTH][at % WORLD_WIDTH] = (uint8)(edit & WIRE_KIND_MASK);
     }
     wire_decode_begin(&c, in, length - rock - edits * 3u);
     return wire_key_state(w, &c, &scratch.key);
@@ -1695,6 +1699,8 @@ static uint32 wire_frame(NetFrame *f, const WireState *w, uint32 own_slot)
     f->gravity = wire_bits_float(g[WG_GRAVITY]);
     f->reach = wire_bits_float(g[WG_REACH]);
     f->mine_speed = wire_bits_float(g[WG_MINE_SPEED]);
+    f->chain = g[WG_CHAIN];
+    f->form = g[WG_FORM];
     for (i = 0; i < ITEM_COUNT; i++) f->inventory[i] = g[WG_ITEMS + i];
     return count;
 }

@@ -381,6 +381,20 @@ static void talk_draw(const GameState *game, const GameConfig *config, Camera2D 
         bubble_draw(sign->text, GetWorldToScreen2D(vector2_make(((float)sign->x + 0.5f) * TILE_PIXELS, top * TILE_PIXELS - 1), view),
                     size, w, taken, &count, color_make(222, 176, 116, 255), color_make(58, 36, 28, 255), 1);
     }
+    else
+    {
+        /* Carved stones and altars read like signs, in stone. */
+        int32 x, y;
+        if (stone_near(game, own, &x, &y))
+        {
+            uint32 relic = altar_relic(game, x, y);
+            float top = fabsf(own.x - (float)x - 0.5f) < 1.2f ? fminf((float)y - 0.6f, game->player->y - 0.4f) : (float)y - 0.6f;
+            const char *text = world_tile_get(game, x, y) == TK_TABLET ? carving_text(game, x, y) :
+                               relic == RELIC_COUNT ? "60 gold. You have every relic." : TextFormat("%s: %s", RELICS[relic].name, RELICS[relic].effect);
+            bubble_draw(text, GetWorldToScreen2D(vector2_make(((float)x + 0.5f) * TILE_PIXELS, top * TILE_PIXELS - 1), view),
+                        size, w, taken, &count, color_make(196, 218, 232, 255), color_make(26, 36, 56, 255), 1);
+        }
+    }
     if (!network_active(game) || !config->show_chat) return;
     for (n = 1; n <= back; n++)                             /* the latest first */
     {

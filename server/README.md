@@ -149,14 +149,14 @@ Put it right and start it again. Until then the game goes by the word list.
 
 ### Updating
 
-The save format is independent of the wire protocol. A world written by this server loads in the previous one and the other way round.
+The save format is independent of the wire protocol. A world from the previous server loads in this one, and its current floor stays as it was made. **The other way round does not work since protocol 0x444c5608:** worlds have altars and carved stones now, and a server from before refuses to start with kinds of tiles and foes it does not know. To go back past that version, restore the archived `data/world.marshal*` along with the binaries.
 
 1. Build and test from a clean checkout. Rebuilding does not deploy.
 2. Archive the staged binaries, `run-gateway.sh` and `data/world.marshal*`, which includes the players' file. Keep that archive private.
 3. Replace the staged binaries together. The page and the server must have the same protocol (`delve-server --schema`); an open tab from an older version reloads itself once.
 4. `systemctl --user restart delve-public.service`, then check `/healthz` and join with two browsers.
 
-To roll back, stop the service, restore the archived binaries and `run-gateway.sh`, keep the **current** `data/world.marshal*`, and start it again. A server from before `world.marshal.players` ignores that file and the cookie, and the next one that knows them picks both up again.
+To roll back, stop the service, restore the archived binaries and `run-gateway.sh`, keep the **current** `data/world.marshal*` (except as said above), and start it again. A server from before `world.marshal.players` ignores that file and the cookie, and the next one that knows them picks both up again.
 
 ### Carrying a world out of a running server
 

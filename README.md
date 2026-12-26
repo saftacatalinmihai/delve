@@ -4,10 +4,10 @@ A roguelike 2D mining platformer in the spirit of Terraria, written in plain C o
 raylib, with every tunable stored in a live [Marshal](vendor/marshal) schema and
 edited in-game through the Seduce-style radial UI (`marshal_raylib_ui.h`).
 
-Each run is a new procedural world. Break three sun chests to wake the Hollow
-Warden. Its eye flashes before a fan of bolts; watch for the faster second phase.
-Kill it to pull the violet gate up to you, or find the original exit deep below.
-The gate leads to a harder floor. Death ends solo runs; co-op players respawn.
+Each run is a new procedural world. Break three sun chests to wake the floor's
+guardian. Its eye flashes before it fires; watch for the faster second phase.
+Kill it to pull the violet gate up to you and to raise three altars, or find the
+original exit deep below. The gate leads to a harder floor. Death ends solo runs; co-op players respawn.
 
 **First descent:** hold the left mouse button on the glowing chest to your right.
 Open the field forge with C, make a copper drill, then hold S. Follow the mint
@@ -16,6 +16,23 @@ walk closer or mine manually if the next chest is out of reach. Gather ore for
 the forge, hunt slimes, bats and fire wisps, and earn XP from ore, chests and
 enemies. A level adds one heart, and even levels also raise weapon damage.
 Level 20 is the cap. Gear, consumables, gold and levels travel between floors.
+
+**No two runs alike** (`src/depths.h`):
+
+- **Relics:** a guardian leaves three on altars. Hold the pick on one to take it; the
+  others crumble. There are twelve, they last for the run, and they combine: the Arena
+  stone makes the fallen take their neighbours along, Hot reload turns each of those
+  into another dash.
+- **Guardians** take turns: the Hollow Warden, the Allocator, the Complexity Demon.
+- **Twists:** from the second floor on, every floor bends one rule, such as its gravity,
+  its ore or your light. The floor's title says which.
+- **Chains:** kill again within 4.5 seconds and foes pay more. Every fifth drops a heart.
+  Alone, a blow ends the chain.
+- **Secrets:** every floor hides a closed room, and something on that floor knows the way.
+  Carved stones are worth reading. There are things nobody tells you about.
+- **The miner's log** (`L`, or tap **?** twice) keeps what you have found between runs:
+  48 discoveries, and every twelve add a tonic to the start of a solo run. It is a line
+  of text in `<save>.log`, or in the browser's `localStorage`; the server has none of it.
 
 The field forge has seven recipes: speed up mining, temper the Dawnblade,
 add a second arrow, unlock the homing Prism rod, double-jump with Sky boots,
@@ -220,7 +237,8 @@ and settings aren't kept between visits in the browser.
 | R / Enter / click | new run after death |
 | T | talk to other players: the line hangs over your miner, or is listed at the left for those too far away to see you |
 | G | write on a sign at your feet; without text the sign there is taken away |
-| H / Esc | field notes: every control, and pauses a solo run (Esc also closes the forge) |
+| H / Esc | field notes: every control, and pauses a solo run (H again shows the log; Esc also closes the forge) |
+| L | the miner's log |
 
 ### Live tuning (Marshal UI)
 
@@ -324,6 +342,8 @@ src/multiplayer.*   co-op session, simulation and prediction
 src/talk.*          chat lines and signs: rules, text field, drawing
 lib/marshal_stream/ standalone UDP replication and delta codec
 tests/multiplayer.c headless tests and capacity measurements
+src/depths.h        relics, floor twists, guardians, hidden rooms, carved stones
+src/logbook.h       what this player has found, kept between runs
 src/interface.h     title, HUD, loot messages, objective pointer, forge, field notes and run summary
 src/sky.h           procedural parallax scenery and per-floor palettes
 src/sound.h         score, voice mixer and effects (desktop polling, Web Audio pull)

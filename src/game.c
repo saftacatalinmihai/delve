@@ -479,12 +479,16 @@ typedef enum {
     TK_BEDROCK,
     TK_PORTAL,
     TK_CACHE,
+    TK_HEART,       /* never a tile: a heart on the ground */
+    TK_ALTAR,       /* offers a relic */
+    TK_TABLET,      /* a carved stone */
     TK_COUNT
 } TileKind;
 
-/* Items are tile kinds plus a few that only exist as pickups. */
-#define ITEM_HEART  TK_COUNT
-#define ITEM_COUNT  (TK_COUNT + 1)
+/* Items are the tile kinds up to the heart. The inventory in every save has this
+   many places, so tiles that nobody can carry come after them. */
+#define ITEM_HEART  TK_HEART
+#define ITEM_COUNT  (TK_HEART + 1)
 
 typedef struct {
     const char *name;
@@ -514,6 +518,9 @@ static const TileInfo TILE_INFO[TK_COUNT] = {
     { "Bedrock", {  38,  34,  44, 255 }, 1, 0.00f, 0.00f, {   0,   0,   0,   0 }, TK_AIR,     0 },
     { "Portal",  { 168,  92, 255, 255 }, 0, 0.00f, 0.95f, { 170, 100, 255, 255 }, TK_AIR,     0 },
     { "Sun chest",{ 255, 188, 58, 255 }, 0, 0.45f, 0.92f, { 255, 185,  76, 255 }, TK_AIR,     0 },
+    { "Heart",   { 232,  52,  72, 255 }, 0, 0.00f, 0.00f, {   0,   0,   0,   0 }, TK_AIR,     0 },
+    { "Altar",   { 120, 255, 214, 255 }, 0, 1.60f, 0.55f, { 120, 235, 214, 255 }, TK_AIR,     0 },
+    { "Tablet",  { 150, 196, 214, 255 }, 0, 0.00f, 0.22f, { 110, 170, 220, 255 }, TK_AIR,     0 },
 };
 
 #define HOTBAR_COUNT 4u
@@ -562,6 +569,8 @@ typedef enum {
     EK_BAT,
     EK_WISP,
     EK_WARDEN,
+    EK_BUG,         /* a heisenbug: drifts through rock, but not while somebody looks at it */
+    EK_POINTER,     /* a stray pointer: runs away with gold */
     EK_COUNT
 } EnemyKind;
 
@@ -577,6 +586,8 @@ static const EnemyInfo ENEMY_INFO[EK_COUNT] = {
     { 0.8f, 0.60f, 4, { 130,  90, 160, 255 } },    /* EK_BAT */
     { 0.9f, 0.90f, 7, { 255, 115, 68, 255 } },      /* EK_WISP */
     { 2.4f, 2.6f, 76, { 175, 103, 255, 255 } },     /* EK_WARDEN */
+    { 0.9f, 0.90f, 6, { 116, 240, 226, 255 } },     /* EK_BUG */
+    { 0.7f, 0.70f, 9, { 255, 214, 84, 255 } },      /* EK_POINTER */
 };
 
 /* Enemy, Pickup and Player live inside the save's Marshal handle (section 9),
@@ -681,12 +692,12 @@ typedef struct {
     uint8  touch_place;              /* touch "place" toggle: touches in the world place blocks instead of mining */
     uint8  clean_exit;               /* set as the game closes, after everything is on disk; cleared on open */
     uint8  frame_open;               /* set while a frame changes the run; a crash that leaves it set left the frame half applied */
-    uint8  reserved[3];              /* explicit tail padding: the uint64s make the struct 8-aligned */
+    uint8  reserved[3];              /* [RESERVED_FORM] is how the floor was made (depths.h); the rest pads */
     uint32 level;
     uint32 xp;
     uint32 seals;
     uint32 weapon;
-    uint32 gear;
+    uint32 gear;                     /* GEAR() from the forge, RELIC() from altars */
     uint32 tonics;
     uint32 wardens;
 } RunState;
@@ -763,13 +774,23 @@ typedef struct {
     uint8 jumped;
     float slash_time;
     float impact_time;
+    uint32 chain;                /* kills in a row, the party's together */
+    float chain_time;            /* left for the next one */
+    Vector2 blasts[32];          /* where the Arena stone's work waits for the next tick */
+    uint32 blast_count;
     uint8 title, forge_open, show_map, wait_release;
     int32 recipe;
     char notice[96];
     float notice_time;
     /* What the HUD last saw, so it can report changes. Not saved. */
     uint32 last_mode, seen_floor, previous_best, forge_told;
-    uint32 seen_items[TK_COUNT];
+    uint32 seen_items[ITEM_COUNT];
+    uint32 seen_gear, seen_chain, seen_seals, seen_level;
+    float chain_left;            /* what the meter over the miner shows */
+    uint64 found;                /* the miner's log, one bit per discovery: kept between runs (logbook.h) */
+    uint8 log_read, hollow_heard;
+    uint32 slain;                /* 1 << EnemyKind of what fell since the log looked */
+    float idle_time;
     float mode_time, floor_time;
     struct { uint8 item; uint32 count; float time; } gains[4];
 
@@ -849,15 +870,8 @@ static void world_circle_carve(GameState *game, float center_x, float center_y, 
     }
 }
 
-/* The same seed locates the three shrines for generation, compass and boss AI. */
-static Vector2 shrine(const GameState *game, uint32 index)
-{
-    int32 side = (game->run->run_seed ^ game->run->floor) & 1u ? 1 : -1;
-    int32 x = WORLD_WIDTH/2;
-    if (index == 0) return vector2_make(x + 3, game->surface_y[x + 3] - 1);
-    if (index == 1) return vector2_make(x + side * 4, game->surface_y[x] + 15);
-    return vector2_make(x - side * 6, game->surface_y[x] + 44);
-}
+#include "depths.h"
+#include "logbook.h"
 
 static void world_generate(GameState *game, const GameConfig *config)
 {
@@ -868,6 +882,7 @@ static void world_generate(GameState *game, const GameConfig *config)
 
     seed = hash_uint32(game->run->run_seed * 7919u + game->run->floor * 104729u + 1u);
     rng = seed | 1u;
+    game->run->reserved[RESERVED_FORM] = FLOOR_FORM;
 
     /* 1. Surface height per column: broad hills plus small bumps. */
     for (x = 0; x < WORLD_WIDTH; x++)
@@ -937,7 +952,8 @@ static void world_generate(GameState *game, const GameConfig *config)
     }
 
     /* 5. Ore veins: richer ores deeper down. */
-    count = (uint32)((float)(WORLD_WIDTH * WORLD_HEIGHT) / 240.0f * config->ore_density);
+    count = (uint32)((float)(WORLD_WIDTH * WORLD_HEIGHT) / 240.0f * config->ore_density *
+                     (floor_twist(game->run) == TWIST_RICH ? 2.0f : 1.0f));
     for (i = 0; i < count; i++)
     {
         x = (int32)rng_below(&rng, WORLD_WIDTH);
@@ -1036,6 +1052,7 @@ static void world_generate(GameState *game, const GameConfig *config)
         }
         world_tile_set(game, cx, cy, TK_CACHE);
     }
+    depths_build(game);
 }
 
 /* ============================================================================
@@ -1142,9 +1159,12 @@ static uint32 level_cost(const RunState *run)
     return 12u + 6u * run->level;
 }
 
+/* Browsers fly loot to miners by themselves: wire.h uses this too. */
+static float loot_reach(uint32 gear) { return gear & RELIC(RELIC_CACHE) ? 8.0f : 4.0f; }
+
 static int32 health_limit(const RunState *run, const GameConfig *config)
 {
-    return config->max_health + (int32)run->level - 1;
+    return config->max_health + (int32)run->level - 1 + (has_relic(run, RELIC_STRUCT) ? 4 : 0);
 }
 
 #define LEVEL_CAP 20u
@@ -1276,6 +1296,22 @@ static uint32 game_score(const GameState *game)
     return game->run->gold + (game->run->floor - 1u) * 100u + game->run->kills * 5u;
 }
 
+/* Only with enemy_count below ENEMY_MAX. */
+static Enemy *enemy_add(GameState *game, uint8 kind, float x, float y, int32 health, float hop_timer)
+{
+    Enemy *e = &game->enemies[game->run->enemy_count++];
+    e->kind = kind;
+    e->width = ENEMY_INFO[kind].width;
+    e->height = ENEMY_INFO[kind].height;
+    e->x = x;
+    e->y = y;
+    e->vx = e->vy = e->hurt_timer = e->phase = 0;
+    e->health = health;
+    e->hop_timer = hop_timer;
+    e->on_ground = 0;
+    return e;
+}
+
 /* Builds the current floor and puts the player at its entrance. */
 static void stick_clear(GameState *game)
 {
@@ -1299,7 +1335,7 @@ static void floor_enter(GameState *game, const GameConfig *config)
             Guest *g = &game->net.frame.guests[slot];
             if (!g->id) continue;
             player_reset_at_spawn(game, &g->body, slot);
-            player_heal(&g->body,3,config->max_health);
+            player_heal(&g->body,3,health_limit(game->run,config));
             g->tool.progress = 0;
             g->tool.x = g->tool.y = -1;
         }
@@ -1316,6 +1352,9 @@ static void floor_enter(GameState *game, const GameConfig *config)
     game->run->mine_y = -1;
     game->run->mine_progress = 0.0f;
     game->bolt_count = 0;
+    game->blast_count = 0;
+    game->chain = 0;
+    game->chain_time = 0;
     game->dash_time = game->dash_cooldown = 0;
     game->jumped = 0;
     game->slash_time = 0.0f;
@@ -1326,16 +1365,8 @@ static void floor_enter(GameState *game, const GameConfig *config)
     /* A visible first encounter, not a random wait for an off-screen spawn. */
     if (config->enemy_cap && config->enemy_spawn_rate > 0)
     {
-        Enemy *e = &game->enemies[game->run->enemy_count++];
-        e->kind = EK_SLIME;
-        e->width = ENEMY_INFO[e->kind].width;
-        e->height = ENEMY_INFO[e->kind].height;
-        e->x = WORLD_WIDTH/2 - (game->run->floor == 1 ? 7 : 9);
-        e->y = game->surface_y[(int32)e->x] - 1;
-        e->health = 4 + (int32)game->run->floor*2;
-        e->vx = e->vy = e->hurt_timer = e->phase = 0;
-        e->on_ground = 0;
-        e->hop_timer = 3;
+        int32 x = WORLD_WIDTH/2 - (game->run->floor == 1 ? 7 : 9);
+        enemy_add(game, EK_SLIME, x, game->surface_y[x] - 1, 4 + (int32)game->run->floor*2, 3);
     }
     game->drag_mode = DM_NONE;
     game->camera.target = Vector2Scale(player_center(game->player), TILE_PIXELS);
@@ -1350,7 +1381,7 @@ static void run_start(GameState *game, const GameConfig *config)
     game->run->floor = 1u;
     game->run->weapon = BLADE;
     game->run->gear = 0;
-    game->run->tonics = 2;
+    game->run->tonics = 2 + log_tonics(game->found);
     game->run->wardens = 0;
     game->run->show_help = 0;
     game->forge_open = 0;
@@ -1413,6 +1444,9 @@ static void game_state_init(GameState *game, const GameConfig *config)
     game->recipe = 0;
     game->last_mode = GM_PLAYING;
     game->seen_floor = game->forge_told = game->previous_best = 0;
+    game->chain = game->seen_chain = game->blast_count = game->slain = 0;
+    game->chain_time = game->chain_left = game->idle_time = 0;
+    game->found = 0;
     game->mode_time = game->floor_time = 0;
     memset(game->gains, 0, sizeof game->gains);
 #if defined(__EMSCRIPTEN__)
@@ -1432,6 +1466,16 @@ static void player_damage(GameState *game, Player *player, int32 amount, float f
 {
     if (game->predicting) return;
     if (player->invulnerable_timer > 0.0f || game->run->mode != GM_PLAYING || amount <= 0) return;
+    if (has_relic(game->run, RELIC_NIL) && rng_below(&game->run->rng_state, 4u) == 0u)
+    {
+        Vector2 at = player_center(player);
+        player->invulnerable_timer = 0.6f;
+        sound_play(&game->sound, FX_DASH);
+        particle_burst(game, at.x, at.y, RELICS[RELIC_NIL].color, 16u, 5.0f);
+        return;
+    }
+    if (has_relic(game->run, RELIC_UNDEFINED)) amount *= 2;
+    if (!network_active(game)) game->chain = 0;     /* a party would lose its chain to anybody's stumble */
     sound_play(&game->sound, FX_HURT);
     player->health -= amount;
     player->invulnerable_timer = 0.9f;
@@ -1557,31 +1601,83 @@ static void warden_awaken(GameState *game)
 {
     RunState *r = game->run;
     if (r->enemy_count == ENEMY_MAX) enemy_remove(game, 0);
-    Enemy *e = &game->enemies[r->enemy_count++];
-    e->kind = EK_WARDEN;
-    e->width = ENEMY_INFO[EK_WARDEN].width;
-    e->height = ENEMY_INFO[EK_WARDEN].height;
-    e->x = game->player->x + 5;
-    e->y = game->player->y - 4;
-    e->health = warden_health(r);
-    e->vx = e->vy = e->hurt_timer = e->phase = 0;
-    e->on_ground = 0;
-    e->hop_timer = 2.1f;
+    enemy_add(game, EK_WARDEN, game->player->x + 5, game->player->y - 4, warden_health(r), 2.1f);
     sound_play(&game->sound, FX_BOSS);
     game->shake = .9f;
-    announce(game, "THE HOLLOW WARDEN    Dodge the volley!");
+    announce(game, TextFormat("%s    %s", GUARDIANS[floor_guardian(r)].name, GUARDIANS[floor_guardian(r)].advice));
 }
 
+static Player *nearest_player(GameState *game, float x, float y);
+
+/* Three relics on the far side of the miner from the gate: take one, the others crumble. */
+static void altars_raise(GameState *game)
+{
+    RunState *r = game->run;
+    int32 away = (float)r->portal_x > game->player->x ? -1 : 1, foot = r->portal_y + 2, i, x, y;
+    int32 first = clamp_int32((int32)game->player->x + away * 2, 8, WORLD_WIDTH - 9);
+    for (i = 0; i <= 6; i++)
+    {
+        x = first + away * i;
+        for (y = foot - 2; y <= foot; y++) if (world_tile_get(game, x, y) != TK_PORTAL) world_tile_set(game, x, y, TK_AIR);
+        if (!world_tile_is_solid(game, x, foot + 1)) world_tile_set(game, x, foot + 1, TK_STONE);
+    }
+    for (i = 0; i < 3; i++) world_tile_set(game, first + away * (1 + i * 2), foot, TK_ALTAR);
+}
+
+static void altar_take(GameState *game, int32 x, int32 y)
+{
+    RunState *r = game->run;
+    uint32 relic = altar_relic(game, x, y);
+    int32 other;
+    sound_play(&game->sound, FX_FORGE);
+    if (relic < RELIC_COUNT)
+    {
+        r->gear |= RELIC(relic);
+        if (relic == RELIC_STRUCT) player_heal(game->player, 4, game->player->health + 4);
+    }
+    else r->gold += 60;
+    particle_burst(game, (float)x + 0.5f, (float)y + 0.5f, relic < RELIC_COUNT ? RELICS[relic].color : GOLD, 40u, 11.0f);
+    for (other = x - 4; other <= x + 4; other++)
+        if (other != x && world_tile_get(game, other, y) == TK_ALTAR)
+        {
+            world_tile_set(game, other, y, TK_AIR);
+            particle_burst(game, (float)other + 0.5f, (float)y + 0.5f, TILE_INFO[TK_STONE].color, 12u, 4.0f);
+        }
+}
+
+/* The miner who most likely struck the blow: a bolt does not say whose it was. */
+static void dash_ready(GameState *game, float x, float y)
+{
+    Player *p = nearest_player(game, x, y);
+    if (p == game->player) game->dash_cooldown = 0;
+    else ((Guest *)p)->dash_cooldown = 0;           /* body is a guest's first member */
+}
+
+#define CHAIN_SECONDS 4.5f
 static void enemy_kill(GameState *game, uint32 index)
 {
     Enemy *enemy = &game->enemies[index];
+    Vector2 at = vector2_make(enemy->x + enemy->width * 0.5f, enemy->y + enemy->height * 0.5f);
+    uint32 twist = floor_twist(game->run), bounty = 1u + game->run->floor;
     particle_burst(game, enemy->x + enemy->width * 0.5f, enemy->y + enemy->height * 0.5f, ENEMY_INFO[enemy->kind].color, 20u, 9.0f);
     game->shake = fmaxf(game->shake, 0.35f);
-    if (rng_float(&game->run->rng_state) < 0.3f) pickup_spawn(game, ITEM_HEART, enemy->x + enemy->width * 0.5f, enemy->y);
+    game->chain++;
+    game->chain_time = CHAIN_SECONDS;
+    game->slain |= 1u << enemy->kind;
+    bounty += (game->chain < 12u ? game->chain : 12u) / 2u;
+    if (enemy->kind == EK_POINTER)
+    {
+        bounty += 20u + 8u * game->run->floor;
+        game->run->tonics++;
+    }
+    if (game->chain % 5u == 0u) pickup_spawn(game, ITEM_HEART, at.x, at.y);
+    if (has_relic(game->run, RELIC_RELOAD)) dash_ready(game, at.x, at.y);
+    if (has_relic(game->run, RELIC_ARENA) && game->blast_count < ARRAY_COUNT(game->blasts)) game->blasts[game->blast_count++] = at;
+    if (rng_float(&game->run->rng_state) < (has_relic(game->run, RELIC_FREE) ? 0.6f : 0.3f)) pickup_spawn(game, ITEM_HEART, enemy->x + enemy->width * 0.5f, enemy->y);
     if (rng_float(&game->run->rng_state) < 0.5f) pickup_spawn(game, TK_TORCH, enemy->x + enemy->width * 0.5f, enemy->y);
     if (enemy->kind == EK_WISP) pickup_spawn(game,TK_CRYSTAL,enemy->x,enemy->y);
-    game->run->gold += 1u + game->run->floor;
-    gain_xp(game, 6u);
+    game->run->gold += bounty * (twist == TWIST_DARK ? 2u : 1u);
+    gain_xp(game, enemy->kind != EK_WARDEN && twist == TWIST_LOOP ? 12u : 6u);
     sound_play(&game->sound, FX_KILL);
     game->run->kills++;
     if (enemy->kind == EK_WARDEN)
@@ -1603,8 +1699,9 @@ static void enemy_kill(GameState *game, uint32 index)
         r->inventory[TK_CRYSTAL] += 3;
         r->gold += 40;
         game->bolt_count = 0;
+        altars_raise(game);
         gain_xp(game, 32);
-        announce(game, "WARDEN FALLEN    +40 gold    Enter the violet gate");
+        announce(game, "GUARDIAN FALLEN    +40 gold    Choose one relic");
     }
     enemy_remove(game, index);
 }
@@ -1612,6 +1709,8 @@ static void enemy_kill(GameState *game, uint32 index)
 static void enemy_hit(GameState *game, uint32 index, int32 damage, float push)
 {
     Enemy *e = &game->enemies[index];
+    if (has_relic(game->run, RELIC_UNDEFINED)) damage *= 2;
+    if (e->kind == EK_POINTER) game->run->gold += 3;        /* it spills some at every blow */
     sound_play(&game->sound, FX_HIT);
     e->health -= damage;
     e->hurt_timer = 0.15f;
@@ -1620,6 +1719,25 @@ static void enemy_hit(GameState *game, uint32 index, int32 damage, float push)
     game->impact_time = 0.045f;
     particle_burst(game, e->x + e->width/2, e->y + e->height/2, color_make(255,230,144,255), 8u, 7.0f);
     if (e->health <= 0) enemy_kill(game, index);
+}
+
+/* One ring of the Arena stone per tick, so that a crowd goes up as a wave. */
+static void blasts_update(GameState *game)
+{
+    uint32 count = game->blast_count, i, j;
+    Vector2 at[ARRAY_COUNT(game->blasts)];
+    memcpy(at, game->blasts, count * sizeof at[0]);
+    game->blast_count = 0;                  /* whoever falls now lines up for the next tick */
+    for (i = 0; i < count; i++)
+    {
+        particle_burst(game, at[i].x, at[i].y, RELICS[RELIC_ARENA].color, 24u, 12.0f);
+        for (j = game->run->enemy_count; j-- > 0;)
+        {
+            const Enemy *e = &game->enemies[j];
+            float dx = e->x + e->width * 0.5f - at[i].x, dy = e->y + e->height * 0.5f - at[i].y;
+            if (dx * dx + dy * dy < 3.5f * 3.5f) enemy_hit(game, j, 4 + (int32)game->run->floor, 6.0f * signf(dx));
+        }
+    }
 }
 
 static void bolt_launch(GameState *game, Vector2 start, float angle, float speed, int32 damage, uint8 kind)
@@ -1632,8 +1750,6 @@ static void bolt_launch(GameState *game, Vector2 start, float angle, float speed
     b->damage = damage;
     b->kind = kind;
 }
-
-static Player *nearest_player(GameState *game, float x, float y);
 
 static void bolts_update(GameState *game, float dt)
 {
@@ -1674,9 +1790,11 @@ static void bolts_update(GameState *game, float dt)
             else for (uint32 j=0; j<game->run->enemy_count; j++)
             {
                 Enemy *e = &game->enemies[j];
+                int through = b->kind == BOW && has_relic(game->run, RELIC_RING);
                 if (!point_in_box(b->at.x,b->at.y,e->x-.2f,e->y-.2f,e->width+.4f,e->height+.4f)) continue;
+                if (through && e->hurt_timer > 0) continue;         /* it is still inside the last one */
                 enemy_hit(game,j,b->damage,signf(b->velocity.x)*4);
-                b->life = 0;
+                if (!through) b->life = 0;
                 break;
             }
         }
@@ -1725,7 +1843,7 @@ static int tile_ray_hit(const GameState *game, Vector2 origin, Vector2 direction
                 kind = world_tile_get(game,x,y);
             }
         }
-        if (kind == TK_AIR || kind == TK_PORTAL) continue;
+        if (kind == TK_AIR || kind == TK_PORTAL || kind == TK_TABLET) continue;
         if (TILE_INFO[kind].hardness <= 0) return 0;
         Vector2 cell = vector2_make(x + .5f, y + .5f);
         if (Vector2Distance(origin, cell) > reach) return 0;
@@ -1741,6 +1859,7 @@ static void weapon_fire(GameState *game, const GameConfig *config, float angle, 
     Player *p = game->player;
     Vector2 center = player_center(p);
     int32 power = (int32)(r->level/2 + r->floor/2);
+    float haste = has_relic(r, RELIC_IMMEDIATE) ? 0.67f : 1.0f, push = has_relic(r, RELIC_CLUB) ? 20.0f : 11.0f;
     if (p->attack_cooldown > 0) return;
     game->slash_time = 0;
     p->swing_angle = angle;
@@ -1748,21 +1867,22 @@ static void weapon_fire(GameState *game, const GameConfig *config, float angle, 
     if (weapon != BLADE)
     {
         int prism = weapon == PRISM;
-        int n = prism ? 3 : (r->gear & GEAR(TWIN)) ? 2 : 1;
+        int n = (prism ? 3 : (r->gear & GEAR(TWIN)) ? 2 : 1) + has_relic(r, RELIC_UNROLL);
         for (int i=0; i<n; i++)
         {
             float spread = (i - (n-1)*.5f) * (prism ? .65f : .07f);
             bolt_launch(game, center, angle+spread, prism ? 20 : 32, (prism ? 2 : 3) + power, (uint8)weapon);
         }
         sound_play(&game->sound, prism ? FX_MAGIC : FX_BOW);
-        p->attack_cooldown = prism ? .74f : .39f;
+        p->attack_cooldown = (prism ? .74f : .39f) * haste;
         p->swing_timer = 0;
         return;
     }
     if (r->gear & GEAR(EDGE)) power += 4;
+    if (has_relic(r, RELIC_CLUB)) power += 3;
     p->swing_timer = game->slash_time = 0.21f;
     sound_play(&game->sound, FX_SLASH);
-    p->attack_cooldown = 0.33f;
+    p->attack_cooldown = 0.33f * haste;
     int stick_attack = game->stick_enemy >= 0;
     /* Descending order: a dead foe is replaced by one we have already struck. */
     for (uint32 i = r->enemy_count; i-- > 0;)
@@ -1773,7 +1893,7 @@ static void weapon_fire(GameState *game, const GameConfig *config, float angle, 
         if (distance > fminf(4.0f, config->reach) + e->width/2) continue;
         if (distance > 1.0f && x*cosf(angle) + y*sinf(angle) < 0.24f*distance) continue;
         if (stick_attack && tile_ray_hit(game,player_center(game->player),vector2_make(x,y),1,NULL)) continue;
-        enemy_hit(game, i, 4 + power, 11.0f * signf(x));
+        enemy_hit(game, i, 4 + power, push * signf(x));
     }
 }
 
@@ -1798,6 +1918,13 @@ static Player *nearest_player(GameState *game, float x, float y)
         }
     }
     return best;
+}
+
+static int enemy_of_kind(const GameState *game, uint8 kind)
+{
+    uint32 i;
+    for (i = 0; i < game->run->enemy_count; i++) if (game->enemies[i].kind == kind) return 1;
+    return 0;
 }
 
 static void enemy_spawn_try(GameState *game, const GameConfig *config)
@@ -1829,6 +1956,12 @@ static void enemy_spawn_try(GameState *game, const GameConfig *config)
 
         kind = (y > game->surface_y[x] + 8 && rng_float(&game->run->rng_state) < 0.5f) ? EK_BAT : EK_SLIME;
         if (kind == EK_BAT && rng_float(&game->run->rng_state) < .38f) kind = EK_WISP;
+        if (y > game->surface_y[x] + 8)
+        {
+            float odds = rng_float(&game->run->rng_state), bugs = floor_twist(game->run) == TWIST_BUGS ? 0.5f : game->run->floor > 1u ? 0.1f : 0.0f;
+            if (odds < bugs) kind = EK_BUG;
+            else if (odds > 0.96f && !enemy_of_kind(game, EK_POINTER)) kind = EK_POINTER;
+        }
         if (kind == EK_SLIME)
         {
             /* drop to the ground below */
@@ -1837,21 +1970,18 @@ static void enemy_spawn_try(GameState *game, const GameConfig *config)
             y = floor_y;
         }
 
-        enemy = &game->enemies[game->run->enemy_count++];
-        enemy->kind = kind;
-        enemy->on_ground = 0;
-        enemy->width = ENEMY_INFO[kind].width;
-        enemy->height = ENEMY_INFO[kind].height;
-        enemy->x = (float)x;
-        enemy->y = (float)y + 1.0f - enemy->height - 0.01f;
-        enemy->vx = 0.0f;
-        enemy->vy = 0.0f;
-        enemy->health = (int32)((float)ENEMY_INFO[kind].base_health * health_scale) + (int32)game->run->floor * 2;
-        enemy->hop_timer = rng_range(&game->run->rng_state, 0.3f, 1.2f);
-        enemy->hurt_timer = 0.0f;
-        enemy->phase = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);
+        enemy = enemy_add(game, kind, (float)x, (float)y + 1.0f - ENEMY_INFO[kind].height - 0.01f,
+                          (int32)((float)ENEMY_INFO[kind].base_health * health_scale) + (int32)game->run->floor * 2,
+                          rng_range(&game->run->rng_state, 0.3f, 1.2f));
+        if (kind != EK_POINTER) enemy->phase = rng_range(&game->run->rng_state, 0.0f, 2.0f * PI);     /* a pointer's counts its life */
         return;
     }
+}
+
+static int enemy_watched(const Enemy *enemy, const Player *player)
+{
+    float dx = player->x + player->width * 0.5f - (enemy->x + enemy->width * 0.5f);
+    return player->facing_left == (dx > 0.0f);
 }
 
 static void enemy_array_update(GameState *game, const GameConfig *config, float dt)
@@ -1867,11 +1997,16 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
     speed = config->enemy_speed * (1.0f + 0.06f * (float)(game->run->floor - 1u));
     damage = DIFFICULTY_DAMAGE[config->difficulty] + (int32)(game->run->floor / 4u);
 
+    if (game->blast_count) blasts_update(game);
+    game->chain_time -= dt;
+    if (game->chain_time <= 0.0f) game->chain = 0;
+
     /* spawning */
     game->run->spawn_timer -= dt;
     if (game->run->spawn_timer <= 0.0f)
     {
         float rate = config->enemy_spawn_rate * DIFFICULTY_SPAWN_SCALE[config->difficulty] * (1.0f + 0.25f * (float)(game->run->floor - 1u));
+        if (floor_twist(game->run) == TWIST_LOOP) rate *= 2.0f;
         game->run->spawn_timer = (rate > 0.001f) ? rng_range(&game->run->rng_state, 0.5f, 1.5f) / rate : 1.0f;
         if (rate > 0.001f && game->run->enemy_count < (uint32)config->enemy_cap) enemy_spawn_try(game, config);
     }
@@ -1888,6 +2023,11 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
         if (distance > 80.0f && enemy->kind != EK_WARDEN)
         {
             enemy_remove(game, i);    /* too far away to matter */
+            continue;
+        }
+        if (enemy->kind == EK_POINTER && enemy->phase > 22.0f)
+        {
+            enemy_remove(game, i);    /* it got away */
             continue;
         }
 
@@ -1919,10 +2059,22 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
                 if (enemy->hop_timer <= 0)
                 {
                     Vector2 at = vector2_make(center.x-dx, center.y-dy);
-                    int count = boss ? (enraged ? 3 : 2) : 0;
-                    for (int j=-count; j<=count; j++)
-                        bolt_launch(game, at, atan2f(dy,dx) + j*.32f, enraged ? 9 : 7, damage, HOSTILE);
-                    enemy->hop_timer = boss ? (enraged ? 1.18f : 1.75f) : 2.65f;
+                    uint32 form = boss ? floor_guardian(game->run) : GUARDIAN_WARDEN;
+                    float aim = atan2f(dy,dx), pace = enraged ? 9 : 7;
+                    if (form == GUARDIAN_DEMON)
+                    {
+                        /* A whole ring, turned a little further each time: stand in a gap, not still. */
+                        int count = enraged ? 16 : 12;
+                        for (int j=0; j<count; j++) bolt_launch(game, at, enemy->phase + (float)j*2.0f*PI/(float)count, pace-1, damage, HOSTILE);
+                    }
+                    else
+                    {
+                        int count = !boss ? 0 : form == GUARDIAN_ALLOCATOR ? 1 : enraged ? 3 : 2;
+                        for (int j=-count; j<=count; j++) bolt_launch(game, at, aim + j*.32f, pace, damage, HOSTILE);
+                    }
+                    if (form == GUARDIAN_ALLOCATOR && game->run->enemy_count < (enraged ? 14u : 10u))
+                        enemy_add(game, enraged ? EK_BAT : EK_SLIME, at.x, at.y, 3 + (int32)game->run->floor, 0.6f);
+                    enemy->hop_timer = boss ? (enraged ? 1.18f : 1.75f) + (form == GUARDIAN_WARDEN ? 0.0f : 0.35f) : 2.65f;
                 }
             } break;
 
@@ -1975,9 +2127,29 @@ static void enemy_array_update(GameState *game, const GameConfig *config, float 
                 if (hits & MOVE_HIT_X) enemy->vx = -enemy->vx * 0.6f;
                 if (hits & (MOVE_HIT_FLOOR | MOVE_HIT_CEILING)) enemy->vy = -enemy->vy * 0.6f;
             } break;
+
+            case EK_BUG:
+            {
+                /* It cannot be caught in the act: facing it stops it. Rock does not. */
+                float pace = enemy_watched(enemy, player) || distance > 26.0f ? 0.0f : speed * 0.8f;
+                enemy->vx = approachf(enemy->vx, dx / (distance + 0.001f) * pace, 40.0f * dt);
+                enemy->vy = approachf(enemy->vy, dy / (distance + 0.001f) * pace, 40.0f * dt);
+                enemy->x += enemy->vx * dt;
+                enemy->y += enemy->vy * dt;
+            } break;
+
+            case EK_POINTER:
+            {
+                /* Away from a miner who comes close, bobbing; along the rock when cornered. */
+                float pace = distance < 13.0f ? 8.2f : 1.5f;
+                enemy->vx = approachf(enemy->vx, -signf(dx) * pace, 40.0f * dt);
+                enemy->vy = approachf(enemy->vy, sinf(enemy->phase * 2.1f) * pace * 0.8f, 40.0f * dt);
+                hits = world_box_move(game, &enemy->x, &enemy->y, enemy->width, enemy->height, enemy->vx * dt, enemy->vy * dt);
+                if (hits & MOVE_HIT_X) enemy->vy = (enemy->phase - floorf(enemy->phase) < 0.5f ? -1.0f : 1.0f) * pace;
+            } break;
         }
 
-        if (game->run->mode == GM_PLAYING &&
+        if (game->run->mode == GM_PLAYING && enemy->kind != EK_POINTER &&
             box_overlaps_box(enemy->x, enemy->y, enemy->width, enemy->height, player->x, player->y, player->width, player->height))
         {
             player_damage(game, player, damage, enemy->x + enemy->width * 0.5f);
@@ -2018,6 +2190,29 @@ static int block_fits(const GameState *game, const Player *player, int32 x, int3
         if (box_overlaps_box((float)x, (float)y, 1.0f, 1.0f, enemy->x, enemy->y, enemy->width, enemy->height)) return 0;
     }
     return 1;
+}
+
+/* The Batch pick: the ore of the same kind that touches this tile, corners too. */
+static void vein_break(GameState *game, int32 x, int32 y, uint8 kind)
+{
+    struct { int32 x, y; } todo[14];
+    uint32 count = 1, next;
+    todo[0].x = x;
+    todo[0].y = y;
+    for (next = 0; next < count; next++)
+    {
+        int32 nx, ny;
+        for (ny = todo[next].y - 1; ny <= todo[next].y + 1; ny++)
+            for (nx = todo[next].x - 1; nx <= todo[next].x + 1; nx++)
+            {
+                if (count == ARRAY_COUNT(todo) || world_tile_get(game, nx, ny) != kind) continue;
+                world_tile_set(game, nx, ny, TK_AIR);
+                pickup_spawn(game, kind, (float)nx + 0.5f, (float)ny + 0.5f);
+                particle_burst(game, (float)nx + 0.5f, (float)ny + 0.5f, TILE_INFO[kind].color, 8u, 6.0f);
+                todo[count].x = nx;
+                todo[count++].y = ny;
+            }
+    }
 }
 
 /* Tools aimed at a point (mouse or touch): melee an enemy there, place a block, or mine. */
@@ -2106,6 +2301,8 @@ static void tool_update(GameState *game, Player *player, Tool *tool, const GameC
                         gain_xp(game, 10u);
                         if (r->seals == 3) warden_awaken(game);
                     }
+                    if (kind == TK_ALTAR) altar_take(game, tile_x, tile_y);
+                    if (kind >= TK_COPPER && kind <= TK_CRYSTAL && has_relic(game->run, RELIC_BATCH)) vein_break(game, tile_x, tile_y, kind);
                     if (TILE_INFO[kind].drop != TK_AIR) pickup_spawn(game, TILE_INFO[kind].drop, tile_center_x, tile_center_y);
                     particle_burst(game, tile_center_x, tile_center_y, TILE_INFO[kind].color, 10u, 6.0f);
                     tool->progress = 0.0f;
@@ -2347,7 +2544,7 @@ static void pickup_array_update(GameState *game, const GameConfig *config, float
             }
             remove = 1;
         }
-        else if (collectable && distance < 4.0f)
+        else if (collectable && distance < loot_reach(game->run->gear))
         {
             /* magnet: fly straight to the player, through walls */
             pickup->x += dx / distance * 16.0f * dt;
@@ -2434,6 +2631,14 @@ static void ambient_update(GameState *game, int32 x0, int32 y0, int32 x1, int32 
     uint32 sample;
     game->ambient_timer += dt;
     if (game->particle_count + 120u > PARTICLE_MAX || x1 <= x0 || y1 <= y0) return;
+    /* A sign that says how this was made. */
+    for (sample = 0; sample < TALK_SIGNS; sample++)
+    {
+        const TalkSign *s = &game->talk.signs[sample];
+        if (!s->text[0] || s->x < x0 || s->x > x1 || s->y < y0 || s->y > y1 || rng_float(&game->cosmetic_rng) > dt * 14.0f || !text_has_word(s->text, "handmade")) continue;
+        particle_emit(game, (float)s->x + rng_float(&game->cosmetic_rng), (float)s->y + 0.3f, rng_range(&game->cosmetic_rng, -1.4f, 1.4f), rng_range(&game->cosmetic_rng, -2.4f, -0.8f),
+                      rng_range(&game->cosmetic_rng, 1.0f, 2.2f), 0.09f, ColorFromHSV(rng_float(&game->cosmetic_rng) * 360.0f, 0.55f, 1.0f), PF_GLOW | PF_FLOAT | PF_WANDER);
+    }
     for (sample = 0; sample < 24u; sample++)
     {
         int32 x = x0 + (int32)rng_below(&game->cosmetic_rng, (uint32)(x1 - x0));
@@ -2735,6 +2940,21 @@ static Color art_base_pixel(uint32 row, uint32 variant, int32 px, int32 py)
                 if (px>=6 && px<=9 && py>=7 && py<=11) c = color_make(255,230,123,255);
                 if (px>=7 && px<=8 && py>=8 && py<=10) c = color_make(13,69,69,255);
             }
+        } break;
+        case TK_ALTAR:      /* a worn plinth; the relic floats above it */
+        {
+            if (py < 7) return BLANK;
+            if (py < 10) { c = color_make(150, 164, 186, 255); if (py == 7) c = color_make(212, 226, 240, 255); }
+            else if (px < 3 || px > 12) return BLANK;
+            else c = color_scale(color_make(96, 108, 132, 255), px < 6 ? 1.15f : px > 10 ? 0.75f : 0.95f);
+            if (py == 10 || py == 15) c = color_make(44, 50, 70, 255);
+        } break;
+        case TK_TABLET:
+        {
+            if (px < 3 || px > 12 || py < 2 || (py < 4 && (px < 5 || px > 10))) return BLANK;
+            c = color_scale(color_make(104, 126, 146, 255), 0.85f + 0.3f * n);
+            if (px == 3 || px == 12 || py == 2) c = color_make(52, 62, 82, 255);
+            else if (py > 4 && py < 14 && py % 2 == 1 && px > 4 && px < 11 - (int32)(hash_tile(py, 1, seed) % 4u)) c = color_make(160, 232, 255, 255);
         } break;
         case TK_LEAVES:
         {
@@ -3090,6 +3310,17 @@ static void portal_draw(const GameState *game, float time)
     rlPopMatrix();
 }
 
+/* A cut stone in the relic's color. No two turn alike. */
+static void relic_draw(uint32 relic, Vector2 at, float size, float time)
+{
+    Color color = relic < RELIC_COUNT ? RELICS[relic].color : GOLD;
+    int sides = 3 + (int)(relic % 4u);
+    float turn = time * (relic & 1u ? 40.0f : -40.0f) + (float)relic * 30.0f;
+    DrawPoly(at, sides, size + 1.4f, turn, color_make(20, 16, 34, 255));
+    DrawPoly(at, sides, size, turn, color);
+    DrawPoly(at, sides, size * 0.45f, turn, color_scale(color, 1.5f));
+}
+
 static void world_draw(const GameState *game, int32 x0, int32 y0, int32 x1, int32 y1, float time)
 {
     int32 x, y, decor;
@@ -3130,6 +3361,12 @@ static void world_draw(const GameState *game, int32 x0, int32 y0, int32 x1, int3
                     Vector2 gem = vector2_make(position.x+8,position.y-6+sinf(time*3)*2);
                     DrawRectanglePro(rectangle_make(gem.x,gem.y,6,6),vector2_make(3,3),45,GOLD);
                     DrawRectanglePro(rectangle_make(gem.x,gem.y,3,3),vector2_make(1.5f,1.5f),45,WHITE);
+                } break;
+                case TK_ALTAR:
+                {
+                    uint32 relic = altar_relic(game, x, y);
+                    DrawTextureRec(game->atlas, atlas_cell(TK_ALTAR,0), position, WHITE);
+                    relic_draw(relic, vector2_make(position.x+8,position.y-1+sinf(time*2.4f+(float)x)*1.5f), 5, time);
                 } break;
                 case TK_PORTAL: break;    /* drawn once as a whole */
 
@@ -3254,7 +3491,7 @@ static void enemy_array_draw(const GameState *game, float time)
                 float rad = width*.5f;
                 Color shell = color_make(39,23,65,255);
                 Color trim = boss ? color_make(255,202,99,255) : ORANGE;
-                Color fire = enemy->hurt_timer > 0 ? WHITE : ENEMY_INFO[enemy->kind].color;
+                Color fire = enemy->hurt_timer > 0 ? WHITE : boss ? GUARDIANS[floor_guardian(game->run)].color : ENEMY_INFO[enemy->kind].color;
                 for (int j=0; j<6; j++)
                 {
                     float angle = time*1.6f + j*PI/3;
@@ -3324,6 +3561,40 @@ static void enemy_array_draw(const GameState *game, float time)
                 DrawCircleV(vector2_make(center.x - 1.4f + look_x, center.y - 0.6f), 1.0f, color_make(255, 90, 80, 255));
                 DrawCircleV(vector2_make(center.x + 1.4f + look_x, center.y - 0.6f), 1.0f, color_make(255, 90, 80, 255));
             } break;
+
+            case EK_BUG:
+            {
+                /* Looked at, it is a harmless outline. */
+                Vector2 c = vector2_make(px + width * 0.5f, py + height * 0.5f);
+                float alpha = enemy_watched(enemy, game->player) ? 0.38f : 1.0f, crawl = alpha < 1.0f ? 0.0f : sinf(time * 22.0f + enemy->phase) * 1.6f;
+                int leg;
+                body = ColorAlpha((enemy->hurt_timer > 0.0f) ? WHITE : ENEMY_INFO[EK_BUG].color, alpha);
+                for (leg = -1; leg <= 1; leg++)
+                {
+                    DrawLineEx(c, vector2_make(c.x - 9.0f, c.y + (float)leg * 5.0f + crawl), 1.3f, body);
+                    DrawLineEx(c, vector2_make(c.x + 9.0f, c.y + (float)leg * 5.0f - crawl), 1.3f, body);
+                }
+                DrawEllipse((int)c.x, (int)c.y, 5.6f, 7.0f, ColorAlpha(color_make(16, 44, 52, 255), alpha));
+                DrawEllipse((int)c.x, (int)c.y, 4.4f, 5.8f, body);
+                DrawLineEx(vector2_make(c.x, c.y - 5.0f), vector2_make(c.x, c.y + 5.5f), 1.0f, ColorAlpha(color_make(16, 44, 52, 255), alpha));
+                DrawCircleV(vector2_make(c.x - 2.0f + look_x, c.y - 3.0f), 1.2f, ColorAlpha(color_make(255, 60, 90, 255), alpha));
+                DrawCircleV(vector2_make(c.x + 2.0f + look_x, c.y - 3.0f), 1.2f, ColorAlpha(color_make(255, 60, 90, 255), alpha));
+            } break;
+
+            case EK_POINTER:
+            {
+                /* An arrow, pointing where it is going. It flickers before it is gone. */
+                Vector2 c = vector2_make(px + width * 0.5f, py + height * 0.5f), way = vector2_make(enemy->vx, enemy->vy), side, tip;
+                if (enemy->phase > 18.0f && fmodf(time * 12.0f, 2.0f) < 0.8f) break;
+                way = Vector2LengthSqr(way) > 0.01f ? Vector2Normalize(way) : vector2_make(1.0f, 0.0f);
+                side = vector2_make(way.y, -way.x);
+                tip = Vector2Add(c, Vector2Scale(way, 9.0f));
+                body = (enemy->hurt_timer > 0.0f) ? WHITE : ENEMY_INFO[EK_POINTER].color;
+                DrawLineEx(Vector2Subtract(c, Vector2Scale(way, 8.0f)), c, 5.0f, color_make(92, 56, 20, 255));
+                DrawLineEx(Vector2Subtract(c, Vector2Scale(way, 7.0f)), c, 3.0f, body);
+                DrawTriangle(Vector2Add(tip, way), Vector2Add(c, Vector2Scale(side, 7.5f)), Vector2Subtract(c, Vector2Scale(side, 7.5f)), color_make(92, 56, 20, 255));
+                DrawTriangle(tip, Vector2Add(c, Vector2Scale(side, 5.5f)), Vector2Subtract(c, Vector2Scale(side, 5.5f)), body);
+            } break;
         }
     }
 }
@@ -3359,6 +3630,13 @@ static void player_draw(const GameState *game, const Player *player, const GameC
     float stride, lift_front, lift_back, arm_angle, swing_progress;
     uint32 i;
     int pass;
+    if (sign_says(game, vector2_make(player->x, player->y), "grug"))
+    {
+        /* Near his sign everybody is a grug: furs, and a club on the back. */
+        tunic = color_make(164, 112, 62, 255);
+        tunic_dark = color_make(104, 68, 40, 255);
+        pants = boots = skin;
+    }
 
     if (game->hurt_flash > 0 && player->invulnerable_timer > 0 && fmodf(time * 16, 2) < .6f) return;
 
@@ -3377,6 +3655,14 @@ static void player_draw(const GameState *game, const Player *player, const GameC
         DrawLineEx(a, b, thickness, (i & 1) ? color_make(214, 58, 64, 255) : color_make(236, 84, 80, 255));
     }
 
+    if (has_relic(game->run, RELIC_CLUB))
+    {
+        Vector2 grip = vector2_make(frame.feet_x - frame.facing * 3.0f, frame.feet_y - 10.0f), top = vector2_make(frame.feet_x - frame.facing * 12.0f, frame.feet_y - 27.0f);
+        DrawLineEx(grip, top, 5.0f, outline);
+        DrawLineEx(grip, top, 2.6f, RELICS[RELIC_CLUB].color);
+        DrawCircleV(top, 4.6f, outline);
+        DrawCircleV(top, 3.4f, RELICS[RELIC_CLUB].color);
+    }
     if (player->on_ground) DrawEllipse((int)frame.feet_x, (int)frame.feet_y, 7.0f, 1.8f, color_make(0, 0, 0, 70));
     stride = player->on_ground ? sinf(player->walk_phase) * mrui_clampf(fabsf(player->vx) / 5.0f, 0.0f, 1.0f) : 0.0f;
     lift_front = player->on_ground ? fmaxf(0.0f, -stride) * 2.0f : 1.5f;
@@ -3536,6 +3822,12 @@ static void glow_pass_draw(const GameState *game, const GameConfig *config, int3
                 glow_draw(game, center, 48+6*sinf(time*3),color_make(255,158,24,96));
                 glow_draw(game, vector2_make(center.x,center.y-14+2*sinf(time*3)), 16, GOLD);
             }
+            else if (kind == TK_ALTAR)
+            {
+                uint32 relic = altar_relic(game, x, y);
+                glow_draw(game, vector2_make(center.x,center.y-9), 30+4*sinf(time*2.4f+(float)x), ColorAlpha(relic < RELIC_COUNT ? RELICS[relic].color : GOLD, .5f));
+            }
+            else if (kind == TK_TABLET) glow_draw(game, center, 15.0f + 2.0f * sinf(time * 1.5f + (float)y), color_make(90, 190, 255, 60));
             else if (kind == TK_CRYSTAL)
             {
                 glow_draw(game, center, 20.0f + 3.0f * sinf(time * 2.0f + (float)x), color_make(220, 90, 255, 60));
@@ -3564,6 +3856,8 @@ static void glow_pass_draw(const GameState *game, const GameConfig *config, int3
     for (i = 0; i < game->run->enemy_count; i++)
     {
         const Enemy *enemy = &game->enemies[i];
+        if (enemy->kind == EK_POINTER || (enemy->kind == EK_BUG && !enemy_watched(enemy, game->player)))
+            glow_draw(game, Vector2Scale(enemy_center(enemy), TILE_PIXELS), 22.0f, ColorAlpha(ENEMY_INFO[enemy->kind].color, 0.5f));
         if (enemy->kind != EK_BAT) continue;
         glow_draw(game, vector2_make((enemy->x + enemy->width * 0.5f) * TILE_PIXELS, (enemy->y + enemy->height * 0.5f) * TILE_PIXELS - 0.6f),
                   7.0f, color_make(255, 60, 50, 130));
@@ -4965,6 +5259,7 @@ void app_frame(AppState *state)
         config_ensure_members(h);
         config = config_read(h);
         game_state_init(game, &config);
+        log_read(game);          /* a new run starts with what it earned */
         sound_start(&game->sound);
         game->net.stream = state->stream;
         SaveSource source = state->server ? SAVE_SOURCE_NONE : game_save_load(game);
@@ -5062,6 +5357,9 @@ void app_frame(AppState *state)
             game->net.rate_time = now;
         }
     }
+    /* The floor's own rules. A guest has the physics from the host already. */
+    if (!state->server) twist_rules(game->run, &config);
+    if (floor_twist(game->run) == TWIST_DARK) config.light_radius *= 0.62f;
     /* From here to save_frame_close the frame changes the run. */
     save_frame_open(game);
     state->sim_time += dt;
@@ -5149,7 +5447,8 @@ void app_frame(AppState *state)
             forge_input(game,screen_width,screen_height,clicked ? press_at : mouse,clicked);
         else if (!game->run->show_help && network_active(game) && IsKeyPressed(KEY_T)) talk_open(game, TALK_SAY);
         else if (!game->run->show_help && IsKeyPressed(KEY_G)) talk_open(game, TALK_SIGN);
-        else if (IsKeyPressed(KEY_H) || (touch.pressed & TB_NOTES) || (game->run->show_help && clicked)) game->run->show_help = !game->run->show_help;
+        else if (IsKeyPressed(KEY_H) || (touch.pressed & TB_NOTES) || (game->run->show_help && clicked)) game->run->show_help = (uint8)((game->run->show_help+1)%HELP_PAGES);
+        else if (IsKeyPressed(KEY_L)) game->run->show_help = game->run->show_help == HELP_LOG ? 0 : HELP_LOG;
         else if (IsKeyPressed(KEY_M) || (touch.pressed & TB_MAP)) game->show_map = !game->show_map;
     }
     int paused = was_modal || game->title || game->talk_open || game->forge_open || game->run->show_help;
