@@ -1,5 +1,5 @@
 /* Included after the saved game types in game.c. Bump schema on wire changes. */
-#define DELVE_SCHEMA 0x444c5606u
+#define DELVE_SCHEMA 0x444c5607u
 #define NET_DT (1.0f / 60.0f)
 #define INPUT_HISTORY 128u
 
