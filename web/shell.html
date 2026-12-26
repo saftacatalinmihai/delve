@@ -48,6 +48,16 @@
   #talk input:focus-visible, #talk button:focus-visible { outline:2px solid #67f0c7; }
   #talk-hint { flex-basis:100%; }
 </style>
+<!-- Visits are counted with Plausible, on the public address only. A copy of the game on
+     any other address loads nothing from outside. -->
+<script>
+  if (location.hostname === 'delve.mihai-safta.dev') {
+    const stats = document.createElement('script');
+    stats.dataset.domain = 'mihai-safta.dev';
+    stats.src = 'https://plausible.io/js/script.js';
+    document.head.append(stats);
+  }
+</script>
 </head>
 <body>
 <div id="loading">DELVE&nbsp;&nbsp;loading…</div>
