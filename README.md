@@ -167,7 +167,7 @@ For solo play on the same Wi-Fi, use `http://<this computer's IP>:8080/?solo`. O
 iPhone, Share > Add to Home Screen runs it full screen like an app. Landscape plays
 best. Drag **MOVE** a little to walk, farther to run. Push up or diagonally up to jump,
 or use the separate jump button. Lower the stick before jumping again. Use
-**AIM** with your right thumb while moving. The bar under Dash shows its cooldown.
+**AIM** with your right thumb while moving.
 On a new run, point left at the slime, then right at the sun chest. No need to
 lift your thumb between them.
 
@@ -177,8 +177,23 @@ lift your thumb between them.
 - **Mint outline** marks the nearest block or chest. Hold to keep digging. A
   wall blocks attacks, and there's a short pause before digging after a fight.
 - **Release or center** the stick to stop. Turn it to change targets immediately.
-  Direct taps still work. Toggle **PLACE** above MOVE to build with a
-  hotbar item by tapping the world; the stick stays available for mining and combat.
+  Direct taps still work.
+- **BUILD**, next to AIM, makes the same stick lay blocks. Tapping a hotbar slot takes that
+  block and turns it on; tapping the slot again turns it off. No finger has to cover the spot:
+  the tile follows from where the miner stands, and a gold outline shows it.
+
+  | Push AIM | It builds |
+  | --- | --- |
+  | down, with jump held | a pillar under your feet: you climb for as long as both are held |
+  | down and to a side, or to a side while walking there | a floor ahead of you |
+  | to a side, standing | one block; hold for a wall three high |
+  | up and to a side | a stair |
+  | up | a roof |
+
+  Torches go up beside you, no closer than five tiles to the next. Tapping the world
+  while BUILD is on still places a block right there.
+- **Dash** is the arrow button beside AIM, or push MOVE all the way to one side twice, quickly.
+  Its ring fills while it cools down. **Heal** is the heart above MOVE, with the tonics you have left.
 - **Map**, **Mute** and **?** (field notes: every control, and a pause) are the small buttons on the left. In a frame as small as the blog's on a phone only **?** and **Chat** fit.
 - **Chat** opens a text field. **Say** puts the line in a bubble over your miner,
   **Place sign** leaves it at your feet.

@@ -15,10 +15,12 @@
 #define app_init client_app_init
 #define app_frame client_app_frame
 #define app_shutdown client_app_shutdown
+#define GLIDE_SECONDS 0.06f     /* as in the browser: updates come 20 times a second */
 #include "../src/game.c"
 #include "client.h"
 
 int client_closed;
+ClientDrawn client_drawn;
 #define EMSCRIPTEN_KEEPALIVE
 #define EM_ASM_INT(...) 1
 #define EM_ASM_SEND(...) client_output(bytes, length)
@@ -75,5 +77,14 @@ int client_frame(ClientInput in, float dt)
     if (in.recipe) client.net.pending_recipe = (uint8)in.recipe;
     aim = in.use ? vector2_make(client.player->x + 3, client.player->y) : vector2_make(client.player->x - 18, client.player->y - 25);
     network_step(&client, &client_config, move, aim, in.use, 0, dt);
+    {
+        Player player = *client.player;
+        Enemy enemy = client.enemies[0];
+        network_show(&client, &client_config);
+        client_drawn = (ClientDrawn){ client.player->x, client.player->y, client.enemies[0].x, client.enemies[0].y };
+        network_hide(&client);
+        /* Drawing must leave nothing behind for aiming and prediction. */
+        if (memcmp(&player, client.player, sizeof player) || memcmp(&enemy, client.enemies, sizeof enemy)) abort();
+    }
     return 1;
 }
