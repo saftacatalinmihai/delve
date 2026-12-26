@@ -553,8 +553,7 @@ static void hud_draw(const GameState *game, const GameConfig *config, Camera2D v
         else if (compact) prompts_draw(some,ARRAY_COUNT(some),w/2,h-18,10);
         else prompts_draw(all,ARRAY_COUNT(all),w/2,h-20,12);
     }
-    /* The bottom edge of the aim ray can pass behind the quick slots. Building needs their counts. */
-    int hide_slots = game->touch_mode && !r->touch_place && direction.y > .45f && h < 570 && w >= 500;
+    int hide_slots = quick_slots_hidden(game,direction,w,h);
     for(uint32 i=0;!hide_slots && i<HOTBAR_COUNT;i++)
     {
         Rectangle cell=hotbar_slot_rect(i,w,h,game->touch_mode);

@@ -3749,6 +3749,12 @@ static Rectangle hotbar_slot_rect(uint32 slot, int screen_width, int screen_heig
     return rectangle_make(x + (float)slot * (slot_size + gap), y, slot_size, slot_size);
 }
 
+/* The bottom edge of the aim ray can pass behind the quick slots. Building needs their counts. */
+static int quick_slots_hidden(const GameState *game, Vector2 aim, int w, int h)
+{
+    return game->touch_mode && !game->run->touch_place && aim.y > .45f && h < 570 && w >= 500;
+}
+
 /* Where the number of players is shown. */
 static Vector2 network_plaque_at(int w, int h, int touch_mode)
 {
@@ -3761,9 +3767,9 @@ static Vector2 network_plaque_at(int w, int h, int touch_mode)
 /* Opens the text field. */
 static Rectangle talk_button(int w, int h)
 {
-    /* Right of Map, Mute and the notes, or on narrow landscape screens right of the party's size. */
+    /* Right of Map, Mute and the notes. On narrow landscape screens the notes are elsewhere. */
     if (view_buttons_short(w,h)) return rectangle_make(8,124,fminf(44,w*.5f-112),44);
-    if (w >= 500 && w < 680) return rectangle_make(200,119,48,44);
+    if (w >= 500 && w < 680) return rectangle_make(104,74,48,44);
     return rectangle_make(152,w < 500 ? 196 : w < 840 || h < 540 ? 93 : 127,48,44);
 }
 
@@ -3945,6 +3951,8 @@ static TouchInput touch_input_read(GameState *game, int screen_width, int screen
         }
     }
     input.pressed = (input.held & ~game->touch_held) | (quick & ~input.held);
+    /* What nobody can see is not there to press. */
+    if (quick_slots_hidden(game, input.dig, screen_width, screen_height)) input.pressed &= ~(TB_SLOT0 * ((1u << HOTBAR_COUNT) - 1u));
     if (dash_flick(game, input.move.x, GetFrameTime())) input.pressed |= TB_DASH;
     input.any_new_touch = tap || ((input.held || input.aiming) && !game->touch_held && !game->touch_held_world);
     game->touch_held = between_frames ? 0u : input.held;

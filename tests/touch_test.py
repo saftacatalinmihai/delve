@@ -21,6 +21,12 @@ def layout(w, h):
     return dict(move=(90 * s, h - 90 * s), aim=(w - 90 * s, h - 90 * s), dash=(w - 154 * s, h - 212 * s), reach=55 * s)
 
 
+def slot_at(w, h, r):
+    """The middle of the fourth quick slot, the planks."""
+    size, gap = max(44, 44 * r / 55), 8 * r / 55
+    return w / 2 + size + gap + size / 2, (h - size - 60 if w >= 680 else 124) + size / 2
+
+
 class Thumbs:
     """Several fingers at once, each with its own name."""
     def __init__(self, page):
@@ -56,12 +62,21 @@ def play(browser, port, name, w, h, errors):
         thumbs.lift(finger)
         page.wait_for_timeout(120)
 
+    # Digging down hides the slots in landscape: a stray tap there must not turn on
+    # building: the tap on the planks further down would turn it off again, and nothing would climb.
+    if w >= 680:
+        height = where()[1]
+        thumbs.put(2, at['aim'])
+        thumbs.put(2, at['aim'], dy=r)
+        page.wait_for_timeout(150)
+        tap(3, slot_at(w, h, r))
+        page.wait_for_function('y => Module.mine.y > y + .9', arg=height, timeout=6000)
+        thumbs.lift(2)
+        page.wait_for_timeout(600)
+
     # Planks, then both sticks apart: up on the left, down on the right, and hold.
     page.screenshot(path=ROOT / f'build/touch-{name}.png')
-    size = max(44, 44 * r / 55)
-    gap = 8 * r / 55
-    slot = (w / 2 - (size + gap) * 2 + 3 * (size + gap) + size / 2, (h - size - 60 if w >= 680 else 124) + size / 2)
-    tap(1, slot)
+    tap(1, slot_at(w, h, r))
     ground = where()[1]
     thumbs.put(1, at['move'])
     thumbs.put(1, at['move'], dy=-r)
