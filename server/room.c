@@ -294,12 +294,14 @@ static int room_file_copy_atomic(const char *src_path, const char *dst_path, con
     return room_fsync_dir(dst_path);
 }
 
+static int room_rotate_readable_primary(const char *path, const char *prev_path, const char *prev_tmp_path);
+
 /* Two-generation atomic commit:
    1. Write + fsync new snapshot to <path>.tmp.
-   2. If rotate_prev and <path> exists, copy <path> onto an independent inode
+   2. If rotate_prev and <path> is readable, copy it onto an independent inode
       at <path>.prev (via <path>.prev.tmp + fsync + rename + dir fsync).
    3. Atomically rename <path>.tmp over <path> + dir fsync.
-   If any step fails, existing <path> and <path>.prev remain untouched. */
+   Never replace a readable fallback with an unreadable primary. */
 static int room_save_commit(const char *path, const uint8 *bytes, uint64 size, int rotate_prev)
 {
     char tmp_path[512], prev_path[512], prev_tmp_path[512];
@@ -313,7 +315,7 @@ static int room_save_commit(const char *path, const uint8 *bytes, uint64 size, i
     if (!room_file_write_fsync(tmp_path, bytes, size, 0644)) return 0;
     if (rotate_prev && stat(path, &st) == 0 && st.st_size > 0)
     {
-        if (!room_file_copy_atomic(path, prev_path, prev_tmp_path))
+        if (!room_rotate_readable_primary(path, prev_path, prev_tmp_path))
         {
             unlink(tmp_path);
             return 0;
@@ -529,6 +531,37 @@ static RoomLoadResult room_save_inspect(const char *path, GameState *scratch, ui
         return ROOM_LOAD_CORRUPT;
     *size_out = (uint64)length;
     return ROOM_LOAD_OK;
+}
+
+/* Inspect the exact bytes that would become the fallback, not just file size.
+   The room reader's layout, checksum and world invariants all apply here. */
+static int room_rotate_readable_primary(const char *path, const char *prev_path, const char *prev_tmp_path)
+{
+    GameState *scratch = (GameState *)calloc(1u, sizeof *scratch);
+    uint64 size;
+    char reason[256];
+    RoomLoadResult result;
+    int ok = 0;
+    if (!scratch) return 0;
+    result = room_save_inspect(path, scratch, scratch->save_buffer, &size, reason, sizeof reason);
+    if (result == ROOM_LOAD_OK)
+    {
+        ok = room_file_write_fsync(prev_tmp_path, (const uint8 *)scratch->save_buffer, size, 0644);
+        if (ok && rename(prev_tmp_path, prev_path) != 0)
+        {
+            unlink(prev_tmp_path);
+            ok = 0;
+        }
+        if (ok) ok = room_fsync_dir(prev_path);
+    }
+    else if (result == ROOM_LOAD_CORRUPT || result == ROOM_LOAD_MISSING)
+    {
+        fprintf(stderr, "[room] WARNING: not rotating unreadable world %s (%s); retaining fallback\n", path, reason);
+        ok = 1;
+    }
+    else errno = EINVAL; /* do not silently replace an incompatible world */
+    free(scratch);
+    return ok;
 }
 
 static void room_stamp_and_checksum(uint8 *bytes, uint64 size, uint64 run_offset, uint64 checksum_offset, int clean_exit)

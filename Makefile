@@ -125,12 +125,16 @@ $(OBJ)/client.o: tests/client.c tests/client.h src/browser_stream.h src/wire.h $
 $(BUILD)/client_test: tests/client_test.c tests/client.h $(OBJ)/client.o server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) | $(BUILD)
 	$(CC) $(GAME_CFLAGS) -w -DMS_LOOPBACK_HOST $< $(OBJ)/client.o $(MARSHAL_OBJS) -Wl,-z,muldefs -o $@ -lraylib -lpthread -lm -lzstd
 
-test: $(BUILD)/stream_c89_test $(BUILD)/stream_test $(BUILD)/multiplayer_test $(BUILD)/room_test $(BUILD)/client_test
+$(BUILD)/checkpoint_fault: tests/checkpoint_fault.c server/room.c src/wire.h $(GAME_SRC) $(MARSHAL_OBJS) | $(BUILD)
+	$(CC) $(GAME_CFLAGS) -DMS_LOOPBACK_HOST $< $(MARSHAL_OBJS) -Wl,--wrap=rename -o $@ -lraylib -lpthread -lm -lzstd
+
+test: $(BUILD)/stream_c89_test $(BUILD)/stream_test $(BUILD)/multiplayer_test $(BUILD)/room_test $(BUILD)/client_test $(BUILD)/checkpoint_fault
 	./$(BUILD)/stream_c89_test
 	./$(BUILD)/stream_test
 	./$(BUILD)/multiplayer_test
 	./$(BUILD)/room_test
 	./$(BUILD)/client_test
+	./$(BUILD)/checkpoint_fault
 
 bench: $(BUILD)/multiplayer_test
 	for n in 2 8 16 32 64 128; do ./$(BUILD)/multiplayer_test $$n || exit 1; done
